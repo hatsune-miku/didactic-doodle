@@ -112,7 +112,7 @@ export default function PatchEditor({
           <TextBox
             id={`${id}-description`}
             value={patch.description ?? ''}
-            placeholder="在主题详情中显示"
+            placeholder="在 Mod 详情中显示"
             onChange={(event) => {
               const description = event.currentTarget.value
               onChange((current) => ({ ...current, description }), 'description')
@@ -136,7 +136,7 @@ export default function PatchEditor({
       <Field
         label="自定义脚本"
         htmlFor={`${id}-script`}
-        description="页面加载后执行的 JavaScript。多个主题修改同一文件时按优先级依次执行。"
+        description="页面加载后执行的 JavaScript。多个 Mod 修改同一文件时按优先级依次执行。"
       >
         <TextArea
           id={`${id}-script`}
@@ -167,7 +167,7 @@ export default function PatchEditor({
           开发者工具
         </Switch>
         <p className="patch-editor-devtools-help" id={`${id}-devtools-help`}>
-          在页面中加载 eruda 调试面板，需要能访问 jsDelivr。仅在调试主题时开启。
+          在页面中加载 eruda 调试面板，需要能访问 jsDelivr。仅在调试 Mod 时开启。
         </p>
       </div>
     </div>

@@ -23,12 +23,12 @@ export default function ThemeInfo({ theme, onChange, onCommit, onAddPatch }: The
         <TextBox
           id={`${id}-name`}
           value={theme.name ?? ''}
-          placeholder="未命名主题"
+          placeholder="未命名 Mod"
           onChange={(event) => onChange('name', event.currentTarget.value)}
           onBlur={onCommit}
         />
       </Field>
-      <Field label="标识" htmlFor={`${id}-id`} description="导入时替换标识相同的主题；留空则使用文件名。">
+      <Field label="标识" htmlFor={`${id}-id`} description="导入时替换标识相同的 Mod；留空则使用文件名。">
         <TextBox
           id={`${id}-id`}
           className="theme-info-mono"

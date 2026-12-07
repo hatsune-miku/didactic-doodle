@@ -28,9 +28,9 @@ export default function ThemeOutline({
   onAddPatch,
 }: ThemeOutlineProps) {
   return (
-    <nav className={`theme-outline ${className ?? ''}`} aria-label="主题结构">
+    <nav className={`theme-outline ${className ?? ''}`} aria-label="Mod 结构">
       <OutlineItem
-        title={theme.name || '未命名主题'}
+        title={theme.name || '未命名 Mod'}
         detail={themeSummary(theme)}
         selected={selection.type === 'theme'}
         controls={editorId}

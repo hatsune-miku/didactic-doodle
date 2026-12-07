@@ -74,7 +74,7 @@ mockIPC(
     const args = payload as Record<string, unknown>
     switch (command) {
       case 'plugin:app|version':
-        return '0.1.8'
+        return '1.1.0'
       case 'plugin:window|set_title':
         return
       case 'get_lark_base_path':
@@ -91,13 +91,13 @@ mockIPC(
         return
       case 'read_theme_manifest':
         if (scenario === 'loading') await new Promise(() => {})
-        if (scenario === 'missing') throw new Error('读取主题清单失败: Permission denied')
+        if (scenario === 'missing') throw new Error('读取 Mod 清单失败: Permission denied')
         return manifest
       case 'write_theme_manifest':
         manifest = String(args.content)
         return
       case 'read_theme':
-        if (!(String(args.fileName) in themes)) throw new Error(`读取主题失败: ${String(args.fileName)} 不存在`)
+        if (!(String(args.fileName) in themes)) throw new Error(`读取 Mod 失败: ${String(args.fileName)} 不存在`)
         return themes[String(args.fileName)]
       case 'pick_theme_file':
         return { suggestedId: 'sakura', content: themes['sakura.yaml'] }
@@ -105,6 +105,16 @@ mockIPC(
         return 'sakura.yaml'
       case 'delete_theme':
         return
+      case 'list_mod_services':
+        return []
+      case 'get_or_init_service_config':
+        return { port: 19533, token: 'preview-token', dataDir: '/tmp/wal-preview' }
+      case 'start_mod_service':
+      case 'stop_mod_service':
+      case 'open_directory':
+        return
+      case 'mod_service_admin_request':
+        return { status: 200, body: '{}' }
       case 'check_lark_write_access':
         if (!allowed) throw 'APP_MANAGEMENT_REQUIRED: 系统阻止修改飞书'
         return
@@ -125,7 +135,7 @@ mockIPC(
         }
         return ''
       case 'plugin:opener|open_url':
-        useLogsStore.getState().add('预览模式：主题编辑器链接已打开')
+        useLogsStore.getState().add('预览模式：Mod 编辑器链接已打开')
         return
       default:
         throw new Error(`未模拟的命令: ${command}`)

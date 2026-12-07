@@ -1,0 +1,1801 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FMS 数据检视</title>
+    <style>
+      :root {
+        --accent: #e8788a;
+        --accent-hover: #df667a;
+        --accent-soft: rgba(232, 120, 138, 0.12);
+        --bg: #f6f6f7;
+        --surface: #ffffff;
+        --surface-subtle: #fafafa;
+        --border: #e5e6eb;
+        --border-strong: #d4d6de;
+        --text: #1c1d22;
+        --text-secondary: #5c606d;
+        --text-muted: #8a8f9e;
+        --success: #2f9e66;
+        --danger: #d9485f;
+        --danger-soft: rgba(217, 72, 95, 0.1);
+        --code-bg: #f3f4f6;
+        --radius: 8px;
+        --radius-sm: 6px;
+        --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans SC',
+          sans-serif;
+        --font-mono: ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Menlo, Consolas, monospace;
+        color-scheme: light dark;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #141518;
+          --surface: #1b1d22;
+          --surface-subtle: #202228;
+          --border: #2c2f38;
+          --border-strong: #3a3e4a;
+          --text: #eceef2;
+          --text-secondary: #a7acb8;
+          --text-muted: #767c8a;
+          --accent-soft: rgba(232, 120, 138, 0.18);
+          --danger-soft: rgba(217, 72, 95, 0.18);
+          --code-bg: #121317;
+        }
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      [hidden] {
+        display: none !important;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        font-family: var(--font-sans);
+        font-size: 13px;
+        line-height: 1.5;
+        background: var(--bg);
+        color: var(--text);
+        font-variant-ligatures: none;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      button,
+      input,
+      select {
+        font: inherit;
+        color: inherit;
+      }
+
+      button {
+        cursor: pointer;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        border-radius: var(--radius-sm);
+        padding: 5px 10px;
+        transition:
+          background-color 150ms ease,
+          border-color 150ms ease,
+          color 150ms ease;
+      }
+
+      button:hover:not(:disabled) {
+        background: var(--surface-subtle);
+        border-color: var(--border-strong);
+      }
+
+      button:focus-visible,
+      input:focus-visible,
+      select:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 1px;
+      }
+
+      button:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+
+      .btn-primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #ffffff;
+        font-weight: 500;
+      }
+
+      .btn-primary:hover:not(:disabled) {
+        background: var(--accent-hover);
+        border-color: var(--accent-hover);
+      }
+
+      .btn-ghost {
+        background: transparent;
+        border-color: transparent;
+      }
+
+      .btn-ghost:hover:not(:disabled) {
+        background: var(--surface-subtle);
+        border-color: var(--border);
+      }
+
+      .btn-small {
+        padding: 3px 8px;
+        font-size: 12px;
+      }
+
+      input[type='text'],
+      input[type='password'],
+      select {
+        border: 1px solid var(--border);
+        background: var(--surface);
+        border-radius: var(--radius-sm);
+        padding: 5px 9px;
+        min-height: 30px;
+      }
+
+      .mono {
+        font-family: var(--font-mono);
+        font-size: 12px;
+      }
+
+      .copyable {
+        user-select: text;
+      }
+
+      .app-shell {
+        display: flex;
+        flex-direction: column;
+        height: 100vh;
+        overflow: hidden;
+      }
+
+      .topbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 8px 14px;
+        background: var(--surface);
+        border-bottom: 1px solid var(--border);
+        flex-shrink: 0;
+        flex-wrap: wrap;
+      }
+
+      .topbar-left {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+      }
+
+      .status-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--text-muted);
+        flex-shrink: 0;
+      }
+
+      .status-dot.online {
+        background: var(--success);
+      }
+
+      .status-dot.error {
+        background: var(--danger);
+      }
+
+      .topbar-title {
+        font-size: 14px;
+        font-weight: 600;
+        white-space: nowrap;
+      }
+
+      .topbar-stats {
+        color: var(--text-secondary);
+        font-size: 12px;
+        white-space: nowrap;
+      }
+
+      .topbar-nav {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+      }
+
+      .nav-tab {
+        background: transparent;
+        border-color: transparent;
+        color: var(--text-secondary);
+        padding: 5px 10px;
+      }
+
+      .nav-tab.active {
+        background: var(--accent-soft);
+        color: var(--accent);
+        font-weight: 500;
+      }
+
+      .topbar-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .toggle-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 12px;
+        color: var(--text-secondary);
+        padding: 0 4px;
+        user-select: none;
+        cursor: pointer;
+      }
+
+      .auth-overlay {
+        flex: 1;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+      }
+
+      .auth-card {
+        width: 100%;
+        max-width: 440px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+
+      .auth-card-title {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 600;
+      }
+
+      .auth-card-desc {
+        margin: 0;
+        color: var(--text-secondary);
+        font-size: 12px;
+      }
+
+      .auth-form {
+        display: flex;
+        gap: 8px;
+      }
+
+      .auth-form input {
+        flex: 1;
+        min-width: 0;
+      }
+
+      .alert-banner {
+        padding: 8px 10px;
+        border-radius: var(--radius-sm);
+        background: var(--danger-soft);
+        color: var(--danger);
+        font-size: 12px;
+        word-break: break-word;
+      }
+
+      .view-panel {
+        flex: 1;
+        min-height: 0;
+        display: none;
+      }
+
+      .view-panel.active {
+        display: flex;
+      }
+
+      /* Tab 1: Three-pane explorer */
+      .explorer {
+        width: 100%;
+        height: 100%;
+        display: grid;
+        grid-template-columns: 260px minmax(340px, 1fr) 360px;
+        min-height: 0;
+      }
+
+      @media (max-width: 1080px) {
+        .explorer {
+          grid-template-columns: 220px minmax(280px, 1fr) 300px;
+        }
+      }
+
+      @media (max-width: 820px) {
+        .explorer {
+          grid-template-columns: 1fr;
+          grid-template-rows: 220px minmax(260px, 1fr) 280px;
+        }
+      }
+
+      .pane {
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        min-width: 0;
+        background: var(--surface);
+        border-right: 1px solid var(--border);
+      }
+
+      .pane:last-child {
+        border-right: none;
+      }
+
+      .pane-head {
+        padding: 10px;
+        border-bottom: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        flex-shrink: 0;
+        background: var(--surface);
+      }
+
+      .pane-body {
+        flex: 1;
+        overflow-y: auto;
+        min-height: 0;
+      }
+
+      .chat-item {
+        width: 100%;
+        text-align: left;
+        border: none;
+        border-bottom: 1px solid var(--border);
+        border-radius: 0;
+        background: transparent;
+        padding: 9px 11px;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+
+      .chat-item:hover {
+        background: var(--surface-subtle);
+      }
+
+      .chat-item.selected {
+        background: var(--accent-soft);
+      }
+
+      .chat-item-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+      }
+
+      .chat-item-name {
+        font-weight: 500;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        min-width: 0;
+      }
+
+      .chat-item-count {
+        font-size: 11px;
+        color: var(--text-muted);
+        flex-shrink: 0;
+      }
+
+      .chat-item-preview {
+        font-size: 12px;
+        color: var(--text-secondary);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .chat-item-meta {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        font-size: 11px;
+        color: var(--text-muted);
+      }
+
+      .filter-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+
+      .filter-row input[type='text'] {
+        flex: 1;
+        min-width: 160px;
+      }
+
+      .filter-chips {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+
+      .chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 2px 7px;
+        font-size: 12px;
+        border-radius: var(--radius-sm);
+        background: var(--accent-soft);
+        color: var(--accent);
+      }
+
+      .chip button {
+        border: none;
+        background: transparent;
+        color: inherit;
+        padding: 0 2px;
+        line-height: 1;
+      }
+
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        padding: 1px 6px;
+        border-radius: 4px;
+        font-size: 11px;
+        background: var(--code-bg);
+        color: var(--text-secondary);
+        border: 1px solid var(--border);
+        white-space: nowrap;
+      }
+
+      .badge-danger {
+        background: var(--danger-soft);
+        color: var(--danger);
+        border-color: transparent;
+      }
+
+      .msg-item {
+        padding: 10px 12px;
+        border-bottom: 1px solid var(--border);
+        cursor: pointer;
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+        transition: background-color 150ms ease;
+      }
+
+      .msg-item:hover {
+        background: var(--surface-subtle);
+      }
+
+      .msg-item.selected {
+        background: var(--accent-soft);
+      }
+
+      .msg-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .msg-who {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        flex-wrap: wrap;
+      }
+
+      .msg-sender {
+        border: none;
+        background: transparent;
+        padding: 0;
+        font-weight: 600;
+        color: var(--text);
+      }
+
+      .msg-sender:hover {
+        color: var(--accent);
+        background: transparent;
+      }
+
+      .msg-chat-link {
+        border: none;
+        background: transparent;
+        padding: 0;
+        font-size: 12px;
+        color: var(--text-secondary);
+      }
+
+      .msg-chat-link:hover {
+        color: var(--accent);
+        background: transparent;
+      }
+
+      .msg-time {
+        font-size: 11px;
+        color: var(--text-muted);
+        white-space: nowrap;
+      }
+
+      .msg-quote {
+        padding: 4px 8px;
+        border-left: 2px solid var(--border-strong);
+        background: var(--surface-subtle);
+        border-radius: 0 4px 4px 0;
+        font-size: 12px;
+        color: var(--text-secondary);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        cursor: pointer;
+      }
+
+      .msg-quote:hover {
+        border-left-color: var(--accent);
+        color: var(--text);
+      }
+
+      .msg-text {
+        white-space: pre-wrap;
+        word-break: break-word;
+        color: var(--text);
+        font-size: 13px;
+      }
+
+      .msg-empty-text {
+        color: var(--text-muted);
+        font-size: 12px;
+      }
+
+      .msg-foot {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 11px;
+        color: var(--text-muted);
+      }
+
+      .list-footer {
+        padding: 12px;
+        text-align: center;
+      }
+
+      .empty-state {
+        padding: 36px 20px;
+        text-align: center;
+        color: var(--text-muted);
+      }
+
+      /* Detail pane */
+      .detail-section {
+        padding: 12px;
+        border-bottom: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .detail-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .detail-title {
+        margin: 0;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--text-secondary);
+      }
+
+      .meta-grid {
+        display: grid;
+        grid-template-columns: 82px minmax(0, 1fr);
+        gap: 4px 8px;
+        font-size: 12px;
+      }
+
+      .meta-key {
+        color: var(--text-muted);
+      }
+
+      .meta-val {
+        word-break: break-all;
+      }
+
+      .json-box {
+        margin: 0;
+        padding: 10px;
+        background: var(--code-bg);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        overflow: auto;
+        max-height: 420px;
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+        line-height: 1.45;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+
+      .context-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .context-item {
+        padding: 6px 8px;
+        border-radius: var(--radius-sm);
+        border: 1px solid var(--border);
+        background: var(--surface-subtle);
+        font-size: 12px;
+        cursor: pointer;
+      }
+
+      .context-item.anchor {
+        border-color: var(--accent);
+        background: var(--accent-soft);
+      }
+
+      .context-item-meta {
+        display: flex;
+        justify-content: space-between;
+        gap: 6px;
+        font-size: 11px;
+        color: var(--text-muted);
+        margin-bottom: 2px;
+      }
+
+      /* Tab 2 & Tab 3 */
+      .scroll-page {
+        flex: 1;
+        overflow-y: auto;
+        padding: 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 14px;
+      }
+
+      .stats-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+        gap: 10px;
+      }
+
+      .stat-card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 12px 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .stat-label {
+        font-size: 12px;
+        color: var(--text-secondary);
+      }
+
+      .stat-value {
+        font-size: 20px;
+        font-weight: 600;
+      }
+
+      .stat-value-sm {
+        font-size: 13px;
+        font-weight: 500;
+      }
+
+      table.data-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12.5px;
+      }
+
+      table.data-table th,
+      table.data-table td {
+        text-align: left;
+        padding: 8px 10px;
+        border-bottom: 1px solid var(--border);
+        vertical-align: middle;
+      }
+
+      table.data-table th {
+        color: var(--text-secondary);
+        font-weight: 500;
+        background: var(--surface-subtle);
+      }
+
+      table.data-table tr:hover td {
+        background: var(--surface-subtle);
+      }
+
+      .bar-track {
+        width: 140px;
+        height: 6px;
+        border-radius: 999px;
+        background: var(--code-bg);
+        overflow: hidden;
+      }
+
+      .bar-fill {
+        height: 100%;
+        background: var(--accent);
+      }
+
+      .toast {
+        position: fixed;
+        right: 16px;
+        bottom: 16px;
+        padding: 8px 12px;
+        background: var(--text);
+        color: var(--surface);
+        border-radius: var(--radius-sm);
+        font-size: 12px;
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity 150ms ease;
+      }
+
+      .toast.show {
+        opacity: 1;
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        *,
+        *::before,
+        *::after {
+          transition: none !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="topbar-left">
+          <span id="statusDot" class="status-dot" aria-hidden="true"></span>
+          <span class="topbar-title">FMS 数据检视</span>
+          <span id="topbarStats" class="topbar-stats">正在连接服务…</span>
+        </div>
+        <nav id="topbarNav" class="topbar-nav" aria-label="视图切换" hidden>
+          <button type="button" class="nav-tab active" data-tab="explorer">会话与消息</button>
+          <button type="button" class="nav-tab" data-tab="chatters">联系人</button>
+          <button type="button" class="nav-tab" data-tab="overview">数据概览</button>
+        </nav>
+        <div id="topbarActions" class="topbar-actions" hidden>
+          <span id="bridgeBadge" class="badge">等待飞书连接</span>
+          <button type="button" id="syncChattersBtn" class="btn-small" hidden>补全发送人</button>
+          <label class="toggle-label">
+            <input id="autoRefresh" type="checkbox" />
+            自动刷新
+          </label>
+          <button type="button" id="refreshBtn" class="btn-small">刷新</button>
+          <button type="button" id="logoutBtn" class="btn-small btn-ghost">更换 Token</button>
+        </div>
+      </header>
+
+      <main id="authOverlay" class="auth-overlay">
+        <section class="auth-card" aria-label="访问鉴权">
+          <h1 class="auth-card-title">输入 Access Token</h1>
+          <p class="auth-card-desc">
+            在 WAL 右侧详情面板的本地服务区域生成 Access Token，或执行
+            <code class="mono">node cli.mjs token create webui</code> 获取。Token 仅保存在当前浏览器本地。
+          </p>
+          <p id="healthSummary" class="auth-card-desc"></p>
+          <div id="authError" class="alert-banner" hidden></div>
+          <form id="authForm" class="auth-form">
+            <input
+              id="tokenInput"
+              type="password"
+              placeholder="fms_..."
+              autocomplete="off"
+              spellcheck="false"
+              aria-label="Access Token"
+            />
+            <button type="submit" id="authSubmitBtn" class="btn-primary">进入</button>
+          </form>
+        </section>
+      </main>
+
+      <!-- Tab 1: Explorer -->
+      <section id="tab-explorer" class="view-panel" aria-label="会话与消息">
+        <div class="explorer">
+          <aside class="pane" aria-label="会话列表">
+            <div class="pane-head">
+              <input id="chatSearch" type="text" placeholder="搜索会话名称或 ID" aria-label="搜索会话" />
+            </div>
+            <div id="chatList" class="pane-body"></div>
+          </aside>
+
+          <section class="pane" aria-label="消息列表">
+            <div class="pane-head">
+              <div class="filter-row">
+                <input
+                  id="msgSearch"
+                  type="text"
+                  placeholder="搜索消息正文、发送人或会话"
+                  aria-label="搜索消息"
+                />
+                <select id="msgTypeFilter" aria-label="消息类型">
+                  <option value="">全部类型</option>
+                </select>
+                <select id="msgOrder" aria-label="排序方向">
+                  <option value="desc">最新优先</option>
+                  <option value="asc">最早优先</option>
+                </select>
+                <button type="button" id="resetFilterBtn" class="btn-small btn-ghost">重置</button>
+              </div>
+              <div id="backfillBar" class="filter-row" hidden>
+                <select id="backfillCount" aria-label="拉取数量">
+                  <option value="50">更早 50 条</option>
+                  <option value="150">更早 150 条</option>
+                </select>
+                <button type="button" id="backfillBtn" class="btn-small btn-primary">拉取更早消息</button>
+                <span id="backfillHint" class="topbar-stats"></span>
+              </div>
+              <div id="activeFilterChips" class="filter-chips" hidden></div>
+            </div>
+            <div id="messageList" class="pane-body"></div>
+          </section>
+
+          <aside class="pane" aria-label="消息详情">
+            <div id="detailPane" class="pane-body">
+              <div class="empty-state">选择一条消息查看元数据、上下文与原始 JSON</div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- Tab 2: Chatters -->
+      <section id="tab-chatters" class="view-panel" aria-label="联系人列表">
+        <div class="scroll-page">
+          <div class="card">
+            <div class="filter-row" style="margin-bottom: 12px">
+              <input
+                id="chatterSearch"
+                type="text"
+                placeholder="搜索姓名、备注、英文名或 ID"
+                aria-label="搜索联系人"
+              />
+            </div>
+            <div id="chatterTableWrap"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 3: Overview -->
+      <section id="tab-overview" class="view-panel" aria-label="数据概览">
+        <div class="scroll-page">
+          <div id="overviewStatsGrid" class="stats-grid"></div>
+          <div class="card">
+            <div class="detail-head" style="margin-bottom: 10px">
+              <h2 class="detail-title">消息类型分布</h2>
+            </div>
+            <div id="typeTableWrap"></div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+    <script>
+      const TOKEN_KEY = 'fms_access_token'
+      const PAGE_SIZE = 50
+
+      const state = {
+        token: '',
+        tab: 'explorer',
+        health: null,
+        stats: null,
+        chats: [],
+        chatSearch: '',
+        selectedChatId: '',
+        messages: [],
+        messagesOffset: 0,
+        messagesHasMore: false,
+        msgSearch: '',
+        msgType: '',
+        msgOrder: 'desc',
+        senderId: '',
+        senderLabel: '',
+        selectedMessageId: '',
+        selectedMessageDetail: null,
+        selectedMessageContext: null,
+        chatters: [],
+        chatterSearch: '',
+        chattersOffset: 0,
+        chattersHasMore: false,
+        autoRefreshTimer: null,
+        syncBusy: false,
+      }
+
+      const $ = (id) => document.getElementById(id)
+
+      function esc(str) {
+        return String(str ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;')
+      }
+
+      function formatTime(ts) {
+        if (!ts) return '-'
+        const ms = Number(ts) < 1e12 ? Number(ts) * 1000 : Number(ts)
+        if (!Number.isFinite(ms) || ms <= 0) return '-'
+        const d = new Date(ms)
+        const pad = (n) => String(n).padStart(2, '0')
+        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+      }
+
+      function formatShortTime(ts) {
+        if (!ts) return ''
+        const ms = Number(ts) < 1e12 ? Number(ts) * 1000 : Number(ts)
+        if (!Number.isFinite(ms) || ms <= 0) return ''
+        const d = new Date(ms)
+        const now = new Date()
+        const pad = (n) => String(n).padStart(2, '0')
+        const sameDay =
+          d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()
+        if (sameDay) return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+        return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+      }
+
+      function formatUptime(sec) {
+        if (!Number.isFinite(sec)) return '-'
+        if (sec < 60) return `${sec} 秒`
+        if (sec < 3600) return `${Math.floor(sec / 60)} 分 ${sec % 60} 秒`
+        const h = Math.floor(sec / 3600)
+        const m = Math.floor((sec % 3600) / 60)
+        return `${h} 小时 ${m} 分`
+      }
+
+      let toastTimer = null
+      function showToast(text) {
+        const el = $('toast')
+        el.textContent = text
+        el.classList.add('show')
+        clearTimeout(toastTimer)
+        toastTimer = setTimeout(() => el.classList.remove('show'), 1800)
+      }
+
+      function copyText(text, label) {
+        if (!navigator.clipboard) {
+          showToast('当前环境不支持自动复制')
+          return
+        }
+        navigator.clipboard
+          .writeText(String(text))
+          .then(() => showToast(`已复制${label}`))
+          .catch(() => showToast('复制失败'))
+      }
+
+      async function apiFetch(path, options = {}) {
+        const headers = { ...(options.headers || {}) }
+        if (state.token) headers.Authorization = `Bearer ${state.token}`
+        if (options.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json'
+        const res = await fetch(path, { ...options, headers })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) {
+          const err = new Error(data.error || `HTTP ${res.status}`)
+          err.status = res.status
+          throw err
+        }
+        return data
+      }
+
+      async function checkHealth() {
+        try {
+          const res = await fetch('/health')
+          const data = await res.json()
+          state.health = data
+          $('statusDot').className = 'status-dot online'
+          const s = data.stats || {}
+          const summary = `消息 ${s.messages ?? 0} · 会话 ${s.chats ?? 0} · 联系人 ${s.chatters ?? 0}`
+          $('topbarStats').textContent = summary
+          $('healthSummary').textContent = `当前服务已连接（${summary}）`
+        } catch {
+          $('statusDot').className = 'status-dot error'
+          $('topbarStats').textContent = '无法连接本地服务'
+          $('healthSummary').textContent = '无法连接到 FMS 服务，请确认 WAL 中的本地服务已启动。'
+        }
+      }
+
+      function showAuth(errorMessage = '') {
+        $('authOverlay').hidden = false
+        $('topbarNav').hidden = true
+        $('topbarActions').hidden = true
+        for (const panel of document.querySelectorAll('.view-panel')) {
+          panel.classList.remove('active')
+        }
+        if (errorMessage) {
+          $('authError').textContent = errorMessage
+          $('authError').hidden = false
+        } else {
+          $('authError').hidden = true
+        }
+      }
+
+      function showWorkspace() {
+        $('authOverlay').hidden = true
+        $('topbarNav').hidden = false
+        $('topbarActions').hidden = false
+        switchTab(state.tab)
+      }
+
+      function switchTab(tab) {
+        state.tab = tab
+        for (const btn of document.querySelectorAll('.nav-tab')) {
+          btn.classList.toggle('active', btn.dataset.tab === tab)
+        }
+        for (const panel of document.querySelectorAll('.view-panel')) {
+          panel.classList.toggle('active', panel.id === `tab-${tab}`)
+        }
+        if (tab === 'chatters') loadChatters(true)
+        if (tab === 'overview') renderOverview()
+      }
+
+      async function loadStats() {
+        const stats = await apiFetch('/api/stats')
+        state.stats = stats
+        $('statusDot').className = 'status-dot online'
+        const latest = stats.latestMessageTime ? ` · 最新 ${formatShortTime(stats.latestMessageTime)}` : ''
+        $('topbarStats').textContent = `消息 ${stats.messages} · 会话 ${stats.chats} · 联系人 ${stats.chatters}${latest}`
+        $('bridgeBadge').textContent = stats.bridgeOnline ? '飞书桥接在线' : '等待飞书连接'
+        const unnamed = Number(stats.unnamedSenderCount || 0)
+        $('syncChattersBtn').hidden = unnamed === 0
+        $('syncChattersBtn').textContent = unnamed > 0 ? `补全发送人 (${unnamed})` : '补全发送人'
+        populateTypeOptions(stats.byType || [])
+        if (state.tab === 'overview') renderOverview()
+      }
+
+      async function pollSyncTask(taskId) {
+        const deadline = Date.now() + 25000
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 800))
+          const res = await apiFetch(`/api/sync/tasks/${encodeURIComponent(taskId)}`)
+          const task = res.task
+          if (!task) return null
+          if (task.status === 'running' && task.type === 'backfill_chat') {
+            $('backfillHint').textContent = `已拉取 ${task.fetchedMessages || 0} 条…`
+          }
+          if (task.status === 'done' || task.status === 'error') {
+            return task
+          }
+        }
+        return { status: 'timeout', error: '等待飞书响应超时（请确认已重新应用新版 Mod 并重启飞书）' }
+      }
+
+      async function triggerBackfillChat() {
+        if (!state.selectedChatId || state.syncBusy) return
+        state.syncBusy = true
+        $('backfillBtn').disabled = true
+        $('backfillHint').textContent = '已发送拉取指令…'
+        try {
+          const count = Number($('backfillCount').value) || 50
+          const res = await apiFetch('/api/sync/backfill-chat', {
+            method: 'POST',
+            body: JSON.stringify({ chatId: state.selectedChatId, count }),
+          })
+          if (!res.bridgeOnline) {
+            $('backfillHint').textContent = '任务已排队，等待飞书客户端连接…'
+          }
+          const finalTask = await pollSyncTask(res.task.id)
+          if (finalTask?.status === 'done') {
+            const msg = finalTask.reachedBeginning
+              ? `已拉取 ${finalTask.fetchedMessages} 条（已到该群最早消息）`
+              : `已拉取 ${finalTask.fetchedMessages} 条更早消息`
+            $('backfillHint').textContent = msg
+            showToast(msg)
+            await refreshAll()
+          } else {
+            const errText = finalTask?.error || '拉取失败'
+            $('backfillHint').textContent = errText
+            showToast(errText)
+          }
+        } catch (err) {
+          $('backfillHint').textContent = err.message
+          showToast(`拉取失败: ${err.message}`)
+        } finally {
+          state.syncBusy = false
+          $('backfillBtn').disabled = false
+        }
+      }
+
+      async function triggerSyncChatters() {
+        if (state.syncBusy) return
+        state.syncBusy = true
+        $('syncChattersBtn').disabled = true
+        try {
+          const res = await apiFetch('/api/sync/chatters', { method: 'POST', body: '{}' })
+          if (!res.task) {
+            showToast(res.message || '暂无待补全发送人')
+            return
+          }
+          showToast('正在通过飞书补全发送人姓名…')
+          const finalTask = await pollSyncTask(res.task.id)
+          if (finalTask?.status === 'done') {
+            showToast(`已补全 ${finalTask.fetchedChatters} 位联系人`)
+            await refreshAll()
+          } else {
+            showToast(finalTask?.error || '补全发送人失败')
+          }
+        } catch (err) {
+          showToast(`补全失败: ${err.message}`)
+        } finally {
+          state.syncBusy = false
+          $('syncChattersBtn').disabled = false
+        }
+      }
+
+      function populateTypeOptions(byType) {
+        const select = $('msgTypeFilter')
+        const current = state.msgType
+        const options = ['<option value="">全部类型</option>']
+        const seen = new Set()
+        for (const item of byType) {
+          seen.add(item.msgType)
+          options.push(`<option value="${esc(item.msgType)}">${esc(item.msgType)} (${item.count})</option>`)
+        }
+        if (current && !seen.has(current)) {
+          options.push(`<option value="${esc(current)}">${esc(current)}</option>`)
+        }
+        select.innerHTML = options.join('')
+        select.value = current
+      }
+
+      async function loadChats() {
+        const params = new URLSearchParams({ limit: '200' })
+        if (state.chatSearch.trim()) params.set('q', state.chatSearch.trim())
+        const data = await apiFetch(`/api/chats?${params.toString()}`)
+        state.chats = data.chats || []
+        renderChatList()
+      }
+
+      function renderChatList() {
+        const totalMessages = state.stats?.messages ?? 0
+        const items = [
+          `<button type="button" class="chat-item ${state.selectedChatId === '' ? 'selected' : ''}" data-chat-id="">
+            <div class="chat-item-top">
+              <span class="chat-item-name">全部消息</span>
+              <span class="chat-item-count">${totalMessages}</span>
+            </div>
+            <div class="chat-item-preview">跨会话查看全部已采集消息</div>
+          </button>`,
+        ]
+
+        for (const chat of state.chats) {
+          const title = chat.name || chat.chatId
+          const typeLabel = chat.isP2p ? '私聊' : '群聊'
+          const selected = state.selectedChatId === chat.chatId ? 'selected' : ''
+          items.push(
+            `<button type="button" class="chat-item ${selected}" data-chat-id="${esc(chat.chatId)}">
+              <div class="chat-item-top">
+                <span class="chat-item-name" title="${esc(title)}">${esc(title)}</span>
+                <span class="chat-item-count">${chat.messageCount ?? 0}</span>
+              </div>
+              <div class="chat-item-preview">${esc(chat.lastMessagePreview || '暂无正文预览')}</div>
+              <div class="chat-item-meta">
+                <span>${typeLabel}</span>
+                <span>${esc(formatShortTime(chat.lastMessageTime))}</span>
+              </div>
+            </button>`
+          )
+        }
+
+        if (state.chats.length === 0 && state.chatSearch.trim()) {
+          items.push('<div class="empty-state">没有匹配的会话</div>')
+        }
+
+        $('chatList').innerHTML = items.join('')
+      }
+
+      async function loadMessages(reset = true) {
+        if (reset) {
+          state.messagesOffset = 0
+        }
+        const params = new URLSearchParams({
+          limit: String(PAGE_SIZE),
+          offset: String(state.messagesOffset),
+          order: state.msgOrder,
+        })
+        if (state.selectedChatId) params.set('chatId', state.selectedChatId)
+        if (state.senderId) params.set('senderId', state.senderId)
+        if (state.msgType) params.set('type', state.msgType)
+        if (state.msgSearch.trim()) params.set('q', state.msgSearch.trim())
+
+        const data = await apiFetch(`/api/messages?${params.toString()}`)
+        const batch = data.messages || []
+        state.messages = reset ? batch : [...state.messages, ...batch]
+        state.messagesHasMore = batch.length >= PAGE_SIZE
+        renderFilterChips()
+        renderMessageList()
+      }
+
+      function renderFilterChips() {
+        $('backfillBar').hidden = !state.selectedChatId
+        if (!state.selectedChatId) $('backfillHint').textContent = ''
+        const chips = []
+        if (state.selectedChatId) {
+          const chat = state.chats.find((c) => c.chatId === state.selectedChatId)
+          chips.push(
+            `<span class="chip">会话: ${esc(chat?.name || state.selectedChatId)}<button type="button" data-clear="chat" aria-label="清除会话筛选">×</button></span>`
+          )
+        }
+        if (state.senderId) {
+          chips.push(
+            `<span class="chip">发送人: ${esc(state.senderLabel || state.senderId)}<button type="button" data-clear="sender" aria-label="清除发送人筛选">×</button></span>`
+          )
+        }
+        if (state.msgType) {
+          chips.push(
+            `<span class="chip">类型: ${esc(state.msgType)}<button type="button" data-clear="type" aria-label="清除类型筛选">×</button></span>`
+          )
+        }
+        const el = $('activeFilterChips')
+        el.innerHTML = chips.join('')
+        el.hidden = chips.length === 0
+      }
+
+      function renderMessageList() {
+        const el = $('messageList')
+        if (state.messages.length === 0) {
+          el.innerHTML = '<div class="empty-state">当前条件下没有消息</div>'
+          return
+        }
+
+        const rows = state.messages.map((m) => {
+          const selected = m.messageId === state.selectedMessageId ? 'selected' : ''
+          const sender = m.senderName || m.senderId || '未知发送人'
+          const chatLabel = !state.selectedChatId ? m.chatName || m.chatId : ''
+          const quoteHtml = m.parentId
+            ? `<div class="msg-quote" data-jump-parent="${esc(m.parentId)}" title="查看被引用消息">回复 ${esc(m.parentSenderName || m.parentId.slice(-8))}：${esc(m.parentTextContent || (m.parentMsgType ? `[${m.parentMsgType}]` : '消息未在本地库中'))}</div>`
+            : ''
+          const textHtml = m.textContent
+            ? `<div class="msg-text copyable">${esc(m.textContent)}</div>`
+            : `<div class="msg-empty-text">无纯文本内容，选择此条查看原始 JSON</div>`
+          const replyHint = m.parentId ? `<span>回复 ${esc(m.parentId.slice(-8))}</span>` : ''
+          return `<article class="msg-item ${selected}" data-msg-id="${esc(m.messageId)}" tabindex="0">
+            <div class="msg-head">
+              <div class="msg-who">
+                <button type="button" class="msg-sender" data-filter-sender="${esc(m.senderId)}" data-sender-name="${esc(sender)}">${esc(sender)}</button>
+                ${chatLabel ? `<button type="button" class="msg-chat-link" data-filter-chat="${esc(m.chatId)}">@ ${esc(chatLabel)}</button>` : ''}
+                <span class="badge">${esc(m.msgType || 'UNKNOWN')}</span>
+                ${m.isRecalled ? '<span class="badge badge-danger">已撤回</span>' : ''}
+              </div>
+              <span class="msg-time mono">${esc(formatTime(m.createTime))}</span>
+            </div>
+            ${quoteHtml}
+            ${textHtml}
+            <div class="msg-foot mono">
+              <span>ID ${esc(m.messageId)}</span>
+              ${replyHint}
+            </div>
+          </article>`
+        })
+
+        if (state.messagesHasMore) {
+          rows.push(
+            '<div class="list-footer"><button type="button" id="loadMoreMsgsBtn">加载更多消息</button></div>'
+          )
+        }
+        el.innerHTML = rows.join('')
+      }
+
+      async function selectMessage(messageId) {
+        state.selectedMessageId = messageId
+        state.selectedMessageContext = null
+        renderMessageList()
+        $('detailPane').innerHTML = '<div class="empty-state">正在加载消息详情…</div>'
+        try {
+          const data = await apiFetch(`/api/messages/${encodeURIComponent(messageId)}`)
+          state.selectedMessageDetail = data.message
+          renderMessageDetail()
+        } catch (err) {
+          $('detailPane').innerHTML = `<div class="detail-section"><div class="alert-banner">${esc(err.message)}</div></div>`
+        }
+      }
+
+      async function loadMessageContext(messageId) {
+        try {
+          const ctx = await apiFetch(`/api/messages/${encodeURIComponent(messageId)}/context?before=5&after=5`)
+          state.selectedMessageContext = ctx
+          renderMessageDetail()
+        } catch (err) {
+          showToast(`读取上下文失败: ${err.message}`)
+        }
+      }
+
+      function formatRawJson(raw) {
+        if (!raw) return '(空)'
+        try {
+          return JSON.stringify(JSON.parse(raw), null, 2)
+        } catch {
+          return String(raw)
+        }
+      }
+
+      function renderMessageDetail() {
+        const m = state.selectedMessageDetail
+        if (!m) {
+          $('detailPane').innerHTML = '<div class="empty-state">选择一条消息查看元数据、上下文与原始 JSON</div>'
+          return
+        }
+
+        const prettyJson = formatRawJson(m.rawJson)
+        const metaRows = [
+          ['messageId', m.messageId],
+          ['chatId', m.chatId],
+          ['会话名称', m.chatName || '-'],
+          ['senderId', m.senderId || '-'],
+          ['发送人', m.senderName || '-'],
+          ['消息类型', m.msgType || '-'],
+          ['发送时间', formatTime(m.createTime)],
+          ['更新时间', formatTime(m.updateTime)],
+          ['rootId', m.rootId || '-'],
+          ['parentId', m.parentId || '-'],
+          ['threadId', m.threadId || '-'],
+          ['是否撤回', m.isRecalled ? '是' : '否'],
+        ]
+
+        let ctxHtml = ''
+        if (state.selectedMessageContext) {
+          const { before = [], anchor, after = [] } = state.selectedMessageContext
+          const all = [...before, anchor, ...after].filter(Boolean)
+          ctxHtml = `<div class="context-list">${all
+            .map((item) => {
+              const isAnchor = item.messageId === anchor?.messageId
+              return `<div class="context-item ${isAnchor ? 'anchor' : ''}" data-jump-msg="${esc(item.messageId)}">
+                <div class="context-item-meta">
+                  <span>${esc(item.senderName || item.senderId || '未知')}</span>
+                  <span class="mono">${esc(formatShortTime(item.createTime))}</span>
+                </div>
+                <div>${esc(item.textContent || `[${item.msgType}]`)}</div>
+              </div>`
+            })
+            .join('')}</div>`
+        }
+
+        $('detailPane').innerHTML = `
+          <div class="detail-section">
+            <div class="detail-head">
+              <h2 class="detail-title">消息正文</h2>
+              <button type="button" class="btn-small btn-ghost" id="copyMsgTextBtn">复制正文</button>
+            </div>
+            <div class="msg-text copyable">${esc(m.textContent || '(无纯文本内容)')}</div>
+          </div>
+
+          <div class="detail-section">
+            <div class="detail-head">
+              <h2 class="detail-title">元数据</h2>
+              <button type="button" class="btn-small btn-ghost" id="loadCtxBtn">查看前后上下文</button>
+            </div>
+            <div class="meta-grid">
+              ${metaRows
+                .map(
+                  ([k, v]) => `<span class="meta-key">${esc(k)}</span><span class="meta-val mono copyable">${esc(v)}</span>`
+                )
+                .join('')}
+            </div>
+            ${ctxHtml}
+          </div>
+
+          <div class="detail-section">
+            <div class="detail-head">
+              <h2 class="detail-title">原始 JSON</h2>
+              <button type="button" class="btn-small btn-ghost" id="copyRawJsonBtn">复制 JSON</button>
+            </div>
+            <pre class="json-box copyable">${esc(prettyJson)}</pre>
+          </div>
+        `
+
+        $('copyMsgTextBtn').onclick = () => copyText(m.textContent || '', '正文')
+        $('copyRawJsonBtn').onclick = () => copyText(prettyJson, '原始 JSON')
+        $('loadCtxBtn').onclick = () => loadMessageContext(m.messageId)
+      }
+
+      async function loadChatters(reset = true) {
+        if (reset) state.chattersOffset = 0
+        const params = new URLSearchParams({
+          limit: String(PAGE_SIZE),
+          offset: String(state.chattersOffset),
+        })
+        if (state.chatterSearch.trim()) params.set('q', state.chatterSearch.trim())
+        const data = await apiFetch(`/api/chatters?${params.toString()}`)
+        const batch = data.chatters || []
+        state.chatters = reset ? batch : [...state.chatters, ...batch]
+        state.chattersHasMore = batch.length >= PAGE_SIZE
+        renderChatterTable()
+      }
+
+      function renderChatterTable() {
+        const wrap = $('chatterTableWrap')
+        if (state.chatters.length === 0) {
+          wrap.innerHTML = '<div class="empty-state">暂无联系人数据</div>'
+          return
+        }
+        const rows = state.chatters
+          .map((ch) => {
+            const display = ch.alias || ch.name || ch.enName || ch.chatterId
+            return `<tr>
+              <td>${esc(ch.name || '-')}</td>
+              <td>${esc(ch.alias || '-')}</td>
+              <td>${esc(ch.enName || '-')}</td>
+              <td><span class="badge">${esc(ch.chatterType || 'user')}</span></td>
+              <td class="mono">${ch.messageCount ?? 0}</td>
+              <td class="mono copyable">${esc(ch.chatterId)}</td>
+              <td>
+                <button type="button" class="btn-small" data-view-sender="${esc(ch.chatterId)}" data-view-sender-name="${esc(display)}">查看消息</button>
+              </td>
+            </tr>`
+          })
+          .join('')
+
+        const more = state.chattersHasMore
+          ? '<div class="list-footer"><button type="button" id="loadMoreChattersBtn">加载更多联系人</button></div>'
+          : ''
+
+        wrap.innerHTML = `<table class="data-table">
+          <thead>
+            <tr>
+              <th>姓名</th>
+              <th>备注</th>
+              <th>英文名</th>
+              <th>类型</th>
+              <th>消息数</th>
+              <th>Chatter ID</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>${more}`
+      }
+
+      function renderOverview() {
+        const s = state.stats
+        if (!s) return
+        const cards = [
+          ['已采集消息', String(s.messages)],
+          ['会话数', String(s.chats)],
+          ['联系人数', String(s.chatters)],
+          ['有效 Access Token', String(s.activeTokens)],
+          ['最早消息时间', formatTime(s.earliestMessageTime), true],
+          ['最新消息时间', formatTime(s.latestMessageTime), true],
+          ['服务运行时长', formatUptime(state.health?.uptimeSec), true],
+        ]
+
+        $('overviewStatsGrid').innerHTML = cards
+          .map(
+            ([label, value, small]) => `<div class="stat-card">
+              <span class="stat-label">${esc(label)}</span>
+              <span class="${small ? 'stat-value-sm mono' : 'stat-value'}">${esc(value)}</span>
+            </div>`
+          )
+          .join('')
+
+        const byType = s.byType || []
+        const total = s.messages || 1
+        if (byType.length === 0) {
+          $('typeTableWrap').innerHTML = '<div class="empty-state">暂无消息数据</div>'
+          return
+        }
+
+        $('typeTableWrap').innerHTML = `<table class="data-table">
+          <thead>
+            <tr>
+              <th>消息类型</th>
+              <th>数量</th>
+              <th>占比</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${byType
+              .map((row) => {
+                const pct = ((row.count / total) * 100).toFixed(1)
+                return `<tr>
+                  <td class="mono">${esc(row.msgType)}</td>
+                  <td class="mono">${row.count}</td>
+                  <td>
+                    <div style="display:flex;align-items:center;gap:8px">
+                      <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
+                      <span class="mono">${pct}%</span>
+                    </div>
+                  </td>
+                  <td><button type="button" class="btn-small" data-jump-type="${esc(row.msgType)}">筛选此类消息</button></td>
+                </tr>`
+              })
+              .join('')}
+          </tbody>
+        </table>`
+      }
+
+      async function refreshAll() {
+        try {
+          await Promise.all([checkHealth(), loadStats(), loadChats()])
+          if (state.tab === 'explorer') {
+            await loadMessages(true)
+          } else if (state.tab === 'chatters') {
+            await loadChatters(true)
+          } else {
+            renderOverview()
+          }
+        } catch (err) {
+          if (err.status === 401) {
+            localStorage.removeItem(TOKEN_KEY)
+            state.token = ''
+            showAuth('Access Token 无效或已被吊销，请重新输入。')
+          } else {
+            showToast(`刷新失败: ${err.message}`)
+          }
+        }
+      }
+
+      async function authenticate(token) {
+        const trimmed = String(token || '').trim()
+        if (!trimmed) {
+          showAuth('请输入有效的 Access Token。')
+          return
+        }
+        state.token = trimmed
+        $('authSubmitBtn').disabled = true
+        try {
+          await loadStats()
+          localStorage.setItem(TOKEN_KEY, trimmed)
+          showWorkspace()
+          await Promise.all([loadChats(), loadMessages(true)])
+        } catch (err) {
+          state.token = ''
+          localStorage.removeItem(TOKEN_KEY)
+          showAuth(err.status === 401 ? 'Access Token 无效或已被吊销。' : `连接失败: ${err.message}`)
+        } finally {
+          $('authSubmitBtn').disabled = false
+        }
+      }
+
+      function debounce(fn, delay = 240) {
+        let timer = null
+        return (...args) => {
+          clearTimeout(timer)
+          timer = setTimeout(() => fn(...args), delay)
+        }
+      }
+
+      // Event bindings
+      $('authForm').addEventListener('submit', (e) => {
+        e.preventDefault()
+        authenticate($('tokenInput').value)
+      })
+
+      $('topbarNav').addEventListener('click', (e) => {
+        const btn = e.target.closest('.nav-tab')
+        if (btn) switchTab(btn.dataset.tab)
+      })
+
+      $('refreshBtn').addEventListener('click', () => refreshAll())
+      $('backfillBtn').addEventListener('click', () => triggerBackfillChat())
+      $('syncChattersBtn').addEventListener('click', () => triggerSyncChatters())
+
+      $('logoutBtn').addEventListener('click', () => {
+        localStorage.removeItem(TOKEN_KEY)
+        state.token = ''
+        $('tokenInput').value = ''
+        $('autoRefresh').checked = false
+        clearInterval(state.autoRefreshTimer)
+        state.autoRefreshTimer = null
+        showAuth('')
+        $('tokenInput').focus()
+      })
+
+      $('autoRefresh').addEventListener('change', (e) => {
+        clearInterval(state.autoRefreshTimer)
+        state.autoRefreshTimer = null
+        if (e.target.checked) {
+          state.autoRefreshTimer = setInterval(() => {
+            if (state.token && !document.hidden) refreshAll()
+          }, 5000)
+        }
+      })
+
+      $('chatSearch').addEventListener(
+        'input',
+        debounce((e) => {
+          state.chatSearch = e.target.value
+          loadChats().catch(() => {})
+        })
+      )
+
+      $('chatList').addEventListener('click', (e) => {
+        const btn = e.target.closest('.chat-item')
+        if (!btn) return
+        state.selectedChatId = btn.dataset.chatId || ''
+        renderChatList()
+        loadMessages(true).catch((err) => showToast(err.message))
+      })
+
+      $('msgSearch').addEventListener(
+        'input',
+        debounce((e) => {
+          state.msgSearch = e.target.value
+          loadMessages(true).catch(() => {})
+        })
+      )
+
+      $('msgTypeFilter').addEventListener('change', (e) => {
+        state.msgType = e.target.value
+        loadMessages(true).catch(() => {})
+      })
+
+      $('msgOrder').addEventListener('change', (e) => {
+        state.msgOrder = e.target.value
+        loadMessages(true).catch(() => {})
+      })
+
+      $('resetFilterBtn').addEventListener('click', () => {
+        state.selectedChatId = ''
+        state.senderId = ''
+        state.senderLabel = ''
+        state.msgType = ''
+        state.msgSearch = ''
+        state.msgOrder = 'desc'
+        $('msgSearch').value = ''
+        $('msgTypeFilter').value = ''
+        $('msgOrder').value = 'desc'
+        renderChatList()
+        loadMessages(true).catch(() => {})
+      })
+
+      $('activeFilterChips').addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-clear]')
+        if (!btn) return
+        const kind = btn.dataset.clear
+        if (kind === 'chat') {
+          state.selectedChatId = ''
+          renderChatList()
+        } else if (kind === 'sender') {
+          state.senderId = ''
+          state.senderLabel = ''
+        } else if (kind === 'type') {
+          state.msgType = ''
+          $('msgTypeFilter').value = ''
+        }
+        loadMessages(true).catch(() => {})
+      })
+
+      $('messageList').addEventListener('click', (e) => {
+        if (e.target.id === 'loadMoreMsgsBtn') {
+          state.messagesOffset += PAGE_SIZE
+          loadMessages(false).catch((err) => showToast(err.message))
+          return
+        }
+        const senderBtn = e.target.closest('button[data-filter-sender]')
+        if (senderBtn) {
+          e.stopPropagation()
+          state.senderId = senderBtn.dataset.filterSender || ''
+          state.senderLabel = senderBtn.dataset.senderName || state.senderId
+          loadMessages(true).catch(() => {})
+          return
+        }
+        const chatBtn = e.target.closest('button[data-filter-chat]')
+        if (chatBtn) {
+          e.stopPropagation()
+          state.selectedChatId = chatBtn.dataset.filterChat || ''
+          renderChatList()
+          loadMessages(true).catch(() => {})
+          return
+        }
+        const quoteBtn = e.target.closest('[data-jump-parent]')
+        if (quoteBtn) {
+          e.stopPropagation()
+          selectMessage(quoteBtn.dataset.jumpParent)
+          return
+        }
+        const card = e.target.closest('.msg-item')
+        if (card) selectMessage(card.dataset.msgId)
+      })
+
+      $('messageList').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          const quoteBtn = e.target.closest('[data-jump-parent]')
+        if (quoteBtn) {
+          e.stopPropagation()
+          selectMessage(quoteBtn.dataset.jumpParent)
+          return
+        }
+        const card = e.target.closest('.msg-item')
+          if (card && e.target === card) {
+            e.preventDefault()
+            selectMessage(card.dataset.msgId)
+          }
+        }
+      })
+
+      $('detailPane').addEventListener('click', (e) => {
+        const ctx = e.target.closest('[data-jump-msg]')
+        if (ctx) selectMessage(ctx.dataset.jumpMsg)
+      })
+
+      $('chatterSearch').addEventListener(
+        'input',
+        debounce((e) => {
+          state.chatterSearch = e.target.value
+          loadChatters(true).catch(() => {})
+        })
+      )
+
+      $('chatterTableWrap').addEventListener('click', (e) => {
+        if (e.target.id === 'loadMoreChattersBtn') {
+          state.chattersOffset += PAGE_SIZE
+          loadChatters(false).catch(() => {})
+          return
+        }
+        const btn = e.target.closest('button[data-view-sender]')
+        if (btn) {
+          state.selectedChatId = ''
+          state.senderId = btn.dataset.viewSender || ''
+          state.senderLabel = btn.dataset.viewSenderName || state.senderId
+          renderChatList()
+          switchTab('explorer')
+          loadMessages(true).catch(() => {})
+        }
+      })
+
+      $('typeTableWrap').addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-jump-type]')
+        if (btn) {
+          state.msgType = btn.dataset.jumpType || ''
+          $('msgTypeFilter').value = state.msgType
+          switchTab('explorer')
+          loadMessages(true).catch(() => {})
+        }
+      })
+
+      // Boot
+      ;(async () => {
+        await checkHealth()
+        const hashMatch = location.hash.match(/token=([^&]+)/)
+        if (hashMatch) {
+          const fromHash = decodeURIComponent(hashMatch[1])
+          history.replaceState(null, '', location.pathname + location.search)
+          authenticate(fromHash)
+          return
+        }
+        const saved = localStorage.getItem(TOKEN_KEY)
+        if (saved) {
+          authenticate(saved)
+        } else {
+          showAuth('')
+          $('tokenInput').focus()
+        }
+      })()
+    </script>
+  </body>
+</html>

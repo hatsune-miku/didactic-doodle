@@ -1,0 +1,270 @@
+import { useEffect, useState } from 'react'
+
+import { Alert, Button, Dot, LogView, TextBox } from '@a1knla/cakeui'
+
+import { nativeBridge } from '../../../../../../../ports/bridge'
+import { useLogsStore } from '../../../../../../../store/logs'
+import { useModServicesStore } from '../../../../../../../store/mod-services'
+import { LibraryItem } from '../../../../../../../store/theme-library'
+
+import './index.scss'
+
+interface AccessTokenInfo {
+  id: string
+  name: string
+  tokenPrefix: string
+  createdAt: number
+  lastUsedAt?: number | null
+}
+
+interface CreatedTokenResult {
+  id: string
+  name: string
+  token: string
+  tokenPrefix: string
+}
+
+export default function ServicePanel({ item }: { item: LibraryItem }) {
+  const svc = item.theme?.service
+  const modId = item.entry.id
+  const status = useModServicesStore((state) => state.statuses[modId])
+  const busy = useModServicesStore((state) => Boolean(state.busyIds[modId]))
+  const startForItem = useModServicesStore((state) => state.startForItem)
+  const stop = useModServicesStore((state) => state.stop)
+  const restartForItem = useModServicesStore((state) => state.restartForItem)
+
+  const [showLogs, setShowLogs] = useState(false)
+  const [tokens, setTokens] = useState<AccessTokenInfo[]>([])
+  const [tokenName, setTokenName] = useState('')
+  const [createdToken, setCreatedToken] = useState<CreatedTokenResult | null>(null)
+  const [tokenBusy, setTokenBusy] = useState(false)
+  const [tokenError, setTokenError] = useState<string | null>(null)
+
+  const isRunning = Boolean(status?.running)
+  const port = status?.port ?? svc?.port ?? 19533
+
+  async function loadTokens() {
+    if (!svc?.tokenApi || !isRunning) return
+    try {
+      const resp = await nativeBridge.modServiceAdminRequest(modId, 'GET', svc.tokenApi)
+      if (resp.status >= 200 && resp.status < 300) {
+        const parsed = JSON.parse(resp.body) as { tokens?: AccessTokenInfo[] }
+        setTokens(Array.isArray(parsed.tokens) ? parsed.tokens : [])
+        setTokenError(null)
+      }
+    } catch {
+      // 服务刚启动监听尚未就绪时静默等待下一次刷新
+    }
+  }
+
+  useEffect(() => {
+    setCreatedToken(null)
+    setTokenError(null)
+    if (isRunning && svc?.tokenApi) {
+      const timer = setTimeout(() => {
+        loadTokens()
+      }, 350)
+      return () => clearTimeout(timer)
+    }
+    setTokens([])
+  }, [isRunning, svc?.tokenApi, modId])
+
+  if (!svc) return null
+
+  async function handleCreateToken() {
+    if (!svc?.tokenApi) return
+    setTokenBusy(true)
+    setTokenError(null)
+    try {
+      const name = tokenName.trim() || `token-${new Date().toISOString().slice(0, 10)}`
+      const resp = await nativeBridge.modServiceAdminRequest(modId, 'POST', svc.tokenApi, JSON.stringify({ name }))
+      if (resp.status >= 200 && resp.status < 300) {
+        const data = JSON.parse(resp.body) as CreatedTokenResult
+        setCreatedToken(data)
+        setTokenName('')
+        useLogsStore.getState().add(`已生成 Access Token: ${data.name}`)
+        await loadTokens()
+      } else {
+        setTokenError(`生成失败: HTTP ${resp.status}`)
+      }
+    } catch (error) {
+      setTokenError(`生成失败: ${String(error)}`)
+    } finally {
+      setTokenBusy(false)
+    }
+  }
+
+  async function handleRevokeToken(tokenId: string) {
+    if (!svc?.tokenApi) return
+    setTokenError(null)
+    try {
+      const resp = await nativeBridge.modServiceAdminRequest(
+        modId,
+        'DELETE',
+        `${svc.tokenApi.replace(/\/$/, '')}/${encodeURIComponent(tokenId)}`
+      )
+      if (resp.status >= 200 && resp.status < 300) {
+        useLogsStore.getState().add('已吊销 Access Token')
+        await loadTokens()
+      } else {
+        setTokenError(`吊销失败: HTTP ${resp.status}`)
+      }
+    } catch (error) {
+      setTokenError(`吊销失败: ${String(error)}`)
+    }
+  }
+
+  function handleCopy(text: string, label: string) {
+    navigator.clipboard
+      ?.writeText(text)
+      .then(() => {
+        useLogsStore.getState().add(`已复制${label}`)
+      })
+      .catch(() => {})
+  }
+
+  function buildMcpSnippet(token: string) {
+    const mcpUrl = `http://127.0.0.1:${port}${svc?.mcpPath || '/mcp'}`
+    return JSON.stringify(
+      {
+        mcpServers: {
+          [modId]: {
+            url: mcpUrl,
+            headers: {
+              Authorization: `Bearer ${token}`,
+            },
+          },
+        },
+      },
+      null,
+      2
+    )
+  }
+
+  return (
+    <section className="service-panel" aria-label="本地服务">
+      <div className="service-panel-head">
+        <div className="service-panel-status">
+          <Dot tone={isRunning ? 'success' : 'neutral'} />
+          <span className="service-panel-state">{isRunning ? '服务运行中' : '服务已停止'}</span>
+          <span className="service-panel-endpoint wal-copyable">
+            127.0.0.1:{port}
+            {status?.pid ? ` · PID ${status.pid}` : ''}
+          </span>
+        </div>
+        <div className="service-panel-controls">
+          {isRunning ? (
+            <>
+              <Button size="small" variant="ghost" disabled={busy} onClick={() => restartForItem(item)}>
+                重启
+              </Button>
+              <Button size="small" variant="ghost" disabled={busy} onClick={() => stop(modId)}>
+                停止
+              </Button>
+            </>
+          ) : (
+            <Button size="small" variant="primary" loading={busy} onClick={() => startForItem(item)}>
+              启动服务
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {status?.lastError && (
+        <Alert tone="danger" className="service-panel-alert">
+          <span className="wal-copyable">{status.lastError}</span>
+        </Alert>
+      )}
+
+      <div className="service-panel-tools">
+        {status?.dataDir && (
+          <Button size="small" variant="ghost" onClick={() => nativeBridge.openDirectory(status.dataDir)}>
+            打开数据目录
+          </Button>
+        )}
+        <Button size="small" variant="ghost" onClick={() => setShowLogs((value) => !value)}>
+          {showLogs ? '收起服务日志' : '服务日志'}
+        </Button>
+      </div>
+
+      {svc.tokenApi && isRunning && (
+        <div className="service-panel-tokens">
+          <div className="service-panel-token-create">
+            <TextBox
+              className="service-panel-token-input"
+              placeholder="令牌名称，如 cursor-mcp"
+              aria-label="新 Access Token 名称"
+              value={tokenName}
+              onChange={(event) => setTokenName(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && !tokenBusy) handleCreateToken()
+              }}
+            />
+            <Button size="small" loading={tokenBusy} onClick={handleCreateToken}>
+              生成 Token
+            </Button>
+          </div>
+
+          {tokenError && (
+            <Alert tone="danger" className="service-panel-alert">
+              <span className="wal-copyable">{tokenError}</span>
+            </Alert>
+          )}
+
+          {createdToken && (
+            <div className="service-panel-secret">
+              <p className="service-panel-secret-hint">新 Access Token 仅显示一次，请及时保存</p>
+              <code className="service-panel-secret-value wal-copyable">{createdToken.token}</code>
+              <div className="service-panel-secret-actions">
+                <Button size="small" onClick={() => handleCopy(createdToken.token, ' Access Token')}>
+                  复制 Token
+                </Button>
+                {svc.mcpPath && (
+                  <Button
+                    size="small"
+                    variant="ghost"
+                    onClick={() => handleCopy(buildMcpSnippet(createdToken.token), ' MCP 配置')}
+                  >
+                    复制 MCP 配置
+                  </Button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {tokens.length > 0 ? (
+            <ul className="service-panel-token-list">
+              {tokens.map((tokenItem) => (
+                <li key={tokenItem.id} className="service-panel-token-row">
+                  <span className="service-panel-token-meta">
+                    <span className="service-panel-token-name">{tokenItem.name}</span>
+                    <code className="service-panel-token-prefix wal-copyable">{tokenItem.tokenPrefix}...</code>
+                  </span>
+                  <Button size="small" variant="ghost" onClick={() => handleRevokeToken(tokenItem.id)}>
+                    吊销
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="service-panel-token-empty">暂无已签发的 Access Token</p>
+          )}
+        </div>
+      )}
+
+      {showLogs && (
+        <LogView className="service-panel-logs" aria-label="服务输出日志">
+          {(status?.logs?.length ?? 0) > 0 ? (
+            status!.logs.map((line, index) => (
+              <div key={index} className="service-panel-log-line wal-copyable">
+                {line}
+              </div>
+            ))
+          ) : (
+            <p className="service-panel-log-empty">暂无服务输出</p>
+          )}
+        </LogView>
+      )}
+    </section>
+  )
+}

@@ -1,0 +1,708 @@
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import http from 'node:http'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { FmsDatabase } from './db.mjs'
+import { parseIngestPayload } from './parser.mjs'
+import { handleMcpRequest } from './mcp.mjs'
+
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url))
+const UI_HTML_PATH = path.join(MODULE_DIR, 'ui.html')
+const MAX_BODY_BYTES = 10 * 1024 * 1024
+const DEFAULT_RATE_LIMIT_WINDOW_MS = 30 * 1000
+const DEFAULT_RATE_LIMIT_MAX = 60
+const SYNC_TASK_STALE_MS = 60 * 1000
+
+function createSlidingWindowLimiter(windowMs, maxRequests) {
+  const buckets = new Map()
+  return function check(key) {
+    const now = Date.now()
+    const cutoff = now - windowMs
+    let timestamps = buckets.get(key)
+    if (!timestamps) {
+      timestamps = []
+      buckets.set(key, timestamps)
+    }
+    while (timestamps.length > 0 && timestamps[0] <= cutoff) {
+      timestamps.shift()
+    }
+    if (timestamps.length >= maxRequests) {
+      const oldest = timestamps[0]
+      const retryAfterMs = Math.max(1000, oldest + windowMs - now)
+      return {
+        allowed: false,
+        limit: maxRequests,
+        remaining: 0,
+        resetEpochSec: Math.ceil((oldest + windowMs) / 1000),
+        retryAfterSec: Math.ceil(retryAfterMs / 1000),
+      }
+    }
+    timestamps.push(now)
+    // 清理长期不活跃的桶，防止内存堆积
+    if (buckets.size > 200) {
+      for (const [k, list] of buckets.entries()) {
+        if (list.length === 0 || list[list.length - 1] <= cutoff) {
+          buckets.delete(k)
+        }
+      }
+    }
+    return {
+      allowed: true,
+      limit: maxRequests,
+      remaining: Math.max(0, maxRequests - timestamps.length),
+      resetEpochSec: Math.ceil((timestamps[0] + windowMs) / 1000),
+      retryAfterSec: 0,
+    }
+  }
+}
+
+function safeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length === 0 || b.length === 0) {
+    return false
+  }
+  const ba = Buffer.from(a, 'utf8')
+  const bb = Buffer.from(b, 'utf8')
+  if (ba.length !== bb.length) {
+    return false
+  }
+  return crypto.timingSafeEqual(ba, bb)
+}
+
+function isAllowedIngestOrigin(origin) {
+  if (!origin || origin === 'null') {
+    return true
+  }
+  return origin.startsWith('file://') || origin.startsWith('native-resource://')
+}
+
+function ingestCorsHeaders(req) {
+  const origin = req.headers.origin
+  if (!isAllowedIngestOrigin(origin)) {
+    return {}
+  }
+  return {
+    'Access-Control-Allow-Origin': origin || '*',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, X-FMS-Ingest-Token',
+    'Access-Control-Allow-Private-Network': 'true',
+  }
+}
+
+function extractBearerOrHeaderToken(req) {
+  const auth = req.headers.authorization || ''
+  if (auth.toLowerCase().startsWith('bearer ')) {
+    return auth.slice(7).trim()
+  }
+  const header = req.headers['x-fms-token']
+  return typeof header === 'string' ? header.trim() : ''
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0
+    const chunks = []
+    req.on('data', (chunk) => {
+      size += chunk.length
+      if (size > MAX_BODY_BYTES) {
+        reject(new Error('Payload too large'))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim()
+      if (!raw) {
+        resolve({})
+        return
+      }
+      try {
+        resolve(JSON.parse(raw))
+      } catch {
+        reject(new Error('Invalid JSON'))
+      }
+    })
+    req.on('error', reject)
+  })
+}
+
+function sendJson(res, status, data, extraHeaders = {}) {
+  const body = data === null ? '' : JSON.stringify(data)
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    ...extraHeaders,
+  })
+  res.end(body)
+}
+
+export function createFmsServer({
+  port = 19533,
+  host = '127.0.0.1',
+  dataDir = path.join(process.cwd(), 'data'),
+  dbPath,
+  ingestToken = '',
+  adminToken = '',
+  rateLimitWindowMs = DEFAULT_RATE_LIMIT_WINDOW_MS,
+  rateLimitMax = DEFAULT_RATE_LIMIT_MAX,
+} = {}) {
+  const resolvedDbPath = dbPath || path.join(dataDir, 'fms.db')
+  const db = new FmsDatabase(resolvedDbPath)
+  const effectiveIngestToken = ingestToken || crypto.randomBytes(24).toString('hex')
+  const effectiveAdminToken = adminToken || effectiveIngestToken
+  const startedAt = Date.now()
+  const checkRateLimit = createSlidingWindowLimiter(rateLimitWindowMs, rateLimitMax)
+
+  // 本地任务桥接：WebUI / MCP 发起只读历史拉取或联系人补全任务，由飞书侧注入脚本轮询执行
+  let bridgeLastSeenAt = 0
+  const tasks = []
+  const taskWaiters = new Map()
+  const MAX_TASKS = 30
+
+  function isBridgeOnline() {
+    return bridgeLastSeenAt > 0 && Date.now() - bridgeLastSeenAt < 15000
+  }
+
+  function findTask(id) {
+    return tasks.find((t) => t.id === id) || null
+  }
+
+  function pushTask(type, params) {
+    const now = Date.now()
+    const task = {
+      id: crypto.randomUUID(),
+      type,
+      params,
+      status: 'queued',
+      fetchedMessages: 0,
+      fetchedChatters: 0,
+      reachedBeginning: false,
+      error: null,
+      createdAt: now,
+      updatedAt: now,
+    }
+    tasks.unshift(task)
+    if (tasks.length > MAX_TASKS) {
+      tasks.length = MAX_TASKS
+    }
+    return task
+  }
+
+  function notifyTaskWaiters(task) {
+    if (task.status !== 'done' && task.status !== 'error') {
+      return
+    }
+    const waiters = taskWaiters.get(task.id)
+    if (waiters) {
+      taskWaiters.delete(task.id)
+      for (const resolve of waiters) {
+        resolve(task)
+      }
+    }
+  }
+
+  function waitForTask(taskId, timeoutMs = 15000) {
+    const existing = findTask(taskId)
+    if (!existing || existing.status === 'done' || existing.status === 'error') {
+      return Promise.resolve(existing)
+    }
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        const list = taskWaiters.get(taskId)
+        if (list) {
+          const next = list.filter((fn) => fn !== done)
+          if (next.length > 0) taskWaiters.set(taskId, next)
+          else taskWaiters.delete(taskId)
+        }
+        resolve(findTask(taskId))
+      }, timeoutMs)
+      const done = (task) => {
+        clearTimeout(timer)
+        resolve(task)
+      }
+      const list = taskWaiters.get(taskId) || []
+      list.push(done)
+      taskWaiters.set(taskId, list)
+    })
+  }
+
+  function findActiveSyncTask() {
+    const now = Date.now()
+    for (const task of tasks) {
+      if (task.status === 'queued' || task.status === 'dispatched' || task.status === 'running') {
+        if (now - task.updatedAt > SYNC_TASK_STALE_MS) {
+          task.status = 'error'
+          task.error = 'Task expired'
+          task.updatedAt = now
+          notifyTaskWaiters(task)
+          continue
+        }
+        return task
+      }
+    }
+    return null
+  }
+
+  const syncController = {
+    isBridgeOnline,
+    getBridgeLastSeenAt: () => bridgeLastSeenAt || null,
+    listTasks: () => tasks.slice(0, 20),
+    getTask: findTask,
+    enqueueBackfillChat({ chatId, count = 50, beforePosition = null } = {}) {
+      if (typeof chatId !== 'string') {
+        throw new Error('chatId must be a single chat ID string')
+      }
+      const id = chatId.trim()
+      if (!id || /[\s,;|*]/.test(id)) {
+        throw new Error('chatId must be a single valid chat ID')
+      }
+      const active = findActiveSyncTask()
+      if (active) {
+        const err = new Error(`A sync task (${active.type}) is already in progress; please wait until it finishes`)
+        err.status = 429
+        throw err
+      }
+      const safeCount = Math.min(Math.max(Number(count) || 50, 1), 200)
+      const explicitPos = beforePosition !== null && beforePosition !== undefined && beforePosition !== ''
+        ? Number(beforePosition)
+        : null
+      const startPos = Number.isFinite(explicitPos) && explicitPos > 0 ? explicitPos : db.getChatMinPosition(id)
+      return pushTask('backfill_chat', {
+        chatId: id,
+        count: safeCount,
+        beforePosition: startPos,
+      })
+    },
+    enqueueSyncChatters({ chatterIds } = {}) {
+      const active = findActiveSyncTask()
+      if (active) {
+        const err = new Error(`A sync task (${active.type}) is already in progress; please wait until it finishes`)
+        err.status = 429
+        throw err
+      }
+      const list =
+        Array.isArray(chatterIds) && chatterIds.length > 0
+          ? [...new Set(chatterIds.map((x) => String(x).trim()).filter(Boolean))].slice(0, 200)
+          : db.listUnnamedSenderIds(150)
+      if (list.length === 0) {
+        return null
+      }
+      return pushTask('sync_chatters', { chatterIds: list })
+    },
+    waitForTask,
+  }
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url || '/', `http://${host}:${port}`)
+    const pathname = url.pathname
+
+    // 1. Ingest / Bridge CORS 预检（仅放行飞书 WebView 来源）
+    if (req.method === 'OPTIONS' && (pathname === '/ingest' || pathname.startsWith('/bridge/'))) {
+      const cors = ingestCorsHeaders(req)
+      if (Object.keys(cors).length === 0) {
+        sendJson(res, 403, { error: 'Origin not allowed' })
+        return
+      }
+      res.writeHead(204, cors)
+      res.end()
+      return
+    }
+
+    // 1.5 内置数据检视 WebUI（静态页面不含任何聊天数据，登录后通过 Access Token 调 /api/*）
+    if (req.method === 'GET' && (pathname === '/' || pathname === '/ui' || pathname === '/ui/')) {
+      try {
+        const html = fs.readFileSync(UI_HTML_PATH, 'utf8')
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': Buffer.byteLength(html),
+          'Cache-Control': 'no-store',
+        })
+        res.end(html)
+      } catch (err) {
+        sendJson(res, 500, { error: `Failed to load WebUI: ${String(err?.message || err)}` })
+      }
+      return
+    }
+
+    // 2. 健康检查（不含敏感聊天数据）
+    if (req.method === 'GET' && pathname === '/health') {
+      const stats = db.getStats()
+      sendJson(res, 200, {
+        ok: true,
+        service: 'feishu-message-server',
+        version: '0.2.0',
+        uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+        bridgeOnline: isBridgeOnline(),
+        stats: {
+          messages: stats.messages,
+          chats: stats.chats,
+          chatters: stats.chatters,
+        },
+      })
+      return
+    }
+
+    // 2.5 飞书侧只读任务桥接端点（需 X-FMS-Ingest-Token）
+    if (pathname.startsWith('/bridge/')) {
+      const cors = ingestCorsHeaders(req)
+      if (Object.keys(cors).length === 0) {
+        sendJson(res, 403, { error: 'Origin not allowed' })
+        return
+      }
+      const token = String(req.headers['x-fms-ingest-token'] || '')
+      if (!safeEqual(token, effectiveIngestToken)) {
+        sendJson(res, 401, { error: 'Invalid ingest token' }, cors)
+        return
+      }
+      bridgeLastSeenAt = Date.now()
+
+      if (req.method === 'GET' && pathname === '/bridge/tasks') {
+        const pending = []
+        for (let i = tasks.length - 1; i >= 0; i--) {
+          if (tasks[i].status === 'queued') {
+            tasks[i].status = 'dispatched'
+            tasks[i].updatedAt = Date.now()
+            pending.push(tasks[i])
+          }
+        }
+        sendJson(res, 200, { tasks: pending }, cors)
+        return
+      }
+
+      if (req.method === 'POST' && pathname.startsWith('/bridge/tasks/') && pathname.endsWith('/report')) {
+        const taskId = decodeURIComponent(pathname.slice('/bridge/tasks/'.length, -'/report'.length))
+        const task = findTask(taskId)
+        if (!task) {
+          sendJson(res, 404, { error: 'Task not found' }, cors)
+          return
+        }
+        try {
+          const body = await readJsonBody(req)
+          if (body.status && ['running', 'done', 'error'].includes(body.status)) {
+            task.status = body.status
+          }
+          if (Number.isFinite(Number(body.fetchedMessages))) {
+            task.fetchedMessages = Number(body.fetchedMessages)
+          }
+          if (Number.isFinite(Number(body.fetchedChatters))) {
+            task.fetchedChatters = Number(body.fetchedChatters)
+          }
+          if (typeof body.reachedBeginning === 'boolean') {
+            task.reachedBeginning = body.reachedBeginning
+          }
+          if (body.error !== undefined) {
+            task.error = body.error ? String(body.error) : null
+          }
+          task.updatedAt = Date.now()
+          notifyTaskWaiters(task)
+          sendJson(res, 200, { ok: true, task }, cors)
+        } catch (err) {
+          sendJson(res, 400, { error: String(err?.message || err) }, cors)
+        }
+        return
+      }
+
+      sendJson(res, 404, { error: 'Not found' }, cors)
+      return
+    }
+
+    // 3. 飞书采集写入端点（需 X-FMS-Ingest-Token）
+    if (req.method === 'POST' && pathname === '/ingest') {
+      const cors = ingestCorsHeaders(req)
+      if (Object.keys(cors).length === 0) {
+        sendJson(res, 403, { error: 'Origin not allowed' })
+        return
+      }
+      const token = String(req.headers['x-fms-ingest-token'] || '')
+      if (!safeEqual(token, effectiveIngestToken)) {
+        sendJson(res, 401, { error: 'Invalid ingest token' }, cors)
+        return
+      }
+      bridgeLastSeenAt = Date.now()
+      try {
+        const body = await readJsonBody(req)
+        const parsed = parseIngestPayload(body)
+        const written = db.upsertIngest(parsed)
+        if (written.messages > 0) {
+          console.log(`[FMS] ingested messages=${written.messages} chats=${written.chats} chatters=${written.chatters}`)
+        }
+        sendJson(res, 200, { ok: true, written }, cors)
+      } catch (err) {
+        sendJson(res, 400, { error: String(err?.message || err) }, cors)
+      }
+      return
+    }
+
+    // 4. Access Token 管理端点（仅限 WAL 管理进程携带 X-FMS-Admin-Token 访问，无 CORS）
+    if (pathname === '/api/tokens' || pathname.startsWith('/api/tokens/')) {
+      const adminHeader = String(req.headers['x-fms-admin-token'] || '')
+      if (!safeEqual(adminHeader, effectiveAdminToken)) {
+        sendJson(res, 401, { error: 'Invalid admin token' })
+        return
+      }
+      if (req.method === 'GET' && pathname === '/api/tokens') {
+        sendJson(res, 200, { tokens: db.listAccessTokens() })
+        return
+      }
+      if (req.method === 'POST' && pathname === '/api/tokens') {
+        try {
+          const body = await readJsonBody(req)
+          const created = db.createAccessToken(body?.name || 'default')
+          console.log(`[FMS] created access token: ${created.name} (${created.tokenPrefix}...)`)
+          sendJson(res, 201, created)
+        } catch (err) {
+          sendJson(res, 400, { error: String(err?.message || err) })
+        }
+        return
+      }
+      if (req.method === 'DELETE' && pathname.startsWith('/api/tokens/')) {
+        const id = decodeURIComponent(pathname.slice('/api/tokens/'.length))
+        const revoked = db.revokeAccessToken(id)
+        sendJson(res, revoked ? 200 : 404, { ok: revoked })
+        return
+      }
+      sendJson(res, 405, { error: 'Method not allowed' })
+      return
+    }
+
+    // 5. 对外查询 REST API & MCP 端点（统一频率限制 30 秒 60 次 + 强制校验 Access Token）
+    const isProtectedRead = pathname === '/mcp' || pathname.startsWith('/api/')
+    if (isProtectedRead) {
+      const accessToken = extractBearerOrHeaderToken(req)
+      const rateKey = accessToken
+        ? `tok:${crypto.createHash('sha256').update(accessToken, 'utf8').digest('hex').slice(0, 16)}`
+        : `ip:${req.socket?.remoteAddress || 'local'}`
+      const rate = checkRateLimit(rateKey)
+      const rateHeaders = {
+        'X-RateLimit-Limit': String(rate.limit),
+        'X-RateLimit-Remaining': String(rate.remaining),
+        'X-RateLimit-Reset': String(rate.resetEpochSec),
+      }
+      if (!rate.allowed) {
+        const headers = { ...rateHeaders, 'Retry-After': String(rate.retryAfterSec) }
+        const message = `Rate limit exceeded: max ${rate.limit} requests per ${Math.round(rateLimitWindowMs / 1000)} seconds`
+        if (pathname === '/mcp') {
+          sendJson(res, 429, { jsonrpc: '2.0', id: null, error: { code: -32029, message } }, headers)
+        } else {
+          sendJson(res, 429, { error: message, retryAfterSec: rate.retryAfterSec }, headers)
+        }
+        return
+      }
+
+      const verified = db.verifyAccessToken(accessToken)
+      if (!verified) {
+        sendJson(res, 401, { error: 'Unauthorized: valid Access Token required' }, rateHeaders)
+        return
+      }
+
+      if (pathname === '/mcp') {
+        if (req.method !== 'POST') {
+          sendJson(res, 405, { error: 'MCP endpoint expects POST JSON-RPC 2.0' }, rateHeaders)
+          return
+        }
+        try {
+          const body = await readJsonBody(req)
+          const result = await handleMcpRequest(db, body, syncController)
+          sendJson(res, result.status, result.body, rateHeaders)
+        } catch (err) {
+          sendJson(
+            res,
+            400,
+            {
+              jsonrpc: '2.0',
+              id: null,
+              error: { code: -32700, message: String(err?.message || err) },
+            },
+            rateHeaders
+          )
+        }
+        return
+      }
+
+      if (req.method === 'GET' && pathname === '/api/stats') {
+        sendJson(
+          res,
+          200,
+          {
+            ...db.getStats(),
+            bridgeOnline: isBridgeOnline(),
+            bridgeLastSeenAt: bridgeLastSeenAt || null,
+            unnamedSenderCount: db.listUnnamedSenderIds(300).length,
+          },
+          rateHeaders
+        )
+        return
+      }
+
+      if (req.method === 'GET' && pathname === '/api/sync/tasks') {
+        sendJson(
+          res,
+          200,
+          {
+            bridgeOnline: isBridgeOnline(),
+            bridgeLastSeenAt: bridgeLastSeenAt || null,
+            unnamedSenderCount: db.listUnnamedSenderIds(300).length,
+            tasks: syncController.listTasks(),
+          },
+          rateHeaders
+        )
+        return
+      }
+
+      if (req.method === 'GET' && pathname.startsWith('/api/sync/tasks/')) {
+        const taskId = decodeURIComponent(pathname.slice('/api/sync/tasks/'.length))
+        const task = findTask(taskId)
+        if (!task) {
+          sendJson(res, 404, { error: 'Task not found' }, rateHeaders)
+          return
+        }
+        sendJson(res, 200, { bridgeOnline: isBridgeOnline(), task }, rateHeaders)
+        return
+      }
+
+      if (req.method === 'POST' && pathname === '/api/sync/backfill-chat') {
+        try {
+          const body = await readJsonBody(req)
+          const task = syncController.enqueueBackfillChat(body)
+          sendJson(res, 202, { ok: true, bridgeOnline: isBridgeOnline(), task }, rateHeaders)
+        } catch (err) {
+          sendJson(res, err?.status || 400, { error: String(err?.message || err) }, rateHeaders)
+        }
+        return
+      }
+
+      if (req.method === 'POST' && pathname === '/api/sync/chatters') {
+        try {
+          const body = await readJsonBody(req)
+          const task = syncController.enqueueSyncChatters(body)
+          sendJson(
+            res,
+            task ? 202 : 200,
+            {
+              ok: true,
+              bridgeOnline: isBridgeOnline(),
+              task,
+              message: task ? undefined : '当前没有待补全姓名的发送人',
+            },
+            rateHeaders
+          )
+        } catch (err) {
+          sendJson(res, err?.status || 400, { error: String(err?.message || err) }, rateHeaders)
+        }
+        return
+      }
+
+      if (req.method === 'GET' && pathname === '/api/chats') {
+        const chats = db.listChats({
+          q: url.searchParams.get('q') || '',
+          limit: url.searchParams.get('limit') || 50,
+          offset: url.searchParams.get('offset') || 0,
+        })
+        sendJson(res, 200, { chats }, rateHeaders)
+        return
+      }
+
+      if (req.method === 'GET' && pathname === '/api/chatters') {
+        const chatters = db.listChatters({
+          q: url.searchParams.get('q') || '',
+          limit: url.searchParams.get('limit') || 50,
+          offset: url.searchParams.get('offset') || 0,
+        })
+        sendJson(res, 200, { chatters }, rateHeaders)
+        return
+      }
+
+      if (req.method === 'GET' && pathname === '/api/messages') {
+        const messages = db.queryMessages({
+          chatId: url.searchParams.get('chatId') || url.searchParams.get('chat_id') || '',
+          senderId: url.searchParams.get('senderId') || url.searchParams.get('sender_id') || '',
+          q: url.searchParams.get('q') || '',
+          msgType: url.searchParams.get('type') || url.searchParams.get('msgType') || '',
+          since: url.searchParams.get('since'),
+          until: url.searchParams.get('until'),
+          limit: url.searchParams.get('limit') || 50,
+          offset: url.searchParams.get('offset') || 0,
+          order: url.searchParams.get('order') || 'desc',
+          includeRaw: url.searchParams.get('includeRaw') === '1',
+        })
+        sendJson(res, 200, { messages }, rateHeaders)
+        return
+      }
+
+      if (req.method === 'GET' && pathname.startsWith('/api/messages/')) {
+        const rest = pathname.slice('/api/messages/'.length)
+        if (rest.endsWith('/context')) {
+          const messageId = decodeURIComponent(rest.slice(0, -'/context'.length))
+          const ctx = db.getMessageContext(
+            messageId,
+            url.searchParams.get('before') || 5,
+            url.searchParams.get('after') || 5
+          )
+          if (!ctx) {
+            sendJson(res, 404, { error: 'Message not found' }, rateHeaders)
+            return
+          }
+          sendJson(res, 200, ctx, rateHeaders)
+          return
+        }
+        const messageId = decodeURIComponent(rest)
+        const message = db.getMessageById(messageId, true)
+        if (!message) {
+          sendJson(res, 404, { error: 'Message not found' }, rateHeaders)
+          return
+        }
+        sendJson(res, 200, { message }, rateHeaders)
+        return
+      }
+    }
+
+    sendJson(res, 404, { error: 'Not found' })
+  })
+
+  return {
+    server,
+    db,
+    ingestToken: effectiveIngestToken,
+    adminToken: effectiveAdminToken,
+    start() {
+      return new Promise((resolve, reject) => {
+        server.once('error', reject)
+        server.listen(port, host, () => {
+          const addr = server.address()
+          const actualPort = typeof addr === 'object' && addr ? addr.port : port
+          console.log(`[FMS] listening on http://${host}:${actualPort} (db=${resolvedDbPath})`)
+          resolve({ host, port: actualPort })
+        })
+      })
+    },
+    stop() {
+      return new Promise((resolve) => {
+        server.close(() => {
+          db.close()
+          resolve()
+        })
+      })
+    },
+  }
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
+if (isMain) {
+  const port = Number(process.env.FMS_PORT || process.env.WAL_SERVICE_PORT || 19533)
+  const dataDir = process.env.FMS_DATA_DIR || process.env.WAL_SERVICE_DATA_DIR || path.join(process.cwd(), 'data')
+  const ingestToken = process.env.FMS_INGEST_TOKEN || process.env.WAL_SERVICE_TOKEN || ''
+  const adminToken = process.env.FMS_ADMIN_TOKEN || ingestToken
+
+  const instance = createFmsServer({ port, dataDir, ingestToken, adminToken })
+  instance.start().catch((err) => {
+    console.error(`[FMS] failed to start: ${err?.message || err}`)
+    process.exit(1)
+  })
+
+  const shutdown = () => {
+    instance.stop().finally(() => process.exit(0))
+  }
+  process.on('SIGINT', shutdown)
+  process.on('SIGTERM', shutdown)
+}

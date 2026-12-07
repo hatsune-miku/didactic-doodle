@@ -46,7 +46,7 @@ export default function ActionBar({
   const percent = engine.maxProgress
     ? Math.min(100, Math.round((engine.currentProgress / engine.maxProgress) * 100))
     : null
-  const operationName = engine.lastOperation === 'restore' ? '恢复原版' : '应用主题'
+  const operationName = engine.lastOperation === 'restore' ? '恢复原版' : '应用 Mod'
   const showError = Boolean(engine.lastError) && !engine.permissionAction && !working
 
   return (
@@ -119,14 +119,14 @@ export default function ActionBar({
               恢复原版
             </Button>
           )}
-          {/* 没有启用的主题时只剩恢复原版，它不是需要强调的主要操作。 */}
+          {/* 没有启用的 Mod 时只剩恢复原版，它不是需要强调的主要操作。 */}
           <Button
             variant={enabledCount ? 'primary' : 'default'}
             loading={working}
             disabled={libraryBusy || !loaded || lark.exiting}
             onClick={enabledCount ? onApply : onRestore}
           >
-            {enabledCount ? '应用主题' : '恢复原版'}
+            {enabledCount ? '应用 Mod' : '恢复原版'}
           </Button>
         </div>
       </div>

@@ -1,0 +1,160 @@
+.service-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--cake-border);
+  border-radius: 8px;
+  background: var(--cake-surface);
+
+  .service-panel-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .service-panel-status {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .service-panel-state {
+    font-size: 13px;
+    font-weight: 500;
+  }
+
+  .service-panel-endpoint {
+    color: var(--cake-muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+  }
+
+  .service-panel-controls {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .service-panel-tools {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-left: -8px;
+  }
+
+  .service-panel-alert {
+    overflow-wrap: anywhere;
+  }
+
+  .service-panel-tokens {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 10px;
+    border-top: 1px solid var(--cake-border);
+  }
+
+  .service-panel-token-create {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .service-panel-token-input {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  .service-panel-secret {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+    border: 1px solid var(--cake-border);
+    border-radius: 6px;
+    background: var(--cake-bg);
+  }
+
+  .service-panel-secret-hint {
+    color: var(--cake-muted);
+    font-size: 12px;
+  }
+
+  .service-panel-secret-value {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+
+  .service-panel-secret-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .service-panel-token-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .service-panel-token-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 8px;
+    border: 1px solid var(--cake-border);
+    border-radius: 6px;
+  }
+
+  .service-panel-token-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .service-panel-token-name {
+    font-size: 12px;
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .service-panel-token-prefix {
+    color: var(--cake-muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+  }
+
+  .service-panel-token-empty {
+    color: var(--cake-muted);
+    font-size: 12px;
+  }
+
+  .service-panel-logs {
+    max-height: 160px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    line-height: 1.5;
+  }
+
+  .service-panel-log-line {
+    overflow-wrap: anywhere;
+  }
+
+  .service-panel-log-empty {
+    color: var(--cake-muted);
+  }
+}

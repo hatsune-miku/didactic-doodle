@@ -54,7 +54,7 @@ export default function Inspector({
       value={tab}
       onValueChange={(value) => onTabChange(value as InspectorTab)}
     >
-      <TabList className="inspector-tabs" aria-label="主题详情和运行记录">
+      <TabList className="inspector-tabs" aria-label="Mod 详情和运行记录">
         <Tab value="detail">详情</Tab>
         <Tab value="log">
           运行记录

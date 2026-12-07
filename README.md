@@ -1,14 +1,15 @@
 # Wal Assistant Lark
 
-Wal Assistant Lark 是一个基于 Tauri 2、React 和 Vite 的桌面工具，用于给飞书客户端应用主题补丁，支持主题导入、组合、排序、应用和恢复原版。主界面保留必要的飞书进程操作。
+Wal Assistant Lark 是一个基于 Tauri 2、React 和 Vite 的桌面 Mod 工具，用于给飞书客户端注入和组合 Mod 补丁（外观主题、功能脚本、本地托管服务），支持 Mod 导入、组合、排序、应用、本地服务托管与恢复原版。主界面保留必要的飞书进程操作。
 
 支持 Windows 与 macOS。Windows 通过注册表定位飞书；macOS 识别「应用程序」目录中的飞书应用包。
 
 ## 目录说明
 
 - `src/`：主应用前端源码。
-- `src-tauri/`：Tauri/Rust 原生端源码与桌面应用配置。
-- `src-editor/`：独立的主题编辑器前端，和主桌面应用分开安装依赖、分开构建。
+- `src-tauri/`：Tauri/Rust 原生端源码、系统托盘与本地服务托管管理器。
+- `src-editor/`：独立的 Mod 编辑器前端，和主桌面应用分开安装依赖、分开构建。
+- `mods/`：内置示例 Mod，包含飞书消息实时采集与本地 MCP 服务（`feishu-message-server`）。
 
 ## 前端约束
 
@@ -104,9 +105,9 @@ yarn kfc:publish --version 0.1.8
 
 Mac ZIP 包包含完整 `.app` 和 `launch.command`。启动脚本会恢复 KFC 解压时丢失的执行权限，并透传启动参数。版本号必须与 `src-tauri/tauri.conf.json` 一致。仅打包不发布时只执行第一条命令。
 
-## 单独运行主题编辑器
+## 单独运行 Mod 编辑器
 
-主题编辑器位于 `src-editor/`，它不是 Tauri 桌面应用的一部分。需要单独进入目录安装依赖：
+Mod 编辑器位于 `src-editor/`，它不是 Tauri 桌面应用的一部分。需要单独进入目录安装依赖：
 
 ```powershell
 cd src-editor
@@ -114,7 +115,7 @@ yarn install
 yarn dev
 ```
 
-构建主题编辑器：
+构建 Mod 编辑器：
 
 ```powershell
 yarn build

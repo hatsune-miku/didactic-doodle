@@ -38,6 +38,30 @@ export function themeDisplayName(item: LibraryItem): string {
   return item.theme?.name?.trim() || item.entry.id
 }
 
+function interpolateServicePlaceholders(
+  theme: WalTheme,
+  modId: string,
+  port: number,
+  token: string,
+  dataDir: string
+): WalTheme {
+  const nextAsarPatches: WalTheme['asarPatches'] = {}
+  for (const [asar, patches] of Object.entries(theme.asarPatches || {})) {
+    nextAsarPatches[asar] = (patches || []).map((patch) => {
+      if (!patch.customScript) {
+        return patch
+      }
+      const script = patch.customScript
+        .replace(/\{\{WAL_SERVICE_PORT\}\}/g, String(port))
+        .replace(/\{\{WAL_SERVICE_TOKEN\}\}/g, token)
+        .replace(/\{\{WAL_SERVICE_DATA_DIR\}\}/g, dataDir.replace(/\\/g, '\\\\'))
+        .replace(/\{\{WAL_MOD_ID\}\}/g, modId)
+      return { ...patch, customScript: script }
+    })
+  }
+  return { ...theme, asarPatches: nextAsarPatches }
+}
+
 async function persist(items: LibraryItem[]) {
   const manifest: ThemeManifest = { themes: items.map((item) => item.entry) }
   await nativeBridge.writeThemeManifest(JSON.stringify(manifest, null, 2))
@@ -60,7 +84,7 @@ export const useThemeLibraryStore = create<ThemeLibraryStore>((set, get) => ({
           typeof entry.enabled === 'boolean'
       )
     ) {
-      throw new Error('主题清单格式错误：需要包含 id、fileName 和 enabled 的 themes 列表。')
+      throw new Error('Mod 清单格式错误：需要包含 id、fileName 和 enabled 的 themes 列表。')
     }
     const entries = manifest.themes
     const items = await Promise.all(
@@ -95,19 +119,24 @@ export const useThemeLibraryStore = create<ThemeLibraryStore>((set, get) => ({
 
     const items = get().items
     const index = items.findIndex((item) => item.entry.id === id)
+    const sourceDir = picked.sourceDir || undefined
     let nextItems: LibraryItem[]
     if (index >= 0) {
-      // 同 id 覆盖：保留原有启用状态与列表位置，只更新文件名与内容
-      const entry: ThemeEntry = { ...items[index].entry, fileName }
+      // 同 id 覆盖：保留原有启用状态与列表位置，更新文件名、内容与源目录
+      const entry: ThemeEntry = {
+        ...items[index].entry,
+        fileName,
+        sourceDir: sourceDir ?? items[index].entry.sourceDir,
+      }
       nextItems = items.map((item, i) => (i === index ? { entry, theme, parseError: false } : item))
     } else {
-      const entry: ThemeEntry = { id, fileName, enabled: true }
+      const entry: ThemeEntry = { id, fileName, enabled: true, ...(sourceDir ? { sourceDir } : {}) }
       nextItems = [...items, { entry, theme, parseError: false }]
     }
 
     await persist(nextItems)
     set({ items: nextItems })
-    log(`已${index >= 0 ? '更新' : '导入'}主题: ${theme.name?.trim() || id}`)
+    log(`已${index >= 0 ? '更新' : '导入'} Mod: ${theme.name?.trim() || id}`)
   },
 
   async removeTheme(id) {
@@ -151,9 +180,15 @@ export const useThemeLibraryStore = create<ThemeLibraryStore>((set, get) => ({
     for (const item of enabled) {
       try {
         const content = await nativeBridge.readTheme(item.entry.fileName)
-        themes.push(decodeTheme(content))
+        const decoded = decodeTheme(content)
+        if (decoded.service) {
+          const cfg = await nativeBridge.getOrInitServiceConfig(item.entry.id, decoded.service.port)
+          themes.push(interpolateServicePlaceholders(decoded, item.entry.id, cfg.port, cfg.token, cfg.dataDir))
+        } else {
+          themes.push(decoded)
+        }
       } catch (error) {
-        throw new Error(`读取启用的主题 ${themeDisplayName(item)} 失败: ${String(error)}`)
+        throw new Error(`读取启用的 Mod ${themeDisplayName(item)} 失败: ${String(error)}`)
       }
     }
     return themes

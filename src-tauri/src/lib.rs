@@ -1,4 +1,8 @@
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{
+    menu::{MenuBuilder, MenuItemBuilder},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, Manager, RunEvent, WindowEvent,
+};
 
 use crate::{
     error::{make_tauri_result, WalResult},
@@ -7,6 +11,9 @@ use crate::{
         lark::{find::LarkFinder, wrappers::session},
         log::logger,
         platform::process,
+        service_manager::{
+            self, LocalHttpResponse, ServiceRuntimeConfig, ServiceStatusDto, StartServiceRequest,
+        },
         theme_store,
     },
 };
@@ -97,6 +104,7 @@ fn app_data_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
 struct PickedThemeDto {
     suggested_id: String,
     content: String,
+    source_dir: Option<String>,
 }
 
 /// 弹出文件选择框并读取选中 YAML 的内容（不写入托管目录）。返回内容与回退 id；取消时返回 null。
@@ -107,19 +115,21 @@ async fn pick_theme_file(app: AppHandle) -> Result<Option<PickedThemeDto>, Strin
     let picked = app
         .dialog()
         .file()
-        .add_filter("Wal 主题", &["yaml", "yml"])
+        .add_filter("Wal Mod", &["yaml", "yml"])
         .blocking_pick_file();
 
     let Some(file_path) = picked else {
-        // 用户取消选择
         return Ok(None);
     };
 
-    let src = file_path.into_path().map_err(|error| format!("无法读取所选文件路径: {error}"))?;
+    let src = file_path
+        .into_path()
+        .map_err(|error| format!("无法读取所选文件路径: {error}"))?;
     let picked = theme_store::read_source(&src).map_err(|error| error.to_string())?;
     Ok(Some(PickedThemeDto {
         suggested_id: picked.suggested_id,
         content: picked.content,
+        source_dir: picked.source_dir,
     }))
 }
 
@@ -130,7 +140,7 @@ fn save_theme(app: AppHandle, id: String, content: String) -> Result<String, Str
     theme_store::save_theme(&dir, &id, &content).map_err(|error| error.to_string())
 }
 
-/// 从托管目录新鲜读取一个主题文件（始终读盘，外部编辑后立即生效）
+/// 从托管目录新鲜读取一个 Mod 文件（始终读盘，外部编辑后立即生效）
 #[tauri::command]
 fn read_theme(app: AppHandle, file_name: String) -> Result<String, String> {
     let dir = app_data_dir(&app)?;
@@ -156,8 +166,78 @@ fn write_theme_manifest(app: AppHandle, content: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn get_or_init_service_config(
+    app: AppHandle,
+    mod_id: String,
+    default_port: Option<u16>,
+) -> Result<ServiceRuntimeConfig, String> {
+    let dir = app_data_dir(&app)?;
+    make_tauri_result(service_manager::get_or_init_config(
+        &dir,
+        &mod_id,
+        default_port,
+    ))
+}
+
+#[tauri::command]
+fn start_mod_service(
+    app: AppHandle,
+    request: StartServiceRequest,
+) -> Result<ServiceStatusDto, String> {
+    let dir = app_data_dir(&app)?;
+    make_tauri_result(service_manager::start_service(&app, &dir, request))
+}
+
+#[tauri::command]
+fn stop_mod_service(app: AppHandle, mod_id: String) -> Result<(), String> {
+    make_tauri_result(service_manager::stop_service(Some(&app), &mod_id))
+}
+
+#[tauri::command]
+fn list_mod_services() -> Vec<ServiceStatusDto> {
+    service_manager::list_services()
+}
+
+#[tauri::command]
+async fn mod_service_admin_request(
+    app: AppHandle,
+    mod_id: String,
+    method: String,
+    path: String,
+    body: Option<String>,
+) -> Result<LocalHttpResponse, String> {
+    let dir = app_data_dir(&app)?;
+    make_tauri_result(
+        service_manager::admin_http_request(&dir, &mod_id, &method, &path, body).await,
+    )
+}
+
+#[tauri::command]
 async fn open_lark_install_directory() -> Result<(), String> {
     blocking(|| with_lark_path(process::reveal)).await
+}
+
+#[tauri::command]
+fn open_directory(path: String) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = tokio::process::Command::new("explorer.exe")
+            .arg(path.as_str())
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = tokio::process::Command::new("open")
+            .arg(path.as_str())
+            .spawn();
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let _ = tokio::process::Command::new("xdg-open")
+            .arg(path.as_str())
+            .spawn();
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -184,6 +264,51 @@ async fn open_app_management_settings() -> Result<(), String> {
     Err("此设置仅适用于 macOS".into())
 }
 
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let show_item = MenuItemBuilder::with_id("tray-show", "显示主窗口").build(app)?;
+    let quit_item = MenuItemBuilder::with_id("tray-quit", "退出 WAL").build(app)?;
+    let menu = MenuBuilder::new(app)
+        .items(&[&show_item, &quit_item])
+        .build()?;
+
+    let mut builder = TrayIconBuilder::with_id("wal-tray")
+        .menu(&menu)
+        .tooltip("WalAssistantLark")
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "tray-show" => show_main_window(app),
+            "tray-quit" => {
+                service_manager::stop_all(Some(app));
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+
+    builder.build(app)?;
+    Ok(())
+}
+
 fn subscribe_log(app: &AppHandle) {
     let app_handle = tauri::AppHandle::clone(app);
     let _ = logger::subscribe_log(Box::new(move |message| {
@@ -208,16 +333,28 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         setup_debug(app);
     }
     subscribe_log(app.handle());
+    let _ = setup_tray(app.handle());
     Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(setup)
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if service_manager::has_running_services() {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    let _ = window
+                        .app_handle()
+                        .emit("log-events", "[NATIVE] 本地服务运行中，窗口已最小化到系统托盘");
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_lark_base_path,
             is_lark_running,
@@ -228,6 +365,7 @@ pub fn run() {
             invoke_lark_session,
             close_lark_session,
             open_lark_install_directory,
+            open_directory,
             check_lark_write_access,
             open_app_management_settings,
             pick_theme_file,
@@ -236,7 +374,23 @@ pub fn run() {
             delete_theme,
             read_theme_manifest,
             write_theme_manifest,
+            get_or_init_service_config,
+            start_mod_service,
+            stop_mod_service,
+            list_mod_services,
+            mod_service_admin_request,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app_handle, event| match event {
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => {
+            show_main_window(app_handle);
+        }
+        RunEvent::Exit => {
+            service_manager::stop_all(Some(app_handle));
+        }
+        _ => {}
+    });
 }

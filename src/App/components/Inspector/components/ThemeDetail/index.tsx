@@ -1,6 +1,7 @@
 import { Alert, Button } from '@a1knla/cakeui'
 
 import PatchList from './components/PatchList'
+import ServicePanel from './components/ServicePanel'
 
 import { LibraryItem, themeDisplayName } from '../../../../../store/theme-library'
 
@@ -32,7 +33,7 @@ export default function ThemeDetail({
   if (!item) {
     return (
       <div id={id} className="theme-detail" data-empty="true">
-        <p className="theme-detail-placeholder-text">{loaded ? '导入主题后，在这里查看它修改的内容。' : ''}</p>
+        <p className="theme-detail-placeholder-text">{loaded ? '导入 Mod 后，在这里查看它修改的内容。' : ''}</p>
       </div>
     )
   }
@@ -64,12 +65,13 @@ export default function ThemeDetail({
       </div>
       {item.parseError && (
         <Alert tone="danger" className="theme-detail-alert">
-          <span className="theme-detail-alert-text wal-copyable">{item.error || '无法读取此主题文件。'}</span>
+          <span className="theme-detail-alert-text wal-copyable">{item.error || '无法读取此 Mod 文件。'}</span>
           <Button size="small" onClick={onReimport} disabled={disabled}>
             重新导入
           </Button>
         </Alert>
       )}
+      {theme?.service && <ServicePanel item={item} />}
       {theme && <PatchList theme={theme} />}
     </article>
   )

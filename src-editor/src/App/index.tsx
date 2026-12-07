@@ -111,7 +111,7 @@ export default function App() {
         <section
           className="editor-pane"
           id={PANE_ID}
-          aria-label={selection.type === 'patch' ? '编辑补丁' : '编辑主题信息'}
+          aria-label={selection.type === 'patch' ? '编辑补丁' : '编辑 Mod 信息'}
         >
           <div className="editor-pane-content">
             {selection.type === 'patch' && selectedPatch ? (

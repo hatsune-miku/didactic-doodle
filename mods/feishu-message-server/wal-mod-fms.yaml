@@ -1,0 +1,352 @@
+id: feishu-message-server
+name: Feishu Message Server (FMS)
+description: 实时采集飞书消息至本地 SQLite，支持按群拉取更早历史与补全联系人，对外提供带 Access Token 鉴权的 REST 与 MCP 接口
+author: wal
+service:
+  command: node
+  args: ['server.mjs']
+  cwd: '${modDir}'
+  port: 19533
+  healthUrl: 'http://127.0.0.1:${port}/health'
+  autoStart: true
+  tokenApi: '/api/tokens'
+  mcpPath: '/mcp'
+  description: 本地消息采集、SQLite 持久化与 MCP 服务
+  env:
+    FMS_PORT: '${port}'
+    FMS_INGEST_TOKEN: '${token}'
+    FMS_DATA_DIR: '${dataDir}'
+asarPatches:
+  'webcontent/messenger.asar':
+    - subject: runtime~messenger
+      description: 飞书常驻会话视图消息采集与历史回填桥接器
+      kind: main-script
+      enableDevTools: false
+      customScript: |
+        (() => {
+          if (window.__walFmsLoaded) return
+          window.__walFmsLoaded = true
+
+          const PORT = '{{WAL_SERVICE_PORT}}'
+          const TOKEN = '{{WAL_SERVICE_TOKEN}}'
+          const BASE_URL = `http://127.0.0.1:${PORT}`
+          const ENDPOINT = `${BASE_URL}/ingest`
+          const CMD_GET_CHAT_MESSAGES = '1020|im.v1.GetChatMessagesRequest|im.v1.GetChatMessagesResponse|1|GET_CHAT_MESSAGES'
+          const CMD_MGET_CHATTERS = '3|contact.v1.MGetChattersRequest|contact.v1.MGetChattersResponse|1|MGET_CHATTERS'
+          const DB_NAME = 'wal_fms_offline_queue'
+          const STORE_NAME = 'pending'
+          const MAX_QUEUE = 3000
+
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+          // 极简 IndexedDB 断线缓冲：FMS 本地服务未运行时暂存，恢复后自动补传
+          let idbPromise = null
+          const openQueueDb = () => {
+            if (!idbPromise) {
+              idbPromise = new Promise((resolve) => {
+                try {
+                  const req = indexedDB.open(DB_NAME, 1)
+                  req.onupgradeneeded = () => {
+                    const db = req.result
+                    if (!db.objectStoreNames.contains(STORE_NAME)) {
+                      db.createObjectStore(STORE_NAME, { keyPath: 'id', autoIncrement: true })
+                    }
+                  }
+                  req.onsuccess = () => resolve(req.result)
+                  req.onerror = () => resolve(null)
+                } catch {
+                  resolve(null)
+                }
+              })
+            }
+            return idbPromise
+          }
+
+          const enqueueOffline = async (eventData) => {
+            const db = await openQueueDb()
+            if (!db) return
+            try {
+              const tx = db.transaction(STORE_NAME, 'readwrite')
+              const store = tx.objectStore(STORE_NAME)
+              store.add({ ts: Date.now(), data: eventData })
+              const countReq = store.count()
+              countReq.onsuccess = () => {
+                const excess = countReq.result - MAX_QUEUE
+                if (excess > 0) {
+                  let deleted = 0
+                  store.openCursor().onsuccess = (e) => {
+                    const cursor = e.target.result
+                    if (cursor && deleted < excess) {
+                      cursor.delete()
+                      deleted++
+                      cursor.continue()
+                    }
+                  }
+                }
+              }
+            } catch {}
+          }
+
+          const postEvents = async (events) => {
+            const res = await fetch(ENDPOINT, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-FMS-Ingest-Token': TOKEN,
+              },
+              body: JSON.stringify({ events }),
+            })
+            if (!res.ok) throw new Error(`HTTP ${res.status}`)
+            return res.json().catch(() => ({}))
+          }
+
+          const reportTask = async (taskId, body) => {
+            try {
+              await fetch(`${BASE_URL}/bridge/tasks/${encodeURIComponent(taskId)}/report`, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'X-FMS-Ingest-Token': TOKEN,
+                },
+                body: JSON.stringify(body),
+              })
+            } catch {}
+          }
+
+          let flushing = false
+          const flushOffline = async () => {
+            if (flushing) return
+            const db = await openQueueDb()
+            if (!db) return
+            flushing = true
+            try {
+              const batch = await new Promise((resolve) => {
+                const items = []
+                const tx = db.transaction(STORE_NAME, 'readonly')
+                tx.objectStore(STORE_NAME).openCursor().onsuccess = (e) => {
+                  const cursor = e.target.result
+                  if (cursor && items.length < 50) {
+                    items.push(cursor.value)
+                    cursor.continue()
+                  } else {
+                    resolve(items)
+                  }
+                }
+              })
+              if (batch.length === 0) return
+              await postEvents(batch.map((x) => x.data))
+              await new Promise((resolve) => {
+                const tx = db.transaction(STORE_NAME, 'readwrite')
+                const store = tx.objectStore(STORE_NAME)
+                for (const item of batch) store.delete(item.id)
+                tx.oncomplete = () => resolve()
+                tx.onerror = () => resolve()
+              })
+            } catch {
+              // 本地服务暂不可达，等待下轮重试
+            } finally {
+              flushing = false
+            }
+          }
+
+          const handlePushEvent = (evt) => {
+            const entity = evt?.data?.entity
+            if (!entity || (!entity.messages && !entity.chats && !entity.chatters && !entity.chatChatters)) return
+            const payload = {
+              contextId: evt.contextId || '',
+              cmdValue: evt.cmdValue || 5065,
+              entity: {
+                messages: entity.messages || {},
+                chats: entity.chats || {},
+                chatters: entity.chatters || {},
+                chatChatters: entity.chatChatters || {},
+              },
+            }
+            postEvents([payload])
+              .then(() => flushOffline())
+              .catch(() => enqueueOffline(payload))
+          }
+
+          const callSdk = async (cmd, payload) => {
+            const fn = globalThis.LarkAPI?.transport?.callSdkApi
+            if (typeof fn !== 'function') {
+              throw new Error('LarkAPI.transport.callSdkApi unavailable')
+            }
+            const res = await fn(cmd, payload, {})
+            return res?.data ?? res ?? {}
+          }
+
+          const syncChattersBatch = async (chatterIds) => {
+            const unique = [...new Set((chatterIds || []).map((x) => String(x)).filter(Boolean))]
+            let fetched = 0
+            for (let i = 0; i < unique.length; i += 50) {
+              const chunk = unique.slice(i, i + 50)
+              const data = await callSdk(CMD_MGET_CHATTERS, { chatterIds: chunk, isFromServer: true })
+              const chatters = data?.entity?.chatters || data?.chatters || {}
+              const count = Object.keys(chatters).length
+              if (count > 0) {
+                await postEvents([{ cmdValue: 3, entity: { chatters } }])
+                fetched += count
+              }
+              if (i + 50 < unique.length) await sleep(400)
+            }
+            return fetched
+          }
+
+          const runBackfillChatTask = async (task) => {
+            const chatId = String(task.params?.chatId || '')
+            const targetCount = Math.min(Math.max(Number(task.params?.count) || 50, 1), 200)
+            let cursorPos = task.params?.beforePosition ? Number(task.params.beforePosition) : null
+            const pageSize = Math.min(40, targetCount)
+            const maxPages = Math.min(5, Math.ceil(targetCount / pageSize))
+
+            let fetchedMessages = 0
+            let fetchedChatters = 0
+            let reachedBeginning = false
+            const missingSenderIds = new Set()
+
+            await reportTask(task.id, { status: 'running', fetchedMessages: 0, fetchedChatters: 0 })
+
+            for (let page = 0; page < maxPages && fetchedMessages < targetCount; page++) {
+              const reqPayload = cursorPos && cursorPos > 1
+                ? {
+                    chatId,
+                    scene: 3, // PREVIOUS_PAGE
+                    position: cursorPos,
+                    count: pageSize,
+                    strategy: 3, // SYNC_SERVER_DATA
+                    redundancyCount: 0,
+                    needResponse: true,
+                    subscribChatEvent: false,
+                  }
+                : {
+                    chatId,
+                    scene: 1, // FIRST_SCREEN
+                    count: pageSize,
+                    strategy: 3, // SYNC_SERVER_DATA
+                    redundancyCount: 0,
+                    needResponse: true,
+                    subscribChatEvent: false,
+                  }
+
+              const data = await callSdk(CMD_GET_CHAT_MESSAGES, reqPayload)
+              const entity = data?.entity || {}
+              const messages = entity.messages || {}
+              const chats = entity.chats || {}
+              const chatters = entity.chatters || {}
+              const chatChatters = entity.chatChatters || {}
+
+              const msgList = Object.values(messages)
+              if (msgList.length === 0) {
+                reachedBeginning = true
+                break
+              }
+
+              await postEvents([
+                {
+                  cmdValue: 1020,
+                  entity: { messages, chats, chatters, chatChatters },
+                },
+              ])
+
+              fetchedMessages += msgList.length
+              fetchedChatters += Object.keys(chatters).length
+
+              let minPos = Infinity
+              for (const m of msgList) {
+                const p = Number(m?.position)
+                if (Number.isFinite(p) && p > 0 && p < minPos) minPos = p
+                const fromId = m?.fromId ? String(m.fromId) : ''
+                if (fromId && !chatters[fromId]) missingSenderIds.add(fromId)
+              }
+              if (Array.isArray(data?.messageItems)) {
+                for (const item of data.messageItems) {
+                  const p = Number(item?.position)
+                  if (Number.isFinite(p) && p > 0 && p < minPos) minPos = p
+                }
+              }
+
+              await reportTask(task.id, { status: 'running', fetchedMessages, fetchedChatters })
+
+              if (!Number.isFinite(minPos) || minPos <= 1 || (cursorPos !== null && minPos >= cursorPos)) {
+                reachedBeginning = true
+                break
+              }
+              cursorPos = minPos
+              if (page + 1 < maxPages && fetchedMessages < targetCount) {
+                await sleep(600)
+              }
+            }
+
+            if (missingSenderIds.size > 0) {
+              try {
+                fetchedChatters += await syncChattersBatch([...missingSenderIds])
+              } catch {}
+            }
+
+            await reportTask(task.id, {
+              status: 'done',
+              fetchedMessages,
+              fetchedChatters,
+              reachedBeginning,
+            })
+          }
+
+          let bridgeBusy = false
+          const pollBridgeTasks = async () => {
+            if (bridgeBusy) return
+            bridgeBusy = true
+            try {
+              const res = await fetch(`${BASE_URL}/bridge/tasks`, {
+                method: 'GET',
+                headers: { 'X-FMS-Ingest-Token': TOKEN },
+              })
+              if (!res.ok) return
+              const data = await res.json().catch(() => ({}))
+              const list = Array.isArray(data?.tasks) ? data.tasks : []
+              for (const task of list) {
+                try {
+                  if (task.type === 'backfill_chat') {
+                    await runBackfillChatTask(task)
+                  } else if (task.type === 'sync_chatters') {
+                    await reportTask(task.id, { status: 'running' })
+                    const count = await syncChattersBatch(task.params?.chatterIds || [])
+                    await reportTask(task.id, { status: 'done', fetchedChatters: count })
+                  } else {
+                    await reportTask(task.id, { status: 'error', error: `Unsupported task: ${task.type}` })
+                  }
+                } catch (err) {
+                  await reportTask(task.id, { status: 'error', error: String(err?.message || err) })
+                }
+              }
+            } catch {
+              // 本地服务未启动时静默跳过
+            } finally {
+              bridgeBusy = false
+            }
+          }
+
+          const boot = () => {
+            if (typeof globalThis.LarkAPI?.transport?.onSdkPush !== 'function') return
+            try {
+              globalThis.LarkAPI.transport.onSdkPush(
+                '5065||im.v1.PushMessageResponse||PUSH_MESSAGES_V2',
+                handlePushEvent
+              )
+            } catch {}
+            setInterval(flushOffline, 10000)
+            setInterval(pollBridgeTasks, 3000)
+            flushOffline()
+            pollBridgeTasks()
+          }
+
+          let tries = 0
+          const wait = () => {
+            if (globalThis.LarkAPI?.transport?.onSdkPush) {
+              boot()
+            } else if (tries++ < 80) {
+              setTimeout(wait, 250)
+            }
+          }
+          wait()
+        })()

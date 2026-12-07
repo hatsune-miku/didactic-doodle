@@ -47,15 +47,22 @@ pub struct PickedTheme {
     /// 当 YAML 未提供 id 时回退使用的标识（源文件名去扩展名）。
     pub suggested_id: String,
     pub content: String,
+    /// 源 YAML 所在目录，供带本地服务的 Mod 解析相对脚本路径（${modDir}）。
+    pub source_dir: Option<String>,
 }
 
 /// 读取一个外部文件的内容，并给出回退 id（不写入托管目录）。
 pub fn read_source(src: &Path) -> WalResult<PickedTheme> {
     let content = std::fs::read_to_string(src).map_err(|_| WalError::IoError)?;
     let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("theme");
+    let source_dir = src
+        .parent()
+        .and_then(|p| p.to_str())
+        .map(|s| s.to_string());
     Ok(PickedTheme {
         suggested_id: sanitize_stem(stem),
         content,
+        source_dir,
     })
 }
 

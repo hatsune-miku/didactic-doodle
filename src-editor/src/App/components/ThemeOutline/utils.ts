@@ -21,5 +21,5 @@ export function patchSummary(patch: WalAsarPatch): string {
 
 export function themeSummary(theme: WalTheme): string {
   const parts = [theme.id, theme.author].filter(Boolean)
-  return parts.length ? parts.join(' · ') : '主题信息'
+  return parts.length ? parts.join(' · ') : 'Mod 信息'
 }

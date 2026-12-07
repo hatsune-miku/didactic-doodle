@@ -15,15 +15,15 @@ export default function LibraryBar({ className, disabled, loaded, onImport, onOp
     <div className={`library-bar ${className ?? ''}`}>
       <Button onClick={onImport} disabled={disabled || !loaded}>
         <PlusIcon />
-        导入主题
+        导入 Mod
       </Button>
       <Button variant="ghost" onClick={onOpenEditor} disabled={disabled}>
-        主题编辑器
+        Mod 编辑器
         <ExternalIcon />
       </Button>
       <span className="library-bar-help">
-        <WhatsThis label="主题顺序说明">
-          勾选的主题按列表顺序合并，靠上的优先。拖动左侧手柄或在手柄上按上下方向键调整顺序。
+        <WhatsThis label="Mod 顺序说明">
+          勾选的 Mod 按列表顺序合并，靠上的优先。拖动左侧手柄或在手柄上按上下方向键调整顺序。
         </WhatsThis>
       </span>
     </div>

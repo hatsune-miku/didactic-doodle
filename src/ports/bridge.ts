@@ -20,6 +20,46 @@ export interface PickedTheme {
   /** YAML 未提供 id 时回退使用的标识（源文件名去扩展名）。 */
   suggestedId: string
   content: string
+  /** 源 YAML 所在目录，供带本地服务的 Mod 解析相对脚本路径。 */
+  sourceDir?: string | null
+}
+
+export interface ServiceRuntimeConfig {
+  port: number
+  token: string
+  dataDir: string
+}
+
+export interface StartServiceRequest {
+  modId: string
+  command: string
+  args: string[]
+  cwd?: string
+  env: Record<string, string>
+  port?: number
+  sourceDir?: string
+}
+
+export interface ServiceStatus {
+  modId: string
+  running: boolean
+  pid?: number | null
+  port: number
+  dataDir: string
+  startedAt?: number | null
+  lastError?: string | null
+  logs: string[]
+}
+
+export interface ServiceLogEvent {
+  modId: string
+  stream: string
+  line: string
+}
+
+export interface LocalHttpResponse {
+  status: number
+  body: string
 }
 
 export class LarkSession {
@@ -121,6 +161,50 @@ export class NativeBridge {
 
   openLarkInstallDirectory(): Promise<void> {
     return invoke('open_lark_install_directory')
+  }
+
+  openDirectory(path: string): Promise<void> {
+    return invoke('open_directory', { path })
+  }
+
+  getOrInitServiceConfig(modId: string, defaultPort?: number): Promise<ServiceRuntimeConfig> {
+    return invoke<ServiceRuntimeConfig>('get_or_init_service_config', {
+      modId,
+      defaultPort: defaultPort ?? null,
+    })
+  }
+
+  startModService(request: StartServiceRequest): Promise<ServiceStatus> {
+    return invoke<ServiceStatus>('start_mod_service', { request })
+  }
+
+  stopModService(modId: string): Promise<void> {
+    return invoke('stop_mod_service', { modId })
+  }
+
+  listModServices(): Promise<ServiceStatus[]> {
+    return invoke<ServiceStatus[]>('list_mod_services')
+  }
+
+  modServiceAdminRequest(modId: string, method: string, path: string, body?: string): Promise<LocalHttpResponse> {
+    return invoke<LocalHttpResponse>('mod_service_admin_request', {
+      modId,
+      method,
+      path,
+      body: body ?? null,
+    })
+  }
+
+  subscribeToServiceLogs(callback: (event: ServiceLogEvent) => void): ReturnType<typeof listen<ServiceLogEvent>> {
+    return listen<ServiceLogEvent>('service-log', (event) => {
+      callback(event.payload)
+    })
+  }
+
+  subscribeToServiceStatus(callback: (modId: string) => void): ReturnType<typeof listen<string>> {
+    return listen<string>('service-status-changed', (event) => {
+      callback(event.payload)
+    })
   }
 
   checkLarkWriteAccess(): Promise<void> {

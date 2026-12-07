@@ -1,4 +1,4 @@
-# kfc-pack.ps1 — build wal-assistant-lark and produce a KFC zip-portable archive.
+﻿# kfc-pack.ps1 — build wal-assistant-lark and produce a KFC zip-portable archive.
 # Author: gz
 #
 # Produces:
@@ -19,10 +19,10 @@ $distKfc = Join-Path $root "dist-kfc"
 Write-Host "[kfc-pack] wal-assistant-lark version $Version"
 
 # --- 1. Build the Tauri app (productName "wal-assistant-lark"). ---
-Write-Host "[kfc-pack] building (npm run tauri build) ..."
+Write-Host "[kfc-pack] building (npm run tauri -- build --no-bundle) ..."
 Push-Location $root
 try {
-  & npm run tauri build
+  & npm run tauri -- build --no-bundle
   if ($LASTEXITCODE -ne 0) { throw "build failed (exit $LASTEXITCODE)" }
 }
 finally {

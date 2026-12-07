@@ -18,6 +18,8 @@
 //   --manifest <path>    default ./kfc.manifest.json
 //   --dist <dir>         default ./dist-kfc  (where built artifacts live)
 //   --artifact p=path    explicit artifact(s); if any given, AUTO-DERIVE is disabled
+//   --changelog <text>   optional release notes; cannot combine with --changelog-file
+//   --changelog-file <p> read release notes from a UTF-8 text file
 //   --dry-run            print what would be sent; do not POST
 import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
@@ -28,7 +30,12 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     function val() {
-      return argv[++i]
+      const value = argv[++i]
+      if (value === undefined) {
+        console.error(`missing value for ${a}`)
+        process.exit(2)
+      }
+      return value
     }
     if (a === '--hub') out.hub = val()
     else if (a === '--token') out.token = val()
@@ -36,6 +43,8 @@ function parseArgs(argv) {
     else if (a === '--manifest') out.manifest = val()
     else if (a === '--dist') out.dist = val()
     else if (a === '--artifact') out.artifacts.push(val())
+    else if (a === '--changelog') out.changelog = val()
+    else if (a === '--changelog-file') out.changelogFile = val()
     else if (a === '--dry-run') out.dryRun = true
     else {
       console.error(`unknown arg: ${a}`)
@@ -46,6 +55,18 @@ function parseArgs(argv) {
 }
 
 const args = parseArgs(process.argv.slice(2))
+if (args.changelog !== undefined && args.changelogFile !== undefined) {
+  console.error('error: use either --changelog or --changelog-file')
+  process.exit(2)
+}
+const changelog =
+  args.changelogFile !== undefined
+    ? (await readFile(args.changelogFile, 'utf8')).replace(/^\uFEFF/, '')
+    : args.changelog
+if (changelog !== undefined && changelog.length > 50000) {
+  console.error('error: changelog exceeds 50000 characters')
+  process.exit(2)
+}
 const hub = (args.hub ?? process.env.KFC_HUB ?? 'http://localhost:8787').replace(/\/$/, '')
 const token = args.token ?? process.env.KFC_TOKEN ?? ''
 const manifestPath = args.manifest ?? './kfc.manifest.json'
@@ -113,6 +134,7 @@ if (args.dryRun) {
 const form = new FormData()
 form.set('manifest', JSON.stringify(manifest))
 form.set('version', args.version)
+if (changelog !== undefined) form.set('changelog', changelog)
 for (const r of resolved) {
   const bytes = await readFile(r.filePath)
   form.set(r.platform, new Blob([bytes]), r.filename)
@@ -121,7 +143,9 @@ for (const r of resolved) {
 const url = `${hub}/api/tools/${id}/versions`
 const res = await fetch(url, {
   method: 'POST',
-  headers: token ? { cookie: `kfc-token=${token}` } : {},
+  // Authorization (not a Cookie header): `Cookie` is a forbidden fetch header that gets
+  // stripped, so a cookie scheme silently 401s. The Hub accepts either.
+  headers: token ? { authorization: `Bearer ${token}` } : {},
   body: form,
 })
 const text = await res.text()

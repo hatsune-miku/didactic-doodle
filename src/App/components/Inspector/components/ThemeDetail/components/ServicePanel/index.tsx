@@ -29,6 +29,7 @@ export default function ServicePanel({ item }: { item: LibraryItem }) {
   const modId = item.entry.id
   const status = useModServicesStore((state) => state.statuses[modId])
   const busy = useModServicesStore((state) => Boolean(state.busyIds[modId]))
+  const dismissedConflict = useModServicesStore((state) => state.dismissedConflicts[modId])
   const startForItem = useModServicesStore((state) => state.startForItem)
   const stop = useModServicesStore((state) => state.stop)
   const restartForItem = useModServicesStore((state) => state.restartForItem)
@@ -169,6 +170,22 @@ export default function ServicePanel({ item }: { item: LibraryItem }) {
           )}
         </div>
       </div>
+
+      {!isRunning && dismissedConflict && (
+        <Alert tone="warning" className="service-panel-alert">
+          <div className="service-panel-conflict-hint">
+            <span>
+              端口 {dismissedConflict.port} 正被占用
+              {dismissedConflict.occupants[0]?.processName
+                ? `（${dismissedConflict.occupants[0].processName} · PID ${dismissedConflict.occupants[0].pid}）`
+                : ''}
+            </span>
+            <Button size="small" variant="ghost" disabled={busy} onClick={() => startForItem(item)}>
+              腾退并启动
+            </Button>
+          </div>
+        </Alert>
+      )}
 
       {status?.lastError && (
         <Alert tone="danger" className="service-panel-alert">

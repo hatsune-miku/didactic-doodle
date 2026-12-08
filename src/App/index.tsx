@@ -5,6 +5,7 @@ import AppManagementPermission from './components/AppManagementPermission'
 import ExitLarkDialog from './components/ExitLarkDialog'
 import Inspector from './components/Inspector'
 import LibraryBar from './components/LibraryBar'
+import PortConflictDialog from './components/PortConflictDialog'
 import ThemeList from './components/ThemeList'
 import { useWorkspace } from './vm'
 
@@ -80,6 +81,7 @@ export default function App() {
         onCancel={vm.handleCancelExit}
         onConfirm={vm.handleConfirmExit}
       />
+      <PortConflictDialog />
       <AppManagementPermission />
     </CakeProvider>
   )

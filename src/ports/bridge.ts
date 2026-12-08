@@ -62,6 +62,18 @@ export interface LocalHttpResponse {
   body: string
 }
 
+export interface PortOccupant {
+  pid: number
+  processName?: string | null
+  commandLine?: string | null
+}
+
+export interface PortStatus {
+  port: number
+  inUse: boolean
+  occupants: PortOccupant[]
+}
+
 export class LarkSession {
   private readonly id: LarkSessionId
   private readonly nativeBridge: NativeBridge
@@ -184,6 +196,17 @@ export class NativeBridge {
 
   listModServices(): Promise<ServiceStatus[]> {
     return invoke<ServiceStatus[]>('list_mod_services')
+  }
+
+  checkModServicePort(modId: string, defaultPort?: number): Promise<PortStatus> {
+    return invoke<PortStatus>('check_mod_service_port', {
+      modId,
+      defaultPort: defaultPort ?? null,
+    })
+  }
+
+  releaseModServicePort(port: number, pids: number[]): Promise<number[]> {
+    return invoke<number[]>('release_mod_service_port', { port, pids })
   }
 
   modServiceAdminRequest(modId: string, method: string, path: string, body?: string): Promise<LocalHttpResponse> {

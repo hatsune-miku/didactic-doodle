@@ -74,7 +74,7 @@ mockIPC(
     const args = payload as Record<string, unknown>
     switch (command) {
       case 'plugin:app|version':
-        return '1.3.0'
+        return '1.3.1'
       case 'plugin:window|set_title':
         return
       case 'get_lark_base_path':
@@ -106,6 +106,10 @@ mockIPC(
       case 'delete_theme':
         return
       case 'list_mod_services':
+        return []
+      case 'check_mod_service_port':
+        return { port: Number(args.defaultPort) || 19533, inUse: false, occupants: [] }
+      case 'release_mod_service_port':
         return []
       case 'get_or_init_service_config':
         return { port: 19533, token: 'preview-token', dataDir: '/tmp/wal-preview' }

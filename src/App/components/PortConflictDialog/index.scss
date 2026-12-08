@@ -1,0 +1,64 @@
+.port-conflict-dialog {
+  width: min(440px, calc(100vw - 32px));
+
+  .port-conflict-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .port-conflict-item {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 8px 10px;
+    border: 1px solid var(--cake-border);
+    border-radius: 6px;
+    background: var(--cake-surface);
+  }
+
+  .port-conflict-item-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .port-conflict-name {
+    font-size: 13px;
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .port-conflict-pid {
+    flex-shrink: 0;
+    color: var(--cake-muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+  }
+
+  .port-conflict-cmd {
+    color: var(--cake-muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+  }
+
+  .port-conflict-unknown {
+    margin: 0;
+    color: var(--cake-muted);
+    font-size: 12px;
+    line-height: 1.5;
+  }
+
+  .port-conflict-error {
+    margin-top: 8px;
+    overflow-wrap: anywhere;
+  }
+}

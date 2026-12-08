@@ -1,6 +1,7 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::{BufRead, BufReader},
+    net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, LazyLock, Mutex},
@@ -66,6 +67,22 @@ struct ServiceLogEvent {
 pub struct LocalHttpResponse {
     pub status: u16,
     pub body: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PortOccupant {
+    pub pid: u32,
+    pub process_name: Option<String>,
+    pub command_line: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortStatusDto {
+    pub port: u16,
+    pub in_use: bool,
+    pub occupants: Vec<PortOccupant>,
 }
 
 struct ManagedService {
@@ -214,6 +231,340 @@ fn terminate_pid_tree(pid: u32) {
             .stderr(Stdio::null())
             .status();
     }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn force_kill_pid(pid: u32) {
+    let _ = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn is_port_available(port: u16) -> bool {
+    TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn parse_netstat_listening_pids(output: &str, target_port: u16) -> Vec<u32> {
+    let mut pids = Vec::new();
+    let mut seen = HashSet::new();
+    for line in output.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        let proto = cols[0];
+        if !proto.eq_ignore_ascii_case("TCP") {
+            continue;
+        }
+        let local_addr = cols[1];
+        let state = cols[3];
+        if !state.eq_ignore_ascii_case("LISTENING") {
+            continue;
+        }
+        let port_str = local_addr.rsplit(':').next().unwrap_or("");
+        if port_str.parse::<u16>().ok() != Some(target_port) {
+            continue;
+        }
+        if let Ok(pid) = cols[4].parse::<u32>() {
+            if pid > 0 && seen.insert(pid) {
+                pids.push(pid);
+            }
+        }
+    }
+    pids
+}
+
+#[cfg(any(test, not(target_os = "windows")))]
+fn parse_lsof_pids(output: &str) -> Vec<u32> {
+    let mut pids = Vec::new();
+    let mut seen = HashSet::new();
+    for line in output.lines() {
+        if let Some(rest) = line.strip_prefix('p') {
+            if let Ok(pid) = rest.trim().parse::<u32>() {
+                if pid > 0 && seen.insert(pid) {
+                    pids.push(pid);
+                }
+            }
+        }
+    }
+    pids
+}
+
+fn find_listening_pids(port: u16) -> Vec<u32> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let mut all = Vec::new();
+        let mut seen = HashSet::new();
+        for proto in ["TCP", "TCPv6"] {
+            if let Ok(out) = Command::new("netstat")
+                .args(["-ano", "-p", proto])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for pid in parse_netstat_listening_pids(&text, port) {
+                    if seen.insert(pid) {
+                        all.push(pid);
+                    }
+                }
+            }
+        }
+        all
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(out) = Command::new("lsof")
+            .args([
+                "-nP",
+                &format!("-iTCP:{}", port),
+                "-sTCP:LISTEN",
+                "-Fp",
+            ])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            return parse_lsof_pids(&text);
+        }
+        Vec::new()
+    }
+}
+
+fn is_protected_pid(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if pid == 4 {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn describe_processes(pids: &[u32]) -> HashMap<u32, (Option<String>, Option<String>)> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    let mut result = HashMap::new();
+    if pids.is_empty() {
+        return result;
+    }
+
+    let filter = pids
+        .iter()
+        .map(|p| format!("ProcessId={}", p))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let ps_cmd = format!(
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+         $items = @(Get-CimInstance Win32_Process -Filter '{}' | Select-Object ProcessId, Name, CommandLine); \
+         $items | ConvertTo-Json -Compress",
+        filter
+    );
+
+    if let Ok(out) = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !text.is_empty() {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                    let entries: Vec<&serde_json::Value> = match &val {
+                        serde_json::Value::Array(arr) => arr.iter().collect(),
+                        serde_json::Value::Object(_) => vec![&val],
+                        _ => Vec::new(),
+                    };
+                    for item in entries {
+                        if let Some(pid) = item.get("ProcessId").and_then(|v| v.as_u64()) {
+                            let name = item
+                                .get("Name")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                            let cmdline = item
+                                .get("CommandLine")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                            result.insert(pid as u32, (name, cmdline));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 兜底：若 PowerShell 未取到进程名，用 tasklist 补齐
+    for &pid in pids {
+        if result.contains_key(&pid) {
+            continue;
+        }
+        if let Ok(out) = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {}", pid), "/FO", "CSV", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(first_line) = text.lines().next() {
+                let first_col = first_line.split(',').next().unwrap_or("").trim_matches('"').trim();
+                if !first_col.is_empty() && !first_col.starts_with("INFO:") && !first_col.starts_with("信息:") {
+                    result.insert(pid, (Some(first_col.to_string()), None));
+                }
+            }
+        }
+    }
+
+    result
+}
+
+#[cfg(not(target_os = "windows"))]
+fn describe_processes(pids: &[u32]) -> HashMap<u32, (Option<String>, Option<String>)> {
+    let mut result = HashMap::new();
+    for &pid in pids {
+        let name = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty());
+        let cmdline = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "args="])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty());
+        if name.is_some() || cmdline.is_some() {
+            result.insert(pid, (name, cmdline));
+        }
+    }
+    result
+}
+
+/// 检查指定 Mod 服务所需端口是否被外部/残留进程占用。
+/// 若端口仅被当前 WAL 正在托管的同一 Mod 进程占用，则视为无需提示冲突。
+pub fn check_service_port(
+    app_data_dir: &Path,
+    mod_id: &str,
+    default_port: Option<u16>,
+) -> WalResult<PortStatusDto> {
+    let cfg = get_or_init_config(app_data_dir, mod_id, default_port)?;
+    let port = cfg.port;
+    if is_port_available(port) {
+        return Ok(PortStatusDto {
+            port,
+            in_use: false,
+            occupants: Vec::new(),
+        });
+    }
+
+    let managed_pid = SERVICES
+        .lock()
+        .ok()
+        .and_then(|map| map.get(mod_id).and_then(|s| if s.running { s.pid } else { None }));
+
+    let raw_pids = find_listening_pids(port);
+    let external_pids: Vec<u32> = raw_pids
+        .iter()
+        .copied()
+        .filter(|pid| !is_protected_pid(*pid) && Some(*pid) != managed_pid)
+        .collect();
+
+    // 若唯一监听者是 WAL 自己正在托管的该 Mod 进程，重启时会自动停掉它，不算外部占用冲突
+    if !raw_pids.is_empty() && external_pids.is_empty() && managed_pid.is_some() {
+        return Ok(PortStatusDto {
+            port,
+            in_use: false,
+            occupants: Vec::new(),
+        });
+    }
+
+    let details = describe_processes(&external_pids);
+    let occupants = external_pids
+        .into_iter()
+        .map(|pid| {
+            let (process_name, command_line) = details.get(&pid).cloned().unwrap_or((None, None));
+            PortOccupant {
+                pid,
+                process_name,
+                command_line,
+            }
+        })
+        .collect();
+
+    Ok(PortStatusDto {
+        port,
+        in_use: true,
+        occupants,
+    })
+}
+
+/// 经用户确认后，结束占用指定本地端口的进程并等待端口释放。
+pub fn release_port_occupants(port: u16, requested_pids: Vec<u32>) -> WalResult<Vec<u32>> {
+    if is_port_available(port) {
+        return Ok(Vec::new());
+    }
+
+    let live_pids: HashSet<u32> = find_listening_pids(port).into_iter().collect();
+    let targets: Vec<u32> = if requested_pids.is_empty() {
+        live_pids
+            .iter()
+            .copied()
+            .filter(|pid| !is_protected_pid(*pid))
+            .collect()
+    } else {
+        requested_pids
+            .into_iter()
+            .filter(|pid| !is_protected_pid(*pid) && live_pids.contains(pid))
+            .collect()
+    };
+
+    if targets.is_empty() {
+        return Err(WalError::Message(format!(
+            "端口 {} 仍被占用，但未识别到可结束的进程（可能需要管理员权限）",
+            port
+        )));
+    }
+
+    for &pid in &targets {
+        terminate_pid_tree(pid);
+    }
+
+    for attempt in 0..20 {
+        if is_port_available(port) {
+            info!(
+                "已腾退端口 {} (结束进程 PID: {})",
+                port,
+                targets
+                    .iter()
+                    .map(|p| p.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            return Ok(targets);
+        }
+        #[cfg(not(target_os = "windows"))]
+        if attempt == 6 {
+            for &pid in &targets {
+                force_kill_pid(pid);
+            }
+        }
+        let _ = attempt;
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    Err(WalError::Message(format!(
+        "端口 {} 仍被占用，未能成功释放（占用进程可能需要更高权限或已自动重启）",
+        port
+    )))
 }
 
 fn snapshot_service(s: &ManagedService) -> ServiceStatusDto {
@@ -579,4 +930,37 @@ fn decode_chunked(input: &str) -> String {
         rest = after_size[size..].strip_prefix("\r\n").unwrap_or("");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_windows_netstat_listening_pids_for_exact_port() {
+        let sample = "\
+  TCP    0.0.0.0:19533          0.0.0.0:0              LISTENING       12345\r\n\
+  TCP    127.0.0.1:19533        0.0.0.0:0              LISTENING       12345\r\n\
+  TCP    127.0.0.1:19533        127.0.0.1:54321        ESTABLISHED     99999\r\n\
+  TCP    127.0.0.1:195330       0.0.0.0:0              LISTENING       77777\r\n\
+  TCP    [::1]:19533            [::]:0                 LISTENING       23456\r\n";
+
+        assert_eq!(parse_netstat_listening_pids(sample, 19533), vec![12345, 23456]);
+        assert!(parse_netstat_listening_pids(sample, 19534).is_empty());
+    }
+
+    #[test]
+    fn parses_unix_lsof_pids() {
+        let sample = "p1024\nf12\np2048\np1024\n";
+        assert_eq!(parse_lsof_pids(sample), vec![1024, 2048]);
+    }
+
+    #[test]
+    fn detects_free_vs_bound_loopback_port() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+        assert!(!is_port_available(port));
+        drop(listener);
+        assert!(is_port_available(port));
+    }
 }

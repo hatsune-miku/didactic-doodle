@@ -12,7 +12,8 @@ use crate::{
         log::logger,
         platform::process,
         service_manager::{
-            self, LocalHttpResponse, ServiceRuntimeConfig, ServiceStatusDto, StartServiceRequest,
+            self, LocalHttpResponse, PortStatusDto, ServiceRuntimeConfig, ServiceStatusDto,
+            StartServiceRequest,
         },
         theme_store,
     },
@@ -199,6 +200,21 @@ fn list_mod_services() -> Vec<ServiceStatusDto> {
 }
 
 #[tauri::command]
+async fn check_mod_service_port(
+    app: AppHandle,
+    mod_id: String,
+    default_port: Option<u16>,
+) -> Result<PortStatusDto, String> {
+    let dir = app_data_dir(&app)?;
+    blocking(move || service_manager::check_service_port(&dir, &mod_id, default_port)).await
+}
+
+#[tauri::command]
+async fn release_mod_service_port(port: u16, pids: Vec<u32>) -> Result<Vec<u32>, String> {
+    blocking(move || service_manager::release_port_occupants(port, pids)).await
+}
+
+#[tauri::command]
 async fn mod_service_admin_request(
     app: AppHandle,
     mod_id: String,
@@ -378,6 +394,8 @@ pub fn run() {
             start_mod_service,
             stop_mod_service,
             list_mod_services,
+            check_mod_service_port,
+            release_mod_service_port,
             mod_service_admin_request,
         ])
         .build(tauri::generate_context!())

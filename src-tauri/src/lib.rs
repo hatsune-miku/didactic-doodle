@@ -105,6 +105,7 @@ fn app_data_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
 struct PickedThemeDto {
     suggested_id: String,
     content: String,
+    source_path: Option<String>,
     source_dir: Option<String>,
 }
 
@@ -130,8 +131,39 @@ async fn pick_theme_file(app: AppHandle) -> Result<Option<PickedThemeDto>, Strin
     Ok(Some(PickedThemeDto {
         suggested_id: picked.suggested_id,
         content: picked.content,
+        source_path: picked.source_path,
         source_dir: picked.source_dir,
     }))
+}
+
+#[tauri::command]
+fn check_theme_source(
+    app: AppHandle,
+    mod_id: String,
+    file_name: String,
+    source_path: Option<String>,
+    source_dir: Option<String>,
+) -> Result<theme_store::ThemeSourceStatus, String> {
+    let dir = app_data_dir(&app)?;
+    Ok(theme_store::check_theme_source(
+        &dir,
+        &mod_id,
+        &file_name,
+        source_path.as_deref(),
+        source_dir.as_deref(),
+    ))
+}
+
+#[tauri::command]
+fn read_source_theme_file(source_path: String) -> Result<PickedThemeDto, String> {
+    let picked = theme_store::read_source(std::path::Path::new(&source_path))
+        .map_err(|error| error.to_string())?;
+    Ok(PickedThemeDto {
+        suggested_id: picked.suggested_id,
+        content: picked.content,
+        source_path: picked.source_path,
+        source_dir: picked.source_dir,
+    })
 }
 
 /// 按 id 派生文件名写入托管目录（同名覆盖），返回实际文件名。
@@ -385,6 +417,8 @@ pub fn run() {
             check_lark_write_access,
             open_app_management_settings,
             pick_theme_file,
+            check_theme_source,
+            read_source_theme_file,
             save_theme,
             read_theme,
             delete_theme,

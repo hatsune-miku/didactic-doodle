@@ -74,7 +74,7 @@ mockIPC(
     const args = payload as Record<string, unknown>
     switch (command) {
       case 'plugin:app|version':
-        return '1.3.1'
+        return '1.3.2'
       case 'plugin:window|set_title':
         return
       case 'get_lark_base_path':
@@ -100,6 +100,10 @@ mockIPC(
         if (!(String(args.fileName) in themes)) throw new Error(`读取 Mod 失败: ${String(args.fileName)} 不存在`)
         return themes[String(args.fileName)]
       case 'pick_theme_file':
+        return { suggestedId: 'sakura', content: themes['sakura.yaml'] }
+      case 'check_theme_source':
+        return { hasSource: false, sourcePath: null, sourceNewer: false, contentChanged: false }
+      case 'read_source_theme_file':
         return { suggestedId: 'sakura', content: themes['sakura.yaml'] }
       case 'save_theme':
         return 'sakura.yaml'

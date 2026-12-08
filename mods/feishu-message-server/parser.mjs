@@ -23,7 +23,7 @@ const MSG_TYPE_MAP = {
   25: 'HONGBAO',
 }
 
-export const PARSER_VERSION = 3
+export const PARSER_VERSION = 4
 
 const BLOCK_ELEMENT_TAGS = new Set([
   3,
@@ -448,20 +448,58 @@ function extractCardV2Json(parsed) {
     return ''
   }
   const lines = []
-  if (parsed.header) {
-    const title = renderCardV2Block(parsed.header.title || parsed.header.property?.title)
-    const subtitle = renderCardV2Block(parsed.header.subtitle || parsed.header.property?.subtitle)
+  const header = parsed.newHeader || parsed.header
+  if (header) {
+    const title = renderCardV2Block(header.title || header.property?.title)
+    const subtitle = renderCardV2Block(header.subtitle || header.property?.subtitle)
     if (title) lines.push(title)
     if (subtitle) lines.push(subtitle)
   }
-  if (parsed.body) {
-    const bodyText = renderCardV2Block(parsed.body)
+  // 飞书卡片 Schema 2.0 中，parsed.body 往往只是“请升级至最新版本客户端”降级占位符，真实正文位于 parsed.newBody
+  const primaryBody = parsed.newBody || parsed.body
+  if (primaryBody) {
+    const bodyText = renderCardV2Block(primaryBody)
     if (bodyText) lines.push(bodyText)
   } else if (Array.isArray(parsed.elements)) {
     const elemText = renderCardV2Block(parsed.elements)
     if (elemText) lines.push(elemText)
   }
   return lines.join('\n').trim()
+}
+
+function extractCardSummary(cc) {
+  if (!cc || typeof cc !== 'object') {
+    return ''
+  }
+  const att = cc.jsonAttachment
+  if (!att || typeof att !== 'object') {
+    return ''
+  }
+  const items = att.summary?.items
+  if (Array.isArray(items) && items.length > 0) {
+    const joined = items
+      .map((item) => (typeof item?.text === 'string' ? item.text.trim() : ''))
+      .filter(Boolean)
+      .join('\n')
+      .trim()
+    if (joined) {
+      return joined
+    }
+  }
+  if (typeof att.cardSimpleSummary === 'string' && att.cardSimpleSummary.trim()) {
+    return att.cardSimpleSummary.trim()
+  }
+  return ''
+}
+
+function isOnlyFooterOrPlaceholder(text, parsedBody) {
+  if (!text) return true
+  if (text.includes('请升级至最新版本客户端')) return true
+  const elems = parsedBody?.newBody?.property?.elements || parsedBody?.body?.elements
+  if (Array.isArray(elems) && elems.length > 0 && elems.every((el) => el?.tag === 'note' && el?.property?.isFooter)) {
+    return true
+  }
+  return false
 }
 
 function extractCardText(content) {
@@ -473,22 +511,33 @@ function extractCardText(content) {
 
   // 1. 飞书 PC 卡片 v2 (cardContent.jsonBody) 与 v1 (cardContent.richtext / cardHeader)
   if (cc && typeof cc === 'object') {
-    const ccHeader = cc.cardHeader?.title?.content || cc.cardHeader?.title || cc.header?.title?.content || cc.header?.title
+    const ccHeader =
+      cc.cardHeader?.title?.content || cc.cardHeader?.title || cc.header?.title?.content || cc.header?.title
     if (typeof ccHeader === 'string' && ccHeader.trim()) {
       lines.push(ccHeader.trim())
     }
+    let parsedBody = null
     if (typeof cc.jsonBody === 'string' && cc.jsonBody.trim().startsWith('{')) {
       try {
-        const parsedBody = JSON.parse(cc.jsonBody)
-        const v2Text = extractCardV2Json(parsedBody)
-        if (v2Text) {
-          lines.push(v2Text)
-        }
+        parsedBody = JSON.parse(cc.jsonBody)
       } catch {}
     } else if (cc.jsonBody && typeof cc.jsonBody === 'object') {
-      const v2Text = extractCardV2Json(cc.jsonBody)
-      if (v2Text) {
+      parsedBody = cc.jsonBody
+    }
+    if (parsedBody) {
+      const v2Text = extractCardV2Json(parsedBody)
+      const summaryText = extractCardSummary(cc)
+      if (v2Text && !isOnlyFooterOrPlaceholder(v2Text, parsedBody)) {
         lines.push(v2Text)
+      } else if (summaryText && summaryText.length > v2Text.length) {
+        lines.push(summaryText)
+      } else if (v2Text) {
+        lines.push(v2Text)
+      }
+    } else {
+      const summaryText = extractCardSummary(cc)
+      if (summaryText) {
+        lines.push(summaryText)
       }
     }
     if (cc.richtext) {

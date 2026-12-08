@@ -31,8 +31,12 @@ asarPatches:
           const TOKEN = '{{WAL_SERVICE_TOKEN}}'
           const BASE_URL = `http://127.0.0.1:${PORT}`
           const ENDPOINT = `${BASE_URL}/ingest`
+          const BRIDGE_VERSION = '0.5.0'
+          const BRIDGE_CAPABILITIES = ['backfill_chat', 'sync_chatters', 'list_bots', 'invite_bot', 'send_card']
           const CMD_GET_CHAT_MESSAGES = '1020|im.v1.GetChatMessagesRequest|im.v1.GetChatMessagesResponse|1|GET_CHAT_MESSAGES'
+          const CMD_MGET_CHATS = '2|im.v1.MGetChatsRequest|im.v1.MGetChatsResponse|1|MGET_CHATS'
           const CMD_MGET_CHATTERS = '3|contact.v1.MGetChattersRequest|contact.v1.MGetChattersResponse|1|MGET_CHATTERS'
+          const CMD_CHECK_CHATTERS_IN_CHAT = '1107|im.v1.CheckChattersInChatRequest|im.v1.CheckChattersInChatResponse|1|CHECK_CHATTERS_IN_CHAT'
           const CMD_GET_BOTS = '2038|contact.v1.GetBotsRequest|contact.v1.GetBotsResponse|1|GET_BOTS'
           const CMD_ADD_CHAT_CHATTERS = '2013|im.v1.AddChatChattersRequest|im.v1.AddChatChattersResponse|1|ADD_CHAT_CHATTERS'
           const CMD_CARD_JSON_TO_PB = '7004|openplatform.v1.CardJsonToPBRequest|openplatform.v1.CardJsonToPBResponse|1|CARD_JSON_TO_PB'
@@ -217,79 +221,199 @@ asarPatches:
             return res?.data ?? res ?? {}
           }
 
+          function extractBotDescription(rawDesc) {
+            if (!rawDesc) return ''
+            if (typeof rawDesc === 'string') return rawDesc.trim()
+            if (typeof rawDesc === 'object') {
+              const text = rawDesc.text || rawDesc.content || rawDesc.zhCn || rawDesc.enUs || ''
+              return typeof text === 'string' ? text.trim() : ''
+            }
+            return ''
+          }
+
+          function normalizeBotEntry(id, c) {
+            const obj = c && typeof c === 'object' ? c : {}
+            return {
+              botId: String(id),
+              name: String(obj.name || obj.localizedName || obj.enName || obj.enUsName || id),
+              enName: String(obj.enName || obj.enUsName || ''),
+              description: extractBotDescription(obj.description),
+              appId: String(obj.openAppId || obj.appId || ''),
+              canJoinGroup: typeof obj.canJoinGroup === 'boolean' ? obj.canJoinGroup : null,
+              avatarKey: String(obj.avatarKey || ''),
+            }
+          }
+
+          function matchesBotQuery(bot, keywordLower) {
+            if (!keywordLower) return true
+            return [bot.name, bot.enName, bot.description, bot.botId, bot.appId].some((field) =>
+              String(field || '')
+                .toLowerCase()
+                .includes(keywordLower)
+            )
+          }
+
           const runListBotsTask = async (task) => {
             const offset = Math.max(Number(task.params?.offset) || 0, 0)
             const count = Math.min(Math.max(Number(task.params?.count) || 20, 1), 50)
+            const query = String(task.params?.q || '').trim()
+            const queryLower = query.toLowerCase()
             await reportTask(task.id, { status: 'running' })
-            const data = await callSdk(CMD_GET_BOTS, { offset, count })
-            const chatterMap = data?.entity?.chatters || data?.chatters || {}
-            const bots = []
+
+            const collected = []
             const seen = new Set()
-            const idOrder = Array.isArray(data?.chatterIds)
-              ? data.chatterIds
-              : Array.isArray(data?.botIds)
-                ? data.botIds
-                : Object.keys(chatterMap)
-            for (const rawId of idOrder) {
-              const id = String(rawId || '')
-              if (!id || seen.has(id)) continue
-              seen.add(id)
-              const c = chatterMap[id] || {}
-              bots.push({
-                botId: id,
-                name: c.name || c.localizedName || c.enName || id,
-                enName: c.enName || '',
-                description: c.description || '',
-                avatarKey: c.avatarKey || '',
-              })
-            }
-            if (bots.length === 0 && Array.isArray(data?.bots)) {
-              for (const b of data.bots) {
-                const id = String(b?.id || b?.botId || b?.chatterId || '')
+            const allChatters = {}
+            let hasMore = false
+            let totalScanned = 0
+
+            // 若带关键词 q，自动向后翻页（最多 5 页 × 50 = 250 个机器人）筛出匹配项
+            const maxPages = queryLower ? 5 : 1
+            let pageOffset = queryLower ? 0 : offset
+            const pageSize = queryLower ? 50 : count
+
+            for (let page = 0; page < maxPages; page++) {
+              let data
+              try {
+                data = await callSdk(CMD_GET_BOTS, { offset: pageOffset, count: pageSize })
+              } catch (err) {
+                throw new Error(`[step=2038 GET_BOTS] ${formatSdkError(err)}`)
+              }
+              const chatterMap = data?.entity?.chatters || data?.chatters || {}
+              Object.assign(allChatters, chatterMap)
+              const pageBots = []
+              const idOrder = Array.isArray(data?.chatterIds)
+                ? data.chatterIds
+                : Array.isArray(data?.botIds)
+                  ? data.botIds
+                  : Object.keys(chatterMap)
+              for (const rawId of idOrder) {
+                const id = String(rawId || '')
                 if (!id || seen.has(id)) continue
                 seen.add(id)
-                bots.push({
-                  botId: id,
-                  name: b?.name || b?.localizedName || id,
-                  enName: b?.enName || '',
-                  description: b?.description || '',
-                  avatarKey: b?.avatarKey || '',
-                })
+                pageBots.push(normalizeBotEntry(id, chatterMap[id]))
               }
+              if (pageBots.length === 0 && Array.isArray(data?.bots)) {
+                for (const b of data.bots) {
+                  const id = String(b?.id || b?.botId || b?.chatterId || '')
+                  if (!id || seen.has(id)) continue
+                  seen.add(id)
+                  pageBots.push(normalizeBotEntry(id, b))
+                }
+              }
+              totalScanned += pageBots.length
+              for (const bot of pageBots) {
+                if (matchesBotQuery(bot, queryLower)) {
+                  collected.push(bot)
+                }
+              }
+              hasMore = Boolean(data?.hasMore)
+              if (!hasMore || pageBots.length === 0) break
+              pageOffset += pageBots.length
+              if (queryLower && collected.length >= offset + count) break
+              if (page + 1 < maxPages) await sleep(200)
             }
-            if (Object.keys(chatterMap).length > 0) {
+
+            if (Object.keys(allChatters).length > 0) {
               try {
-                await postEvents([{ cmdValue: 2038, entity: { chatters: chatterMap } }])
+                await postEvents([{ cmdValue: 2038, entity: { chatters: allChatters } }])
               } catch {}
             }
+
+            const sliced = queryLower ? collected.slice(offset, offset + count) : collected
             await reportTask(task.id, {
               status: 'done',
               result: {
-                bots,
+                bots: sliced,
+                q: query || undefined,
                 offset,
                 count,
-                hasMore: Boolean(data?.hasMore),
+                totalMatched: queryLower ? collected.length : undefined,
+                totalScanned,
+                hasMore: queryLower ? collected.length > offset + count || hasMore : hasMore,
               },
             })
           }
 
           const runInviteBotTask = async (task) => {
             const chatId = String(task.params?.chatId || '')
-            const botIds = Array.isArray(task.params?.botIds) ? task.params.botIds.map((x) => String(x)).filter(Boolean) : []
+            const botIds = Array.isArray(task.params?.botIds)
+              ? task.params.botIds.map((x) => String(x)).filter(Boolean)
+              : []
             await reportTask(task.id, { status: 'running' })
-            const data = await callSdk(CMD_ADD_CHAT_CHATTERS, {
-              chatId,
-              chatterIds: botIds,
-              type: 1, // INVITATION
-            })
+
+            // 1. 拉人前检查哪些机器人已经在群里
+            let alreadyInChat = []
+            try {
+              const preCheck = await callSdk(CMD_CHECK_CHATTERS_IN_CHAT, { chatId, chatterIds: botIds })
+              const map = preCheck?.chatters || {}
+              alreadyInChat = botIds.filter((id) => Boolean(map[id]))
+            } catch {}
+
+            const toInvite = botIds.filter((id) => !alreadyInChat.includes(id))
+            if (toInvite.length > 0) {
+              try {
+                await callSdk(CMD_ADD_CHAT_CHATTERS, {
+                  chatId,
+                  chatterIds: toInvite,
+                  type: 1, // INVITATION
+                })
+              } catch (err) {
+                throw new Error(`[step=2013 ADD_CHAT_CHATTERS] ${formatSdkError(err)}`)
+              }
+            }
+
+            // 2. 拉完后校验在群状态并拉取最新群成员数
+            let verifiedInChat = []
+            try {
+              const postCheck = await callSdk(CMD_CHECK_CHATTERS_IN_CHAT, { chatId, chatterIds: botIds })
+              const map = postCheck?.chatters || {}
+              verifiedInChat = botIds.filter((id) => Boolean(map[id]))
+            } catch {}
+
+            let chatInfo = null
+            try {
+              const mget = await callSdk(CMD_MGET_CHATS, { chatIds: [chatId], shouldAuth: false })
+              const chatsMap = mget?.entity?.chats || {}
+              const c = chatsMap[chatId]
+              if (c) {
+                chatInfo = {
+                  id: String(c.id || chatId),
+                  name: String(c.name || ''),
+                  chatterCount: Number(c.chatterCount ?? c.userCount ?? 0) || 0,
+                }
+                await postEvents([{ cmdValue: 2, entity: { chats: chatsMap } }]).catch(() => {})
+              }
+            } catch {}
+
+            const newlyAdded = toInvite.filter((id) => verifiedInChat.length === 0 || verifiedInChat.includes(id))
             await reportTask(task.id, {
               status: 'done',
               result: {
                 chatId,
                 botIds,
-                chat: data?.chat ? { id: String(data.chat.id || chatId), name: data.chat.name || '' } : undefined,
+                alreadyInChat,
+                newlyAdded,
+                verifiedInChat,
+                chatterCount: chatInfo?.chatterCount ?? null,
+                chat: chatInfo,
               },
             })
+          }
+
+          function findSendCardEntry(sendCardInfos, chatId) {
+            if (!sendCardInfos) return null
+            if (Array.isArray(sendCardInfos)) {
+              return (
+                sendCardInfos.find((x) => String(x?.chatId || '') === chatId) ||
+                (sendCardInfos.length === 1 ? sendCardInfos[0] : null)
+              )
+            }
+            if (typeof sendCardInfos === 'object') {
+              if (sendCardInfos[chatId]) return sendCardInfos[chatId]
+              const vals = Object.values(sendCardInfos)
+              return vals.length === 1 ? vals[0] : null
+            }
+            return null
           }
 
           const runSendCardTask = async (task) => {
@@ -298,16 +422,23 @@ asarPatches:
             const jsonStr = String(task.params?.cardJson || '')
             const dryRun = Boolean(task.params?.dryRun)
             await reportTask(task.id, { status: 'running' })
-            const pbRes = await callSdk(CMD_CARD_JSON_TO_PB, {
-              jsonStr,
-              appId,
-              chatId,
-            })
-            if (pbRes?.status !== 0 || !pbRes?.cardKey) {
-              throw new Error(
-                `CARD_JSON_TO_PB failed (status=${pbRes?.status ?? 'unknown'}): check card JSON schema and appId permission`
-              )
+
+            let pbRes
+            try {
+              pbRes = await callSdk(CMD_CARD_JSON_TO_PB, {
+                jsonStr,
+                appId,
+                chatId,
+              })
+            } catch (err) {
+              throw new Error(`[step=7004 CARD_JSON_TO_PB] ${formatSdkError(err)}`)
             }
+
+            if (Number(pbRes?.status) !== 0 || !pbRes?.cardKey) {
+              const detail = pbRes?.msg || pbRes?.message || '卡片 JSON 转换失败，请检查卡片结构和 appId 权限'
+              throw new Error(`[step=7004 CARD_JSON_TO_PB] status=${pbRes?.status ?? 'unknown'}: ${detail}`)
+            }
+
             if (dryRun) {
               await reportTask(task.id, {
                 status: 'done',
@@ -321,19 +452,47 @@ asarPatches:
               })
               return
             }
-            const sendRes = await callSdk(CMD_SEND_PREVIEW_CARD, {
-              cardKey: pbRes.cardKey,
-              chatIds: [chatId],
-              version: 2,
-            })
+
+            let sendRes
+            try {
+              sendRes = await callSdk(CMD_SEND_PREVIEW_CARD, {
+                cardKey: pbRes.cardKey,
+                chatIds: [chatId],
+                version: 2,
+              })
+            } catch (err) {
+              throw new Error(`[step=7005 SEND_PREVIEW_CARD] ${formatSdkError(err)}`)
+            }
+
+            const sendCardInfos = sendRes?.sendCardInfos ?? null
+            const entry = findSendCardEntry(sendCardInfos, chatId)
+            const openChatId = String(entry?.openChatId || '')
+            const openMessageId = String(entry?.openMessageId || '')
+            const messageId = String(entry?.messageId || '')
+            const entryStatus = entry?.status
+
+            if (!entry || Number(entryStatus) !== 0) {
+              const reason = entry?.message || entry?.msg || entry?.errorMsg || '飞书服务端拒绝投递该卡片'
+              await reportTask(task.id, {
+                status: 'error',
+                result: { chatId, openChatId: openChatId || undefined, sendCardInfos },
+                error: `[step=7005 SEND_PREVIEW_CARD] chatId=${chatId} status=${entryStatus ?? 'missing'}: ${reason}`,
+              })
+              return
+            }
+
             await reportTask(task.id, {
               status: 'done',
               result: {
                 dryRun: false,
                 chatId,
+                openChatId: openChatId || undefined,
+                openMessageId: openMessageId || undefined,
+                messageId: messageId || undefined,
                 appId,
                 cardKey: pbRes.cardKey,
-                sendCardInfos: sendRes?.sendCardInfos ?? sendRes ?? null,
+                status: 0,
+                sendCardInfos,
               },
             })
           }
@@ -459,7 +618,8 @@ asarPatches:
             if (bridgeBusy) return
             bridgeBusy = true
             try {
-              const res = await fetch(`${BASE_URL}/bridge/tasks`, {
+              const pollUrl = `${BASE_URL}/bridge/tasks?bridgeVersion=${encodeURIComponent(BRIDGE_VERSION)}&capabilities=${encodeURIComponent(BRIDGE_CAPABILITIES.join(','))}`
+              const res = await fetch(pollUrl, {
                 method: 'GET',
                 headers: { 'X-FMS-Ingest-Token': TOKEN },
               })

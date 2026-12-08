@@ -1,6 +1,6 @@
 const SERVER_INFO = {
   name: 'feishu-message-server',
-  version: '0.4.0',
+  version: '0.5.0',
 }
 
 const PROTOCOL_VERSION = '2025-03-26'
@@ -126,10 +126,11 @@ const TOOLS = [
   {
     name: 'fms_list_bots',
     description:
-      '通过本机在线飞书客户端查询当前登录用户可见的应用机器人列表（2038 GET_BOTS），返回 64 位数字 botId，可用于 fms_invite_bot 邀请进群。',
+      '通过本机在线飞书客户端查询当前登录用户可见的应用机器人列表（2038 GET_BOTS），支持按关键词 q 筛选名称/描述/ID，返回 64 位 botId、文本描述与关联 appId（cli_xxx）。',
     inputSchema: {
       type: 'object',
       properties: {
+        q: { type: 'string', description: '可选，按机器人名称、英文名、描述、botId 或 appId 模糊过滤' },
         offset: { type: 'integer', minimum: 0, default: 0, description: '分页偏移量' },
         count: { type: 'integer', minimum: 1, maximum: 50, default: 20, description: '返回条数（1-50）' },
       },
@@ -139,7 +140,7 @@ const TOOLS = [
   {
     name: 'fms_invite_bot',
     description:
-      '以当前登录飞书用户身份将指定应用机器人邀请加入目标群聊（2013 ADD_CHAT_CHATTERS，type=1）。受群权限与群类型约束，不支持加密/密聊群或新建自定义 Webhook 机器人。',
+      '以当前登录飞书用户身份将指定应用机器人邀请加入目标群聊（需可写 Access Token，scope=write；底层调用 1107 检查在群 + 2013 ADD_CHAT_CHATTERS + 2 MGET_CHATS）。返回 alreadyInChat、newlyAdded、verifiedInChat 与最新群成员数。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -160,17 +161,17 @@ const TOOLS = [
   {
     name: 'fms_send_card',
     description:
-      '以当前登录飞书用户身份向目标会话发送飞书消息卡片（7004 CARD_JSON_TO_PB -> 7005 SEND_PREVIEW_CARD）。发出的卡片显示为你本人发送，服务端会校验 appId 合法性；可设 dryRun=true 仅校验转换而不发送。',
+      '以当前登录飞书用户身份向目标会话发送飞书消息卡片（需可写 Access Token，scope=write；底层经 7004 CARD_JSON_TO_PB -> 7005 SEND_PREVIEW_CARD）。appId 必填（cli_xxx，可先用 fms_list_bots 获取，除非已在 WAL 本地服务面板中配置默认 Card App ID）；卡片内容推荐使用飞书 Card v1 JSON（{ header, elements }）。成功时在顶层返回 openChatId、openMessageId 并自动持久化到会话/消息表；支持 dryRun=true 仅做 7004 转换校验。',
     inputSchema: {
       type: 'object',
       properties: {
         chatId: { type: 'string', description: '目标会话的 64 位数字 chatId' },
         card: {
-          description: '飞书卡片 JSON 对象或 JSON 字符串（遵循飞书卡片结构规范）',
+          description: '飞书卡片 JSON 对象或 JSON 字符串（推荐 Card v1 结构 { header, elements }）',
         },
         appId: {
           type: 'string',
-          description: '可选，开放平台应用 appId（cli_xxx）；留空则使用 FMS_DEFAULT_CARD_APP_ID 或空串交由服务端校验',
+          description: '开放平台应用 appId（cli_xxx）；必填（仅在 WAL 已配置默认 Card App ID 时可省略）',
         },
         dryRun: {
           type: 'boolean',
@@ -211,6 +212,7 @@ function slimChat(row) {
     name: row.name || row.chatId,
     messageCount: Number(row.messageCount || 0),
   }
+  if (row.openChatId) out.openChatId = row.openChatId
   if (row.isP2p) out.isP2p = true
   const lastTime = formatTime(row.lastMessageTime)
   if (lastTime) out.lastTime = lastTime
@@ -224,8 +226,10 @@ function slimMessage(row, { includeChat = true } = {}) {
     sender: row.senderName || row.senderId || 'unknown',
     time: formatTime(row.createTime),
   }
+  if (row.openMessageId) out.openMessageId = row.openMessageId
   if (includeChat) {
     out.chatId = row.chatId
+    if (row.openChatId) out.openChatId = row.openChatId
     if (row.chatName) out.chat = row.chatName
   }
   if (row.msgType && row.msgType !== 'TEXT') {
@@ -270,7 +274,7 @@ function jsonRpcErr(id, code, message) {
   return { jsonrpc: '2.0', id: id ?? null, error: { code, message } }
 }
 
-async function callTool(db, name, args = {}, syncController = null) {
+async function callTool(db, name, args = {}, syncController = null, verifiedToken = null) {
   switch (name) {
     case 'fms_stats': {
       const s = db.getStats()
@@ -278,6 +282,7 @@ async function callTool(db, name, args = {}, syncController = null) {
       for (const item of s.byType || []) {
         byType[item.msgType] = item.count
       }
+      const bridge = syncController?.getBridgeInfo ? syncController.getBridgeInfo() : null
       return {
         messages: s.messages,
         chats: s.chats,
@@ -285,7 +290,11 @@ async function callTool(db, name, args = {}, syncController = null) {
         earliestTime: formatTime(s.earliestMessageTime),
         latestTime: formatTime(s.latestMessageTime),
         byType,
-        bridgeOnline: syncController ? syncController.isBridgeOnline() : false,
+        bridgeOnline: bridge ? bridge.online : false,
+        bridgeVersion: bridge?.version || null,
+        bridgeCapabilities: bridge?.capabilities || [],
+        bridgeOutdated: Boolean(bridge?.outdated),
+        tokenScope: verifiedToken?.scope || 'read',
       }
     }
     case 'fms_list_chats': {
@@ -383,6 +392,7 @@ async function callTool(db, name, args = {}, syncController = null) {
         throw new Error('Feishu bridge is not enabled')
       }
       return syncController.listBots({
+        q: args.q || '',
         offset: clampInt(args.offset, 0, 0, 10000),
         count: clampInt(args.count, 20, 1, 50),
       })
@@ -398,6 +408,7 @@ async function callTool(db, name, args = {}, syncController = null) {
         chatId: args.chatId,
         botId: args.botId,
         botIds: args.botIds,
+        verifiedToken,
       })
     }
     case 'fms_send_card': {
@@ -412,6 +423,7 @@ async function callTool(db, name, args = {}, syncController = null) {
         card: args.card,
         appId: args.appId,
         dryRun: Boolean(args.dryRun),
+        verifiedToken,
       })
     }
     default:
@@ -423,7 +435,7 @@ async function callTool(db, name, args = {}, syncController = null) {
  * 处理单条 MCP JSON-RPC 2.0 请求。
  * @returns {Promise<{ status: number, body: object | null }>}
  */
-export async function handleMcpRequest(db, payload, syncController = null) {
+export async function handleMcpRequest(db, payload, syncController = null, verifiedToken = null) {
   if (!payload || typeof payload !== 'object' || payload.jsonrpc !== '2.0') {
     return { status: 400, body: jsonRpcErr(null, -32600, 'Invalid JSON-RPC 2.0 request') }
   }
@@ -452,7 +464,7 @@ export async function handleMcpRequest(db, payload, syncController = null) {
       const toolName = params?.name
       const toolArgs = params?.arguments || {}
       try {
-        const result = await callTool(db, toolName, toolArgs, syncController)
+        const result = await callTool(db, toolName, toolArgs, syncController, verifiedToken)
         return {
           status: 200,
           body: jsonRpcOk(id, {

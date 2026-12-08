@@ -2,7 +2,7 @@ import { create } from 'zustand'
 
 import { useLogsStore } from './logs'
 
-import { nativeBridge } from '../ports/bridge'
+import { ThemeSourceStatus, nativeBridge } from '../ports/bridge'
 import { decodeTheme } from '../theme'
 import { ThemeEntry, ThemeManifest, WalTheme } from '../theme/types'
 
@@ -17,8 +17,13 @@ export interface LibraryItem {
 interface ThemeLibraryStore {
   items: LibraryItem[]
   loaded: boolean
+  staleSources: Record<string, ThemeSourceStatus>
   /** 从清单加载主题库，并读取各文件用于展示。 */
   load: () => Promise<void>
+  /** 检查所有 Mod 的源 YAML 文件是否比托管副本更新。 */
+  checkSourceFreshness: () => Promise<void>
+  /** 从源 YAML 文件一键同步更新托管副本。 */
+  syncFromSource: (id: string) => Promise<void>
   /** 弹框选择一个主题文件，校验通过后按 id 入库（同 id 覆盖，保留启用状态与位置）。 */
   importTheme: () => Promise<void>
   removeTheme: (id: string) => Promise<void>
@@ -70,6 +75,57 @@ async function persist(items: LibraryItem[]) {
 export const useThemeLibraryStore = create<ThemeLibraryStore>((set, get) => ({
   items: [],
   loaded: false,
+  staleSources: {},
+
+  async checkSourceFreshness() {
+    const items = get().items
+    const next: Record<string, ThemeSourceStatus> = {}
+    await Promise.all(
+      items.map(async (item) => {
+        if (!item.entry.sourcePath && !item.entry.sourceDir) {
+          return
+        }
+        try {
+          const status = await nativeBridge.checkThemeSource(
+            item.entry.id,
+            item.entry.fileName,
+            item.entry.sourcePath,
+            item.entry.sourceDir
+          )
+          if (status.hasSource && status.contentChanged) {
+            next[item.entry.id] = status
+          }
+        } catch {}
+      })
+    )
+    set({ staleSources: next })
+  },
+
+  async syncFromSource(id) {
+    const items = get().items
+    const index = items.findIndex((item) => item.entry.id === id)
+    if (index < 0) return
+    const target = items[index]
+    const knownPath = get().staleSources[id]?.sourcePath || target.entry.sourcePath
+    if (!knownPath) {
+      throw new Error('未找到此 Mod 的源 YAML 文件路径，请点击重新导入')
+    }
+    const picked = await nativeBridge.readSourceThemeFile(knownPath)
+    const theme = decodeTheme(picked.content)
+    const fileName = await nativeBridge.saveTheme(id, picked.content)
+    const entry: ThemeEntry = {
+      ...target.entry,
+      fileName,
+      sourcePath: picked.sourcePath ?? target.entry.sourcePath,
+      sourceDir: picked.sourceDir ?? target.entry.sourceDir,
+    }
+    const nextItems = items.map((item, i) => (i === index ? { entry, theme, parseError: false } : item))
+    await persist(nextItems)
+    const nextStale = { ...get().staleSources }
+    delete nextStale[id]
+    set({ items: nextItems, staleSources: nextStale })
+    log(`已从源文件同步 Mod: ${theme.name?.trim() || id}（请重新应用补丁并重启飞书生效）`)
+  },
 
   async load() {
     const manifest = JSON.parse(await nativeBridge.readThemeManifest()) as ThemeManifest
@@ -102,6 +158,7 @@ export const useThemeLibraryStore = create<ThemeLibraryStore>((set, get) => ({
     )
 
     set({ items, loaded: true })
+    await get().checkSourceFreshness()
   },
 
   async importTheme() {
@@ -119,23 +176,33 @@ export const useThemeLibraryStore = create<ThemeLibraryStore>((set, get) => ({
 
     const items = get().items
     const index = items.findIndex((item) => item.entry.id === id)
+    const sourcePath = picked.sourcePath || undefined
     const sourceDir = picked.sourceDir || undefined
     let nextItems: LibraryItem[]
     if (index >= 0) {
-      // 同 id 覆盖：保留原有启用状态与列表位置，更新文件名、内容与源目录
+      // 同 id 覆盖：保留原有启用状态与列表位置，更新文件名、内容与源路径
       const entry: ThemeEntry = {
         ...items[index].entry,
         fileName,
+        sourcePath: sourcePath ?? items[index].entry.sourcePath,
         sourceDir: sourceDir ?? items[index].entry.sourceDir,
       }
       nextItems = items.map((item, i) => (i === index ? { entry, theme, parseError: false } : item))
     } else {
-      const entry: ThemeEntry = { id, fileName, enabled: true, ...(sourceDir ? { sourceDir } : {}) }
+      const entry: ThemeEntry = {
+        id,
+        fileName,
+        enabled: true,
+        ...(sourcePath ? { sourcePath } : {}),
+        ...(sourceDir ? { sourceDir } : {}),
+      }
       nextItems = [...items, { entry, theme, parseError: false }]
     }
 
     await persist(nextItems)
-    set({ items: nextItems })
+    const nextStale = { ...get().staleSources }
+    delete nextStale[id]
+    set({ items: nextItems, staleSources: nextStale })
     log(`已${index >= 0 ? '更新' : '导入'} Mod: ${theme.name?.trim() || id}`)
   },
 
@@ -175,9 +242,17 @@ export const useThemeLibraryStore = create<ThemeLibraryStore>((set, get) => ({
   },
 
   async collectEnabledThemes() {
+    await get().checkSourceFreshness()
+    const staleMap = get().staleSources
     const enabled = get().items.filter((item) => item.entry.enabled)
     const themes: WalTheme[] = []
     for (const item of enabled) {
+      const stale = staleMap[item.entry.id]
+      if (stale?.contentChanged) {
+        log(
+          `提示：Mod「${themeDisplayName(item)}」的源文件${stale.sourceNewer ? '比托管副本更新' : '与托管副本不一致'}，建议在 Mod 详情中点击「同步源文件」后再重新应用补丁`
+        )
+      }
       try {
         const content = await nativeBridge.readTheme(item.entry.fileName)
         const decoded = decodeTheme(content)

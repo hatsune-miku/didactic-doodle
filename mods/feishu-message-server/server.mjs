@@ -14,8 +14,13 @@ const MAX_BODY_BYTES = 10 * 1024 * 1024
 const MAX_CARD_JSON_BYTES = 256 * 1024
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 30 * 1000
 const DEFAULT_RATE_LIMIT_MAX = 60
+const DEFAULT_WRITE_RATE_LIMIT_WINDOW_MS = 60 * 1000
+const DEFAULT_WRITE_RATE_LIMIT_MAX = 10
 const SYNC_TASK_STALE_MS = 60 * 1000
 const BRIDGE_ACTION_TIMEOUT_MS = 15 * 1000
+const SERVER_VERSION = '0.5.0'
+const EXPECTED_BRIDGE_CAPABILITIES = ['backfill_chat', 'sync_chatters', 'list_bots', 'invite_bot', 'send_card']
+const LEGACY_BRIDGE_CAPABILITIES = ['backfill_chat', 'sync_chatters']
 
 function createSlidingWindowLimiter(windowMs, maxRequests) {
   const buckets = new Map()
@@ -150,6 +155,8 @@ export function createFmsServer({
   defaultCardAppId = process.env.FMS_DEFAULT_CARD_APP_ID || '',
   rateLimitWindowMs = DEFAULT_RATE_LIMIT_WINDOW_MS,
   rateLimitMax = DEFAULT_RATE_LIMIT_MAX,
+  writeRateLimitWindowMs = DEFAULT_WRITE_RATE_LIMIT_WINDOW_MS,
+  writeRateLimitMax = DEFAULT_WRITE_RATE_LIMIT_MAX,
 } = {}) {
   const resolvedDbPath = dbPath || path.join(dataDir, 'fms.db')
   const db = new FmsDatabase(resolvedDbPath)
@@ -157,15 +164,55 @@ export function createFmsServer({
   const effectiveAdminToken = adminToken || effectiveIngestToken
   const startedAt = Date.now()
   const checkRateLimit = createSlidingWindowLimiter(rateLimitWindowMs, rateLimitMax)
+  const checkWriteRateLimit = createSlidingWindowLimiter(writeRateLimitWindowMs, writeRateLimitMax)
 
-  // 本地任务桥接：WebUI / MCP 发起只读历史拉取或联系人补全任务，由飞书侧注入脚本轮询执行
+  // 本地任务桥接：WebUI / REST / MCP 发起任务，由飞书侧注入脚本轮询执行
   let bridgeLastSeenAt = 0
+  let bridgeVersion = null
+  let bridgeCapabilities = null
   const tasks = []
   const taskWaiters = new Map()
   const MAX_TASKS = 30
 
   function isBridgeOnline() {
     return bridgeLastSeenAt > 0 && Date.now() - bridgeLastSeenAt < 15000
+  }
+
+  function isBridgeOutdated() {
+    if (!isBridgeOnline() || !Array.isArray(bridgeCapabilities)) {
+      return false
+    }
+    return EXPECTED_BRIDGE_CAPABILITIES.some((cap) => !bridgeCapabilities.includes(cap))
+  }
+
+  function getEffectiveDefaultCardAppId() {
+    const stored = db.getMeta('default_card_app_id')
+    if (stored !== null && stored.trim()) {
+      return stored.trim()
+    }
+    return String(defaultCardAppId || '').trim()
+  }
+
+  function enforceWritePermission(verified, action, { countRateLimit = true } = {}) {
+    if (!verified || verified.scope !== 'write') {
+      const err = new Error(
+        `无写操作权限：当前 Access Token（${verified?.name || 'unknown'}）为只读令牌（scope=read），执行 ${action} 需要在 WAL 本地服务中签发可写令牌（scope=write）`
+      )
+      err.status = 403
+      throw err
+    }
+    if (countRateLimit) {
+      const writeRate = checkWriteRateLimit(`w:${verified.id}`)
+      if (!writeRate.allowed) {
+        const err = new Error(
+          `Write rate limit exceeded: max ${writeRate.limit} write actions per ${Math.round(writeRateLimitWindowMs / 1000)} seconds`
+        )
+        err.status = 429
+        err.retryAfterSec = writeRate.retryAfterSec
+        err.jsonRpcCode = -32029
+        throw err
+      }
+    }
   }
 
   function findTask(id) {
@@ -274,8 +321,20 @@ export function createFmsServer({
     }
   }
 
+  function makeOutdatedBridgeError(type) {
+    const ver = bridgeVersion || 'legacy (<0.5.0)'
+    const err = new Error(
+      `飞书侧 FMS 补丁为旧版（当前 ${ver}，不支持 ${type}），请在 WAL 中同步或重新导入最新 wal-mod-fms.yaml、重新应用补丁并重启飞书`
+    )
+    err.status = 426
+    return err
+  }
+
   async function executeBridgeAction(type, params, timeoutMs = BRIDGE_ACTION_TIMEOUT_MS) {
     assertBridgeOnline()
+    if (Array.isArray(bridgeCapabilities) && !bridgeCapabilities.includes(type)) {
+      throw makeOutdatedBridgeError(type)
+    }
     const task = pushTask(type, params)
     const finalTask = await waitForTask(task.id, timeoutMs)
     if (!finalTask || (finalTask.status !== 'done' && finalTask.status !== 'error')) {
@@ -284,8 +343,13 @@ export function createFmsServer({
       throw err
     }
     if (finalTask.status === 'error') {
-      const err = new Error(finalTask.error || `Feishu bridge action failed (${type})`)
+      const msg = String(finalTask.error || `Feishu bridge action failed (${type})`)
+      if (msg.includes('Unsupported task:')) {
+        throw makeOutdatedBridgeError(type)
+      }
+      const err = new Error(msg)
       err.status = 502
+      err.taskResult = finalTask.result || null
       throw err
     }
     return { taskId: finalTask.id, ...(finalTask.result || {}) }
@@ -293,6 +357,13 @@ export function createFmsServer({
 
   const syncController = {
     isBridgeOnline,
+    getBridgeInfo: () => ({
+      online: isBridgeOnline(),
+      lastSeenAt: bridgeLastSeenAt || null,
+      version: bridgeVersion,
+      capabilities: bridgeCapabilities,
+      outdated: isBridgeOutdated(),
+    }),
     getBridgeLastSeenAt: () => bridgeLastSeenAt || null,
     listTasks: () => tasks.slice(0, 20),
     getTask: findTask,
@@ -336,12 +407,16 @@ export function createFmsServer({
       }
       return pushTask('sync_chatters', { chatterIds: list })
     },
-    async listBots({ offset = 0, count = 20, timeoutMs = BRIDGE_ACTION_TIMEOUT_MS } = {}) {
+    async listBots({ q = '', offset = 0, count = 20, timeoutMs = BRIDGE_ACTION_TIMEOUT_MS } = {}) {
       const safeOffset = Math.max(Number(offset) || 0, 0)
       const safeCount = Math.min(Math.max(Number(count) || 20, 1), 50)
-      return executeBridgeAction('list_bots', { offset: safeOffset, count: safeCount }, timeoutMs)
+      const cleanQ = String(q || '').trim()
+      return executeBridgeAction('list_bots', { q: cleanQ, offset: safeOffset, count: safeCount }, timeoutMs)
     },
-    async inviteBot({ chatId, botId, botIds, timeoutMs = BRIDGE_ACTION_TIMEOUT_MS } = {}) {
+    async inviteBot({ chatId, botId, botIds, verifiedToken = null, timeoutMs = BRIDGE_ACTION_TIMEOUT_MS } = {}) {
+      if (verifiedToken) {
+        enforceWritePermission(verifiedToken, 'invite_bot')
+      }
       const id = validateSingleId(chatId, 'chatId')
       const rawList = Array.isArray(botIds) ? botIds : botId !== undefined ? [botId] : []
       const cleaned = [...new Set(rawList.map((item) => validateSingleId(String(item), 'botId')))]
@@ -355,12 +430,49 @@ export function createFmsServer({
         err.status = 400
         throw err
       }
-      return executeBridgeAction('invite_bot', { chatId: id, botIds: cleaned }, timeoutMs)
+      const summary = `botIds=${cleaned.join(',')}`
+      try {
+        const result = await executeBridgeAction('invite_bot', { chatId: id, botIds: cleaned }, timeoutMs)
+        db.recordWriteAudit({
+          tokenId: verifiedToken?.id,
+          tokenName: verifiedToken?.name,
+          tokenPrefix: verifiedToken?.tokenPrefix,
+          action: 'invite_bot',
+          targetChatId: id,
+          summary: `${summary} newlyAdded=${(result.newlyAdded || []).join(',')} alreadyInChat=${(result.alreadyInChat || []).join(',')}`,
+          status: 'ok',
+        })
+        return result
+      } catch (err) {
+        db.recordWriteAudit({
+          tokenId: verifiedToken?.id,
+          tokenName: verifiedToken?.name,
+          tokenPrefix: verifiedToken?.tokenPrefix,
+          action: 'invite_bot',
+          targetChatId: id,
+          summary,
+          status: 'error',
+          error: String(err?.message || err),
+        })
+        throw err
+      }
     },
-    async sendCard({ chatId, card, cardContent, appId, dryRun = false, timeoutMs = BRIDGE_ACTION_TIMEOUT_MS } = {}) {
+    async sendCard({
+      chatId,
+      card,
+      cardContent,
+      appId,
+      dryRun = false,
+      verifiedToken = null,
+      timeoutMs = BRIDGE_ACTION_TIMEOUT_MS,
+    } = {}) {
+      if (verifiedToken) {
+        enforceWritePermission(verifiedToken, 'send_card')
+      }
       const id = validateSingleId(chatId, 'chatId')
       const rawCard = card !== undefined ? card : cardContent
       let cardJson = ''
+      let cardTitle = ''
       if (typeof rawCard === 'string') {
         const trimmed = rawCard.trim()
         if (!trimmed) {
@@ -373,6 +485,7 @@ export function createFmsServer({
           if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
             throw new Error('must be a JSON object')
           }
+          cardTitle = String(parsed?.header?.title?.content || parsed?.header?.title || '').trim()
           cardJson = trimmed
         } catch (parseErr) {
           const err = new Error(`Invalid card JSON: ${String(parseErr?.message || parseErr)}`)
@@ -380,6 +493,7 @@ export function createFmsServer({
           throw err
         }
       } else if (rawCard && typeof rawCard === 'object' && !Array.isArray(rawCard)) {
+        cardTitle = String(rawCard?.header?.title?.content || rawCard?.header?.title || '').trim()
         cardJson = JSON.stringify(rawCard)
       } else {
         const err = new Error('card must be a JSON object or JSON string')
@@ -391,12 +505,54 @@ export function createFmsServer({
         err.status = 400
         throw err
       }
-      const effectiveAppId = String(appId !== undefined && appId !== null ? appId : defaultCardAppId || '').trim()
-      return executeBridgeAction(
-        'send_card',
-        { chatId: id, cardJson, appId: effectiveAppId, dryRun: Boolean(dryRun) },
-        timeoutMs
-      )
+      const effectiveAppId =
+        String(appId !== undefined && appId !== null ? appId : '').trim() || getEffectiveDefaultCardAppId()
+      if (!effectiveAppId) {
+        const err = new Error(
+          '缺少 appId：飞书 7004 CARD_JSON_TO_PB 强制校验应用 appId（cli_xxx）。请在请求中传入 appId，或在 WAL 本地服务面板中配置默认 Card App ID（或设置环境变量 FMS_DEFAULT_CARD_APP_ID）'
+        )
+        err.status = 400
+        throw err
+      }
+      const summary = `appId=${effectiveAppId} dryRun=${Boolean(dryRun)}${cardTitle ? ` title=${cardTitle}` : ''}`
+      try {
+        const result = await executeBridgeAction(
+          'send_card',
+          { chatId: id, cardJson, appId: effectiveAppId, dryRun: Boolean(dryRun) },
+          timeoutMs
+        )
+        if (result.openChatId) {
+          db.setChatOpenId(id, result.openChatId)
+        }
+        if (result.messageId && result.openMessageId) {
+          db.setMessageOpenId(result.messageId, result.openMessageId)
+        }
+        db.recordWriteAudit({
+          tokenId: verifiedToken?.id,
+          tokenName: verifiedToken?.name,
+          tokenPrefix: verifiedToken?.tokenPrefix,
+          action: dryRun ? 'send_card_dry_run' : 'send_card',
+          targetChatId: id,
+          summary: `${summary}${result.openChatId ? ` openChatId=${result.openChatId}` : ''}${result.openMessageId ? ` openMessageId=${result.openMessageId}` : ''}`,
+          status: 'ok',
+        })
+        return result
+      } catch (err) {
+        if (err?.taskResult?.openChatId) {
+          db.setChatOpenId(id, err.taskResult.openChatId)
+        }
+        db.recordWriteAudit({
+          tokenId: verifiedToken?.id,
+          tokenName: verifiedToken?.name,
+          tokenPrefix: verifiedToken?.tokenPrefix,
+          action: dryRun ? 'send_card_dry_run' : 'send_card',
+          targetChatId: id,
+          summary,
+          status: 'error',
+          error: String(err?.message || err),
+        })
+        throw err
+      }
     },
     waitForTask,
   }
@@ -439,9 +595,13 @@ export function createFmsServer({
       sendJson(res, 200, {
         ok: true,
         service: 'feishu-message-server',
-        version: '0.4.0',
+        version: SERVER_VERSION,
         uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
         bridgeOnline: isBridgeOnline(),
+        bridgeVersion,
+        bridgeCapabilities: bridgeCapabilities || [],
+        bridgeOutdated: isBridgeOutdated(),
+        defaultCardAppIdConfigured: Boolean(getEffectiveDefaultCardAppId()),
         stats: {
           messages: stats.messages,
           chats: stats.chats,
@@ -466,6 +626,15 @@ export function createFmsServer({
       bridgeLastSeenAt = Date.now()
 
       if (req.method === 'GET' && pathname === '/bridge/tasks') {
+        const reportedVersion = (url.searchParams.get('bridgeVersion') || '').trim()
+        const reportedCaps = (url.searchParams.get('capabilities') || '').trim()
+        bridgeVersion = reportedVersion || 'legacy (<0.5.0)'
+        bridgeCapabilities = reportedCaps
+          ? reportedCaps
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [...LEGACY_BRIDGE_CAPABILITIES]
         const pending = []
         for (let i = tasks.length - 1; i >= 0; i--) {
           if (tasks[i].status === 'queued') {
@@ -545,7 +714,32 @@ export function createFmsServer({
       return
     }
 
-    // 4. Access Token 管理端点（仅限 WAL 管理进程携带 X-FMS-Admin-Token 访问，无 CORS）
+    // 4. 管理端点（仅限 WAL 管理进程携带 X-FMS-Admin-Token 访问，无 CORS）
+    if (pathname === '/api/config') {
+      const adminHeader = String(req.headers['x-fms-admin-token'] || '')
+      if (!safeEqual(adminHeader, effectiveAdminToken)) {
+        sendJson(res, 401, { error: 'Invalid admin token' })
+        return
+      }
+      if (req.method === 'GET') {
+        sendJson(res, 200, { defaultCardAppId: getEffectiveDefaultCardAppId() })
+        return
+      }
+      if (req.method === 'PUT' || req.method === 'POST') {
+        try {
+          const body = await readJsonBody(req)
+          const nextAppId = String(body?.defaultCardAppId ?? '').trim()
+          db.setMeta('default_card_app_id', nextAppId)
+          sendJson(res, 200, { ok: true, defaultCardAppId: getEffectiveDefaultCardAppId() })
+        } catch (err) {
+          sendJson(res, 400, { error: String(err?.message || err) })
+        }
+        return
+      }
+      sendJson(res, 405, { error: 'Method not allowed' })
+      return
+    }
+
     if (pathname === '/api/tokens' || pathname.startsWith('/api/tokens/')) {
       const adminHeader = String(req.headers['x-fms-admin-token'] || '')
       if (!safeEqual(adminHeader, effectiveAdminToken)) {
@@ -559,8 +753,9 @@ export function createFmsServer({
       if (req.method === 'POST' && pathname === '/api/tokens') {
         try {
           const body = await readJsonBody(req)
-          const created = db.createAccessToken(body?.name || 'default')
-          console.log(`[FMS] created access token: ${created.name} (${created.tokenPrefix}...)`)
+          const scope = body?.scope === 'write' ? 'write' : 'read'
+          const created = db.createAccessToken(body?.name || 'default', scope)
+          console.log(`[FMS] created access token: ${created.name} [${created.scope}] (${created.tokenPrefix}...)`)
           sendJson(res, 201, created)
         } catch (err) {
           sendJson(res, 400, { error: String(err?.message || err) })
@@ -614,7 +809,7 @@ export function createFmsServer({
         }
         try {
           const body = await readJsonBody(req)
-          const result = await handleMcpRequest(db, body, syncController)
+          const result = await handleMcpRequest(db, body, syncController, verified)
           sendJson(res, result.status, result.body, rateHeaders)
         } catch (err) {
           sendJson(
@@ -639,10 +834,24 @@ export function createFmsServer({
             ...db.getStats(),
             bridgeOnline: isBridgeOnline(),
             bridgeLastSeenAt: bridgeLastSeenAt || null,
+            bridgeVersion,
+            bridgeCapabilities: bridgeCapabilities || [],
+            bridgeOutdated: isBridgeOutdated(),
+            defaultCardAppIdConfigured: Boolean(getEffectiveDefaultCardAppId()),
+            tokenScope: verified.scope,
             unnamedSenderCount: db.listUnnamedSenderIds(300).length,
           },
           rateHeaders
         )
+        return
+      }
+
+      if (req.method === 'GET' && pathname === '/api/audit-logs') {
+        const logs = db.listWriteAuditLogs({
+          limit: url.searchParams.get('limit') || 50,
+          offset: url.searchParams.get('offset') || 0,
+        })
+        sendJson(res, 200, { logs }, rateHeaders)
         return
       }
 
@@ -711,6 +920,7 @@ export function createFmsServer({
 
       if (req.method === 'POST' && pathname === '/api/exclusions') {
         try {
+          enforceWritePermission(verified, 'add_exclusion', { countRateLimit: false })
           const body = await readJsonBody(req)
           const result = db.addExclusion({
             matchType: body?.matchType || (body?.chatId ? 'id' : 'name'),
@@ -720,21 +930,27 @@ export function createFmsServer({
           })
           sendJson(res, 201, { ok: true, ...result }, rateHeaders)
         } catch (err) {
-          sendJson(res, 400, { error: String(err?.message || err) }, rateHeaders)
+          sendJson(res, err?.status || 400, { error: String(err?.message || err) }, rateHeaders)
         }
         return
       }
 
       if (req.method === 'DELETE' && pathname.startsWith('/api/exclusions/')) {
-        const ruleKey = decodeURIComponent(pathname.slice('/api/exclusions/'.length))
-        const ok = db.removeExclusion(ruleKey)
-        sendJson(res, ok ? 200 : 404, { ok }, rateHeaders)
+        try {
+          enforceWritePermission(verified, 'remove_exclusion', { countRateLimit: false })
+          const ruleKey = decodeURIComponent(pathname.slice('/api/exclusions/'.length))
+          const ok = db.removeExclusion(ruleKey)
+          sendJson(res, ok ? 200 : 404, { ok }, rateHeaders)
+        } catch (err) {
+          sendJson(res, err?.status || 400, { error: String(err?.message || err) }, rateHeaders)
+        }
         return
       }
 
       if (req.method === 'GET' && pathname === '/api/bots') {
         try {
           const result = await syncController.listBots({
+            q: url.searchParams.get('q') || '',
             offset: url.searchParams.get('offset') || 0,
             count: url.searchParams.get('count') || 20,
           })
@@ -753,10 +969,12 @@ export function createFmsServer({
             chatId,
             botId: body?.botId,
             botIds: body?.botIds,
+            verifiedToken: verified,
           })
           sendJson(res, 200, { ok: true, ...result }, rateHeaders)
         } catch (err) {
-          sendJson(res, err?.status || 400, { error: String(err?.message || err) }, rateHeaders)
+          const extra = err?.retryAfterSec ? { ...rateHeaders, 'Retry-After': String(err.retryAfterSec) } : rateHeaders
+          sendJson(res, err?.status || 400, { error: String(err?.message || err) }, extra)
         }
         return
       }
@@ -771,18 +989,25 @@ export function createFmsServer({
             cardContent: body?.cardContent,
             appId: body?.appId,
             dryRun: Boolean(body?.dryRun),
+            verifiedToken: verified,
           })
           sendJson(res, 200, { ok: true, ...result }, rateHeaders)
         } catch (err) {
-          sendJson(res, err?.status || 400, { error: String(err?.message || err) }, rateHeaders)
+          const extra = err?.retryAfterSec ? { ...rateHeaders, 'Retry-After': String(err.retryAfterSec) } : rateHeaders
+          sendJson(res, err?.status || 400, { error: String(err?.message || err) }, extra)
         }
         return
       }
 
       if (req.method === 'DELETE' && pathname.startsWith('/api/chats/')) {
-        const chatId = decodeURIComponent(pathname.slice('/api/chats/'.length))
-        const result = db.purgeChat(chatId)
-        sendJson(res, 200, { ok: true, chatId, ...result }, rateHeaders)
+        try {
+          enforceWritePermission(verified, 'purge_chat', { countRateLimit: false })
+          const chatId = decodeURIComponent(pathname.slice('/api/chats/'.length))
+          const result = db.purgeChat(chatId)
+          sendJson(res, 200, { ok: true, chatId, ...result }, rateHeaders)
+        } catch (err) {
+          sendJson(res, err?.status || 400, { error: String(err?.message || err) }, rateHeaders)
+        }
         return
       }
 

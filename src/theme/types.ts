@@ -63,6 +63,8 @@ export interface ThemeEntry {
   fileName: string
   /** 是否启用——启用的 Mod 会在应用时合并生效。 */
   enabled: boolean
+  /** 源 YAML 完整路径，用于检测源文件更新并一键同步。 */
+  sourcePath?: string
   /** 源 YAML 所在目录，供带本地服务的 Mod 解析 ${modDir}。 */
   sourceDir?: string
 }

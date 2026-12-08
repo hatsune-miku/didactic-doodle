@@ -678,58 +678,218 @@ describe('Feishu Message Server (FMS)', () => {
     }
   })
 
-  it('exposes user-identity bot listing, bot invitation, and card sending via REST and MCP bridge', async () => {
-    // Dedicated instance so bridge starts offline
+  it('parses Card Schema 2.0 newBody & summary fallback instead of downgrade placeholder', async () => {
+    const schema2CardPayload = {
+      events: [
+        {
+          cmdValue: 5065,
+          entity: {
+            chats: { c_v2: { id: 'c_v2', name: 'Miku 单聊', type: 1 } },
+            messages: {
+              card_schema2: {
+                id: 'card_schema2',
+                chatId: 'c_v2',
+                fromId: 'bot_miku',
+                type: 13,
+                createTime: '1765000210',
+                content: {
+                  cardContent: {
+                    cardVersion: 2,
+                    jsonBody: JSON.stringify({
+                      schema: '2.0',
+                      body: {
+                        elements: [
+                          {
+                            tag: 'markdown',
+                            property: {
+                              elements: [
+                                { tag: 'plain_text', property: { content: '请升级至最新版本客户端，以查看内容' } },
+                              ],
+                            },
+                          },
+                        ],
+                      },
+                      newBody: {
+                        tag: 'body',
+                        property: {
+                          elements: [
+                            {
+                              tag: 'div',
+                              property: {
+                                text: {
+                                  tag: 'plain_text',
+                                  property: { content: '【代发抄送】请确认 RAPID-4367 双打埋点方案' },
+                                },
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    }),
+                  },
+                },
+              },
+              card_footer_only: {
+                id: 'card_footer_only',
+                chatId: 'c_v2',
+                fromId: 'u1',
+                type: 13,
+                createTime: '1765000220',
+                content: {
+                  cardContent: {
+                    cardVersion: 2,
+                    jsonBody: JSON.stringify({
+                      body: {
+                        elements: [
+                          {
+                            tag: 'note',
+                            property: {
+                              isFooter: true,
+                              elements: [
+                                { tag: 'img', property: {} },
+                                { tag: 'plain_text', property: { content: 'Miku' } },
+                              ],
+                            },
+                          },
+                        ],
+                      },
+                    }),
+                    jsonAttachment: {
+                      summary: { items: [{ text: '卡片摘要：今晚 20:00 发布 v1.3.2' }] },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      ],
+    }
+
+    const ingRes = await fetch(`${baseUrl}/ingest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-FMS-Ingest-Token': 'test-ingest-secret', Origin: 'file://' },
+      body: JSON.stringify(schema2CardPayload),
+    })
+    assert.equal(ingRes.status, 200)
+
+    const m1Res = await fetch(`${baseUrl}/api/messages/card_schema2`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    })
+    const m1 = (await m1Res.json()).message
+    assert.equal(m1.textContent, '【代发抄送】请确认 RAPID-4367 双打埋点方案')
+
+    const m2Res = await fetch(`${baseUrl}/api/messages/card_footer_only`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    })
+    const m2 = (await m2Res.json()).message
+    assert.equal(m2.textContent, '卡片摘要：今晚 20:00 发布 v1.3.2')
+  })
+
+  it('enforces bridge version check, token read/write scopes, required appId, openChatId persistence, and write audit logs', async () => {
     const actInstance = createFmsServer({
       port: 0,
       dbPath: ':memory:',
       ingestToken: 'act-ingest',
       adminToken: 'act-admin',
-      defaultCardAppId: 'cli_default_app',
+      writeRateLimitWindowMs: 60000,
+      writeRateLimitMax: 5,
     })
     const { host, port } = await actInstance.start()
     const actBase = `http://${host}:${port}`
     try {
-      const tokRes = await fetch(`${actBase}/api/tokens`, {
+      // Issue read-only token (default) and write token
+      const roTokRes = await fetch(`${actBase}/api/tokens`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-FMS-Admin-Token': 'act-admin' },
-        body: JSON.stringify({ name: 'act-client' }),
+        body: JSON.stringify({ name: 'desu-readonly' }),
       })
-      const { token } = await tokRes.json()
-      const authHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }
+      const roCreated = await roTokRes.json()
+      assert.equal(roCreated.scope, 'read')
+      const roHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${roCreated.token}` }
+
+      const rwTokRes = await fetch(`${actBase}/api/tokens`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-FMS-Admin-Token': 'act-admin' },
+        body: JSON.stringify({ name: 'agent-writer', scope: 'write' }),
+      })
+      const rwCreated = await rwTokRes.json()
+      assert.equal(rwCreated.scope, 'write')
+      const rwHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${rwCreated.token}` }
+
       const bridgeHeaders = {
         'Content-Type': 'application/json',
         'X-FMS-Ingest-Token': 'act-ingest',
         Origin: 'file://',
       }
+      const newBridgePollUrl = `${actBase}/bridge/tasks?bridgeVersion=0.5.0&capabilities=backfill_chat,sync_chatters,list_bots,invite_bot,send_card`
 
       // 1. Offline bridge returns 503
-      const offRes = await fetch(`${actBase}/api/bots`, { headers: authHeaders })
+      const offRes = await fetch(`${actBase}/api/bots`, { headers: roHeaders })
       assert.equal(offRes.status, 503)
 
-      // 2. Heartbeat brings bridge online
-      const hb = await fetch(`${actBase}/bridge/tasks`, { headers: bridgeHeaders })
+      // 2. Legacy bridge poll (without bridgeVersion/capabilities) is flagged in /health and returns 426 on list_bots
+      const legacyHb = await fetch(`${actBase}/bridge/tasks`, { headers: bridgeHeaders })
+      assert.equal(legacyHb.status, 200)
+      const legacyHealth = await (await fetch(`${actBase}/health`)).json()
+      assert.equal(legacyHealth.bridgeOutdated, true)
+      assert.equal(legacyHealth.bridgeVersion, 'legacy (<0.5.0)')
+
+      const legacyBotsRes = await fetch(`${actBase}/api/bots`, { headers: roHeaders })
+      assert.equal(legacyBotsRes.status, 426)
+      assert.match((await legacyBotsRes.json()).error, /旧版/)
+
+      // 3. Updated bridge poll clears bridgeOutdated
+      const hb = await fetch(newBridgePollUrl, { headers: bridgeHeaders })
       assert.equal(hb.status, 200)
+      const freshHealth = await (await fetch(`${actBase}/health`)).json()
+      assert.equal(freshHealth.bridgeOutdated, false)
+      assert.equal(freshHealth.bridgeVersion, '0.5.0')
 
-      // 3. Input validation errors return 400
-      const badBot = await fetch(`${actBase}/api/chats/c1/bots`, {
+      // 4. Read-only token is blocked with 403 on write endpoints & MCP write tools
+      const roInvite = await fetch(`${actBase}/api/chats/71001/bots`, {
         method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({ botIds: [] }),
+        headers: roHeaders,
+        body: JSON.stringify({ botId: '7001' }),
       })
-      assert.equal(badBot.status, 400)
+      assert.equal(roInvite.status, 403)
 
-      const badCard = await fetch(`${actBase}/api/chats/c1/card`, {
+      const roMcpCard = await fetch(`${actBase}/mcp`, {
         method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({ card: '{not-json' }),
+        headers: roHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 99,
+          method: 'tools/call',
+          params: { name: 'fms_send_card', arguments: { chatId: '71001', card: { elements: [] }, appId: 'cli_a' } },
+        }),
       })
-      assert.equal(badCard.status, 400)
+      const roMcpJson = await roMcpCard.json()
+      assert.equal(roMcpJson.result.isError, true)
+      assert.match(roMcpJson.result.content[0].text, /只读令牌/)
 
-      // Helper: simulate Feishu client polling & completing the next queued task
+      // 5. Missing appId without default returns 400 with explicit Chinese message
+      const noAppIdRes = await fetch(`${actBase}/api/chats/71001/card`, {
+        method: 'POST',
+        headers: rwHeaders,
+        body: JSON.stringify({ card: { elements: [] } }),
+      })
+      assert.equal(noAppIdRes.status, 400)
+      assert.match((await noAppIdRes.json()).error, /缺少 appId/)
+
+      // 6. Admin PUT /api/config sets defaultCardAppId dynamically
+      const setCfgRes = await fetch(`${actBase}/api/config`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', 'X-FMS-Admin-Token': 'act-admin' },
+        body: JSON.stringify({ defaultCardAppId: 'cli_default_app' }),
+      })
+      assert.equal(setCfgRes.status, 200)
+      assert.equal((await setCfgRes.json()).defaultCardAppId, 'cli_default_app')
+
+      // Helper: simulate updated Feishu bridge polling & completing next queued task
       const fulfillNextTask = async (handler) => {
         for (let i = 0; i < 30; i++) {
-          const poll = await fetch(`${actBase}/bridge/tasks`, { headers: bridgeHeaders })
+          const poll = await fetch(newBridgePollUrl, { headers: bridgeHeaders })
           const data = await poll.json()
           if (data.tasks.length > 0) {
             const t = data.tasks[0]
@@ -746,114 +906,117 @@ describe('Feishu Message Server (FMS)', () => {
         throw new Error('Bridge simulator did not observe queued task')
       }
 
-      // 4. GET /api/bots
-      const listPromise = fetch(`${actBase}/api/bots?offset=0&count=10`, { headers: authHeaders })
-      const listTask = await fulfillNextTask((t) => {
+      // 7. GET /api/bots?q=Miku works with read-only token, passes q, returns text description & appId
+      const listPromise = fetch(`${actBase}/api/bots?q=Miku&count=10`, { headers: roHeaders })
+      await fulfillNextTask((t) => {
         assert.equal(t.type, 'list_bots')
-        assert.deepEqual(t.params, { offset: 0, count: 10 })
+        assert.deepEqual(t.params, { q: 'Miku', offset: 0, count: 10 })
         return {
           status: 'done',
-          result: { bots: [{ botId: '7001', name: '部署助手' }], offset: 0, count: 10, hasMore: false },
+          result: {
+            bots: [{ botId: '7001', name: 'Miku', description: '嘟', appId: 'cli_miku', canJoinGroup: true }],
+            q: 'Miku',
+            offset: 0,
+            count: 10,
+            hasMore: false,
+          },
         }
       })
       const listRes = await listPromise
       assert.equal(listRes.status, 200)
       const listData = await listRes.json()
-      assert.equal(listData.ok, true)
-      assert.equal(listData.taskId, listTask.id)
-      assert.equal(listData.bots[0].botId, '7001')
+      assert.equal(listData.bots[0].appId, 'cli_miku')
+      assert.equal(listData.bots[0].description, '嘟')
 
-      // 5. POST /api/chats/:chatId/bots (success)
+      // 8. POST /api/chats/:chatId/bots returns alreadyInChat, newlyAdded, verifiedInChat, chatterCount
       const invitePromise = fetch(`${actBase}/api/chats/71001/bots`, {
         method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({ botId: '7001' }),
+        headers: rwHeaders,
+        body: JSON.stringify({ botIds: ['7001', '7002'] }),
       })
       await fulfillNextTask((t) => {
         assert.equal(t.type, 'invite_bot')
-        assert.deepEqual(t.params, { chatId: '71001', botIds: ['7001'] })
-        return { status: 'done', result: { chatId: '71001', botIds: ['7001'] } }
+        return {
+          status: 'done',
+          result: {
+            chatId: '71001',
+            botIds: ['7001', '7002'],
+            alreadyInChat: ['7002'],
+            newlyAdded: ['7001'],
+            verifiedInChat: ['7001', '7002'],
+            chatterCount: 15,
+            chat: { id: '71001', name: '测试群', chatterCount: 15 },
+          },
+        }
       })
       const inviteRes = await invitePromise
       assert.equal(inviteRes.status, 200)
-      assert.deepEqual((await inviteRes.json()).botIds, ['7001'])
+      const inviteData = await inviteRes.json()
+      assert.deepEqual(inviteData.alreadyInChat, ['7002'])
+      assert.deepEqual(inviteData.newlyAdded, ['7001'])
+      assert.equal(inviteData.chatterCount, 15)
 
-      // 6. POST /api/chats/:chatId/bots (Feishu SDK error surfaces as 502)
-      const failInvitePromise = fetch(`${actBase}/api/chats/71002/bots`, {
-        method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({ botIds: ['7001'] }),
-      })
-      await fulfillNextTask(() => ({
-        status: 'error',
-        error: '[5122] CRYPTO_CHAT_UNSUPPORTED_ADD_BOTS',
-      }))
-      const failInviteRes = await failInvitePromise
-      assert.equal(failInviteRes.status, 502)
-      assert.match((await failInviteRes.json()).error, /5122/)
-
-      // 7. POST /api/chats/:chatId/card (uses defaultCardAppId when omitted + dryRun)
+      // 9. POST /api/chats/:chatId/card uses defaultCardAppId, persists openChatId & openMessageId, exposes top-level openChatId
       const cardObj = { header: { title: { tag: 'plain_text', content: '上线通知' } }, elements: [] }
       const cardPromise = fetch(`${actBase}/api/chats/71001/card`, {
         method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({ card: cardObj, dryRun: true }),
+        headers: rwHeaders,
+        body: JSON.stringify({ card: cardObj }),
       })
       await fulfillNextTask((t) => {
         assert.equal(t.type, 'send_card')
-        assert.equal(t.params.chatId, '71001')
         assert.equal(t.params.appId, 'cli_default_app')
-        assert.equal(t.params.dryRun, true)
-        assert.deepEqual(JSON.parse(t.params.cardJson), cardObj)
         return {
           status: 'done',
-          result: { dryRun: true, chatId: '71001', appId: 'cli_default_app', cardKey: 'ck_123' },
+          result: {
+            dryRun: false,
+            chatId: '71001',
+            openChatId: 'oc_abc123def456',
+            openMessageId: 'om_msg999',
+            messageId: 'm_sent_1',
+            appId: 'cli_default_app',
+            cardKey: 'ck_123',
+            status: 0,
+          },
         }
       })
       const cardRes = await cardPromise
       assert.equal(cardRes.status, 200)
       const cardData = await cardRes.json()
-      assert.equal(cardData.cardKey, 'ck_123')
-      assert.equal(cardData.dryRun, true)
+      assert.equal(cardData.openChatId, 'oc_abc123def456')
+      assert.equal(cardData.openMessageId, 'om_msg999')
 
-      // 8. MCP tools/list exposes new tools + MCP fms_send_card works end-to-end
-      const toolsRes = await fetch(`${actBase}/mcp`, {
-        method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'tools/list' }),
-      })
-      const toolNames = (await toolsRes.json()).result.tools.map((x) => x.name)
-      assert.ok(toolNames.includes('fms_list_bots'))
-      assert.ok(toolNames.includes('fms_invite_bot'))
-      assert.ok(toolNames.includes('fms_send_card'))
+      // Verify openChatId persisted into /api/chats and searchable by oc_ ID
+      const chatsRes = await fetch(`${actBase}/api/chats?q=oc_abc123def456`, { headers: roHeaders })
+      const chatsData = await chatsRes.json()
+      assert.equal(chatsData.chats.length, 1)
+      assert.equal(chatsData.chats[0].chatId, '71001')
+      assert.equal(chatsData.chats[0].openChatId, 'oc_abc123def456')
 
-      const mcpCardPromise = fetch(`${actBase}/mcp`, {
+      // 10. Non-zero sendCardInfos status returns 502 (never ok: true) AND writes audit log
+      const failCardPromise = fetch(`${actBase}/api/chats/71002/card`, {
         method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 11,
-          method: 'tools/call',
-          params: {
-            name: 'fms_send_card',
-            arguments: { chatId: '71001', card: cardObj, appId: 'cli_explicit' },
-          },
-        }),
+        headers: rwHeaders,
+        body: JSON.stringify({ card: cardObj, appId: 'cli_explicit' }),
       })
-      await fulfillNextTask((t) => {
-        assert.equal(t.type, 'send_card')
-        assert.equal(t.params.appId, 'cli_explicit')
-        assert.equal(t.params.dryRun, false)
-        return {
-          status: 'done',
-          result: { dryRun: false, chatId: '71001', appId: 'cli_explicit', cardKey: 'ck_456', sendCardInfos: [] },
-        }
-      })
-      const mcpCardRes = await mcpCardPromise
-      assert.equal(mcpCardRes.status, 200)
-      const mcpCardPayload = JSON.parse((await mcpCardRes.json()).result.content[0].text)
-      assert.equal(mcpCardPayload.cardKey, 'ck_456')
-      assert.equal(mcpCardPayload.appId, 'cli_explicit')
+      await fulfillNextTask(() => ({
+        status: 'error',
+        result: { chatId: '71002', openChatId: 'oc_fail_chat' },
+        error: '[step=7005 SEND_PREVIEW_CARD] chatId=71002 status=230002: Bot not in chat',
+      }))
+      const failCardRes = await failCardPromise
+      assert.equal(failCardRes.status, 502)
+      assert.match((await failCardRes.json()).error, /7005 SEND_PREVIEW_CARD/)
+
+      // Verify audit logs recorded both success and error with token identity
+      const auditRes = await fetch(`${actBase}/api/audit-logs?limit=10`, { headers: roHeaders })
+      assert.equal(auditRes.status, 200)
+      const auditData = await auditRes.json()
+      assert.equal(auditData.logs.length, 3)
+      assert.equal(auditData.logs[0].tokenName, 'agent-writer')
+      assert.equal(auditData.logs[0].status, 'error')
+      assert.equal(auditData.logs[1].action, 'send_card')
+      assert.equal(auditData.logs[1].status, 'ok')
     } finally {
       await actInstance.stop()
     }

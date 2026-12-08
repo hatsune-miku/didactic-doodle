@@ -67,9 +67,27 @@
     border-top: 1px solid var(--cake-border);
   }
 
-  .service-panel-token-create {
+  .service-panel-token-create,
+  .service-panel-config-row {
     display: flex;
     align-items: center;
+    gap: 8px;
+  }
+
+  .service-panel-config-hint {
+    margin: 0;
+    color: var(--cake-muted);
+    font-size: 12px;
+  }
+
+  .service-panel-scope-toggle {
+    font-size: 12px;
+  }
+
+  .service-panel-secret-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
     gap: 8px;
   }
 

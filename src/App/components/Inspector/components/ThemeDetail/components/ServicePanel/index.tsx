@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 
-import { Alert, Button, Dot, LogView, TextBox } from '@a1knla/cakeui'
+import { Alert, Button, CheckBox, Dot, LogView, Tag, TextBox } from '@a1knla/cakeui'
 
 import { nativeBridge } from '../../../../../../../ports/bridge'
 import { useLogsStore } from '../../../../../../../store/logs'
@@ -9,9 +9,12 @@ import { LibraryItem } from '../../../../../../../store/theme-library'
 
 import './index.scss'
 
+type TokenScope = 'read' | 'write'
+
 interface AccessTokenInfo {
   id: string
   name: string
+  scope?: TokenScope
   tokenPrefix: string
   createdAt: number
   lastUsedAt?: number | null
@@ -20,8 +23,15 @@ interface AccessTokenInfo {
 interface CreatedTokenResult {
   id: string
   name: string
+  scope: TokenScope
   token: string
   tokenPrefix: string
+}
+
+interface ServiceHealthInfo {
+  bridgeOnline?: boolean
+  bridgeVersion?: string | null
+  bridgeOutdated?: boolean
 }
 
 export default function ServicePanel({ item }: { item: LibraryItem }) {
@@ -37,9 +47,14 @@ export default function ServicePanel({ item }: { item: LibraryItem }) {
   const [showLogs, setShowLogs] = useState(false)
   const [tokens, setTokens] = useState<AccessTokenInfo[]>([])
   const [tokenName, setTokenName] = useState('')
+  const [allowWriteScope, setAllowWriteScope] = useState(false)
   const [createdToken, setCreatedToken] = useState<CreatedTokenResult | null>(null)
   const [tokenBusy, setTokenBusy] = useState(false)
   const [tokenError, setTokenError] = useState<string | null>(null)
+  const [defaultCardAppId, setDefaultCardAppId] = useState('')
+  const [configBusy, setConfigBusy] = useState(false)
+  const [configMessage, setConfigMessage] = useState<string | null>(null)
+  const [healthInfo, setHealthInfo] = useState<ServiceHealthInfo | null>(null)
 
   const isRunning = Boolean(status?.running)
   const port = status?.port ?? svc?.port ?? 19533
@@ -58,19 +73,65 @@ export default function ServicePanel({ item }: { item: LibraryItem }) {
     }
   }
 
+  async function loadServiceMeta() {
+    if (!isRunning) return
+    try {
+      const [cfgResp, healthResp] = await Promise.all([
+        nativeBridge.modServiceAdminRequest(modId, 'GET', '/api/config').catch(() => null),
+        nativeBridge.modServiceAdminRequest(modId, 'GET', '/health').catch(() => null),
+      ])
+      if (cfgResp && cfgResp.status >= 200 && cfgResp.status < 300) {
+        const parsed = JSON.parse(cfgResp.body) as { defaultCardAppId?: string }
+        setDefaultCardAppId(parsed.defaultCardAppId || '')
+      }
+      if (healthResp && healthResp.status >= 200 && healthResp.status < 300) {
+        const parsed = JSON.parse(healthResp.body) as ServiceHealthInfo
+        setHealthInfo(parsed)
+      }
+    } catch {}
+  }
+
   useEffect(() => {
     setCreatedToken(null)
     setTokenError(null)
-    if (isRunning && svc?.tokenApi) {
+    setConfigMessage(null)
+    if (isRunning) {
       const timer = setTimeout(() => {
-        loadTokens()
+        if (svc?.tokenApi) loadTokens()
+        loadServiceMeta()
       }, 350)
       return () => clearTimeout(timer)
     }
     setTokens([])
+    setHealthInfo(null)
   }, [isRunning, svc?.tokenApi, modId])
 
   if (!svc) return null
+
+  async function handleSaveDefaultAppId() {
+    setConfigBusy(true)
+    setConfigMessage(null)
+    try {
+      const resp = await nativeBridge.modServiceAdminRequest(
+        modId,
+        'PUT',
+        '/api/config',
+        JSON.stringify({ defaultCardAppId: defaultCardAppId.trim() })
+      )
+      if (resp.status >= 200 && resp.status < 300) {
+        const data = JSON.parse(resp.body) as { defaultCardAppId?: string }
+        setDefaultCardAppId(data.defaultCardAppId || '')
+        setConfigMessage(data.defaultCardAppId ? '已保存默认卡片 App ID' : '已清空默认卡片 App ID')
+        useLogsStore.getState().add(`已更新默认卡片 App ID: ${data.defaultCardAppId || '(空)'}`)
+      } else {
+        setConfigMessage(`保存失败: HTTP ${resp.status}`)
+      }
+    } catch (error) {
+      setConfigMessage(`保存失败: ${String(error)}`)
+    } finally {
+      setConfigBusy(false)
+    }
+  }
 
   async function handleCreateToken() {
     if (!svc?.tokenApi) return
@@ -78,12 +139,19 @@ export default function ServicePanel({ item }: { item: LibraryItem }) {
     setTokenError(null)
     try {
       const name = tokenName.trim() || `token-${new Date().toISOString().slice(0, 10)}`
-      const resp = await nativeBridge.modServiceAdminRequest(modId, 'POST', svc.tokenApi, JSON.stringify({ name }))
+      const scope: TokenScope = allowWriteScope ? 'write' : 'read'
+      const resp = await nativeBridge.modServiceAdminRequest(
+        modId,
+        'POST',
+        svc.tokenApi,
+        JSON.stringify({ name, scope })
+      )
       if (resp.status >= 200 && resp.status < 300) {
         const data = JSON.parse(resp.body) as CreatedTokenResult
-        setCreatedToken(data)
+        setCreatedToken({ ...data, scope: data.scope === 'write' ? 'write' : 'read' })
         setTokenName('')
-        useLogsStore.getState().add(`已生成 Access Token: ${data.name}`)
+        setAllowWriteScope(false)
+        useLogsStore.getState().add(`已生成 Access Token: ${data.name} (${scope === 'write' ? '读写' : '只读'})`)
         await loadTokens()
       } else {
         setTokenError(`生成失败: HTTP ${resp.status}`)
@@ -187,6 +255,15 @@ export default function ServicePanel({ item }: { item: LibraryItem }) {
         </Alert>
       )}
 
+      {isRunning && healthInfo?.bridgeOutdated && (
+        <Alert tone="warning" className="service-panel-alert">
+          <span>
+            飞书侧补丁为旧版（{healthInfo.bridgeVersion || 'legacy'}），部分新接口不可用；请先同步源文件、重新应用 Mod
+            并重启飞书。
+          </span>
+        </Alert>
+      )}
+
       {status?.lastError && (
         <Alert tone="danger" className="service-panel-alert">
           <span className="wal-copyable">{status.lastError}</span>
@@ -206,10 +283,27 @@ export default function ServicePanel({ item }: { item: LibraryItem }) {
 
       {svc.tokenApi && isRunning && (
         <div className="service-panel-tokens">
+          <div className="service-panel-config-row">
+            <TextBox
+              className="service-panel-token-input"
+              placeholder="默认卡片 App ID，如 cli_xxx（发卡片时可免填）"
+              aria-label="默认卡片 App ID"
+              value={defaultCardAppId}
+              onChange={(event) => setDefaultCardAppId(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && !configBusy) handleSaveDefaultAppId()
+              }}
+            />
+            <Button size="small" variant="ghost" loading={configBusy} onClick={handleSaveDefaultAppId}>
+              保存 App ID
+            </Button>
+          </div>
+          {configMessage && <p className="service-panel-config-hint">{configMessage}</p>}
+
           <div className="service-panel-token-create">
             <TextBox
               className="service-panel-token-input"
-              placeholder="令牌名称，如 cursor-mcp"
+              placeholder="令牌名称，如 desu-readonly"
               aria-label="新 Access Token 名称"
               value={tokenName}
               onChange={(event) => setTokenName(event.target.value)}
@@ -221,6 +315,13 @@ export default function ServicePanel({ item }: { item: LibraryItem }) {
               生成 Token
             </Button>
           </div>
+          <CheckBox
+            className="service-panel-scope-toggle"
+            checked={allowWriteScope}
+            onChange={(event) => setAllowWriteScope(event.target.checked)}
+          >
+            允许写操作（邀请应用机器人 / 发卡片，默认只读）
+          </CheckBox>
 
           {tokenError && (
             <Alert tone="danger" className="service-panel-alert">
@@ -230,7 +331,12 @@ export default function ServicePanel({ item }: { item: LibraryItem }) {
 
           {createdToken && (
             <div className="service-panel-secret">
-              <p className="service-panel-secret-hint">新 Access Token 仅显示一次，请及时保存</p>
+              <div className="service-panel-secret-head">
+                <p className="service-panel-secret-hint">新 Access Token 仅显示一次，请及时保存</p>
+                <Tag tone={createdToken.scope === 'write' ? 'warning' : 'neutral'}>
+                  {createdToken.scope === 'write' ? '读写' : '只读'}
+                </Tag>
+              </div>
               <code className="service-panel-secret-value wal-copyable">{createdToken.token}</code>
               <div className="service-panel-secret-actions">
                 <Button size="small" onClick={() => handleCopy(createdToken.token, ' Access Token')}>
@@ -254,6 +360,9 @@ export default function ServicePanel({ item }: { item: LibraryItem }) {
               {tokens.map((tokenItem) => (
                 <li key={tokenItem.id} className="service-panel-token-row">
                   <span className="service-panel-token-meta">
+                    <Tag tone={tokenItem.scope === 'write' ? 'warning' : 'neutral'}>
+                      {tokenItem.scope === 'write' ? '读写' : '只读'}
+                    </Tag>
                     <span className="service-panel-token-name">{tokenItem.name}</span>
                     <code className="service-panel-token-prefix wal-copyable">{tokenItem.tokenPrefix}...</code>
                   </span>

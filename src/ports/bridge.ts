@@ -20,8 +20,17 @@ export interface PickedTheme {
   /** YAML 未提供 id 时回退使用的标识（源文件名去扩展名）。 */
   suggestedId: string
   content: string
+  /** 源 YAML 完整路径，用于检测源文件是否更新。 */
+  sourcePath?: string | null
   /** 源 YAML 所在目录，供带本地服务的 Mod 解析相对脚本路径。 */
   sourceDir?: string | null
+}
+
+export interface ThemeSourceStatus {
+  hasSource: boolean
+  sourcePath?: string | null
+  sourceNewer: boolean
+  contentChanged: boolean
 }
 
 export interface ServiceRuntimeConfig {
@@ -241,6 +250,24 @@ export class NativeBridge {
   // 弹出文件选择框并读取选中 YAML 的内容（不写盘）。返回内容与回退 id；取消时返回 null。
   pickThemeFile(): Promise<PickedTheme | null> {
     return invoke<PickedTheme | null>('pick_theme_file')
+  }
+
+  checkThemeSource(
+    modId: string,
+    fileName: string,
+    sourcePath?: string,
+    sourceDir?: string
+  ): Promise<ThemeSourceStatus> {
+    return invoke<ThemeSourceStatus>('check_theme_source', {
+      modId,
+      fileName,
+      sourcePath: sourcePath ?? null,
+      sourceDir: sourceDir ?? null,
+    })
+  }
+
+  readSourceThemeFile(sourcePath: string): Promise<PickedTheme> {
+    return invoke<PickedTheme>('read_source_theme_file', { sourcePath })
   }
 
   // 按 id 派生文件名写入托管目录（同名覆盖），返回实际文件名。

@@ -1,14 +1,10 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import zlib from 'node:zlib'
 import { DatabaseSync } from 'node:sqlite'
-import {
-  PARSER_VERSION,
-  extractEmbeddedChattersFromMessage,
-  extractReadableText,
-  normalizeMsgType,
-} from './parser.mjs'
+import zlib from 'node:zlib'
+
+import { PARSER_VERSION, extractEmbeddedChattersFromMessage, extractReadableText, normalizeMsgType } from './parser.mjs'
 import { buildFtsSubstringQuery, compileSearchRegex } from './regex-index.mjs'
 
 const DEFAULT_EXCLUDED_CHAT_NAMES = ['工单-TASK通知', '机器人测试', '邮箱助手']
@@ -57,10 +53,12 @@ export class FmsDatabase {
     this.coldDbPath = deriveColdDbPath(dbPath)
     this.db = new DatabaseSync(dbPath)
     this.coldDb = new DatabaseSync(this.coldDbPath)
+    this.pendingOpenMessageIds = new Map()
 
     this.initColdSchema()
     this.initSchema()
     this.migrateHotColdIfNeeded()
+    this.migrateAdditionalColumnsIfNeeded()
     this.ensureFtsIndex()
     if (seedDefaultExclusions) {
       this.seedDefaultExclusionsIfNeeded()
@@ -97,6 +95,7 @@ export class FmsDatabase {
 
       CREATE TABLE IF NOT EXISTS chats (
         chat_id TEXT PRIMARY KEY,
+        open_chat_id TEXT NOT NULL DEFAULT '',
         name TEXT NOT NULL DEFAULT '',
         chat_type TEXT NOT NULL DEFAULT 'group',
         is_p2p INTEGER NOT NULL DEFAULT 0,
@@ -119,6 +118,7 @@ export class FmsDatabase {
 
       CREATE TABLE IF NOT EXISTS messages (
         message_id TEXT PRIMARY KEY,
+        open_message_id TEXT NOT NULL DEFAULT '',
         chat_id TEXT NOT NULL,
         sender_id TEXT NOT NULL DEFAULT '',
         sender_name TEXT NOT NULL DEFAULT '',
@@ -150,13 +150,155 @@ export class FmsDatabase {
       CREATE TABLE IF NOT EXISTS access_tokens (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
+        scope TEXT NOT NULL DEFAULT 'read',
         token_hash TEXT NOT NULL UNIQUE,
         token_prefix TEXT NOT NULL,
         created_at INTEGER NOT NULL,
         last_used_at INTEGER,
         revoked_at INTEGER
       );
+
+      CREATE TABLE IF NOT EXISTS write_audit_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        token_id TEXT NOT NULL DEFAULT '',
+        token_name TEXT NOT NULL DEFAULT '',
+        token_prefix TEXT NOT NULL DEFAULT '',
+        action TEXT NOT NULL,
+        target_chat_id TEXT NOT NULL DEFAULT '',
+        summary TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'ok',
+        error TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_write_audit_created ON write_audit_logs(created_at DESC);
     `)
+  }
+
+  migrateAdditionalColumnsIfNeeded() {
+    const chatCols = this.db
+      .prepare(`PRAGMA table_info(chats)`)
+      .all()
+      .map((c) => c.name)
+    if (!chatCols.includes('open_chat_id')) {
+      this.db.exec(`ALTER TABLE chats ADD COLUMN open_chat_id TEXT NOT NULL DEFAULT ''`)
+    }
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_chats_open_chat_id ON chats(open_chat_id)`)
+
+    const msgCols = this.db
+      .prepare(`PRAGMA table_info(messages)`)
+      .all()
+      .map((c) => c.name)
+    if (!msgCols.includes('open_message_id')) {
+      this.db.exec(`ALTER TABLE messages ADD COLUMN open_message_id TEXT NOT NULL DEFAULT ''`)
+    }
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_open_message_id ON messages(open_message_id)`)
+
+    const tokCols = this.db
+      .prepare(`PRAGMA table_info(access_tokens)`)
+      .all()
+      .map((c) => c.name)
+    if (!tokCols.includes('scope')) {
+      this.db.exec(`ALTER TABLE access_tokens ADD COLUMN scope TEXT NOT NULL DEFAULT 'read'`)
+    }
+  }
+
+  getMeta(key) {
+    const row = this.db.prepare(`SELECT value FROM fms_meta WHERE key = ?`).get(String(key))
+    return row ? String(row.value) : null
+  }
+
+  setMeta(key, value) {
+    this.db
+      .prepare(
+        `INSERT INTO fms_meta (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+      )
+      .run(String(key), String(value ?? ''))
+  }
+
+  setChatOpenId(chatId, openChatId) {
+    const id = String(chatId || '').trim()
+    const oid = String(openChatId || '').trim()
+    if (!id || !oid) return false
+    const now = Date.now()
+    this.db
+      .prepare(
+        `INSERT INTO chats (chat_id, open_chat_id, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(chat_id) DO UPDATE SET
+           open_chat_id = excluded.open_chat_id,
+           updated_at = excluded.updated_at`
+      )
+      .run(id, oid, now)
+    return true
+  }
+
+  setMessageOpenId(messageId, openMessageId) {
+    const id = String(messageId || '').trim()
+    const oid = String(openMessageId || '').trim()
+    if (!id || !oid) return false
+    const res = this.db.prepare(`UPDATE messages SET open_message_id = ? WHERE message_id = ?`).run(oid, id)
+    if (Number(res.changes || 0) === 0) {
+      this.pendingOpenMessageIds.set(id, oid)
+      if (this.pendingOpenMessageIds.size > 500) {
+        const firstKey = this.pendingOpenMessageIds.keys().next().value
+        if (firstKey) this.pendingOpenMessageIds.delete(firstKey)
+      }
+    }
+    return true
+  }
+
+  recordWriteAudit({
+    tokenId = '',
+    tokenName = '',
+    tokenPrefix = '',
+    action = '',
+    targetChatId = '',
+    summary = '',
+    status = 'ok',
+    error = '',
+  } = {}) {
+    this.db
+      .prepare(
+        `INSERT INTO write_audit_logs (
+           token_id, token_name, token_prefix, action, target_chat_id, summary, status, error, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        String(tokenId || ''),
+        String(tokenName || ''),
+        String(tokenPrefix || ''),
+        String(action || ''),
+        String(targetChatId || ''),
+        String(summary || '').slice(0, 1000),
+        String(status || 'ok'),
+        String(error || '').slice(0, 1000),
+        Date.now()
+      )
+  }
+
+  listWriteAuditLogs({ limit = 50, offset = 0 } = {}) {
+    const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 200)
+    const safeOffset = Math.max(Number(offset) || 0, 0)
+    return this.db
+      .prepare(
+        `SELECT
+           id,
+           token_id AS tokenId,
+           token_name AS tokenName,
+           token_prefix AS tokenPrefix,
+           action,
+           target_chat_id AS targetChatId,
+           summary,
+           status,
+           error,
+           created_at AS createdAt
+         FROM write_audit_logs
+         ORDER BY created_at DESC, id DESC
+         LIMIT ? OFFSET ?`
+      )
+      .all(safeLimit, safeOffset)
   }
 
   /**
@@ -166,7 +308,10 @@ export class FmsDatabase {
    * 3. 执行 VACUUM 立即回收 85%+ 历史膨胀空间。
    */
   migrateHotColdIfNeeded() {
-    const cols = this.db.prepare(`PRAGMA table_info(messages)`).all().map((c) => c.name)
+    const cols = this.db
+      .prepare(`PRAGMA table_info(messages)`)
+      .all()
+      .map((c) => c.name)
     const hasRawJson = cols.includes('raw_json')
     const hasPosition = cols.includes('position')
 
@@ -550,16 +695,7 @@ export class FmsDatabase {
         }
         const embedded = extractEmbeddedChattersFromMessage(raw)
         for (const ch of embedded) {
-          upsertChatter.run(
-            ch.chatterId,
-            ch.name,
-            ch.enName,
-            ch.alias,
-            ch.chatterType,
-            ch.avatarKey,
-            ch.rawJson,
-            now
-          )
+          upsertChatter.run(ch.chatterId, ch.name, ch.enName, ch.alias, ch.chatterType, ch.avatarKey, ch.rawJson, now)
           harvestedChatters++
         }
         const msgType = normalizeMsgType(raw.type ?? row.msg_type)
@@ -697,28 +833,10 @@ export class FmsDatabase {
         lockExcludedId.run(`id:${item.chatId}`, item.chatId, item.name, now)
       }
       for (const c of keptChats) {
-        upsertChat.run(
-          c.chatId,
-          c.name,
-          c.chatType,
-          c.isP2p,
-          c.chatterCount,
-          c.lastMessageTime,
-          c.rawJson,
-          now
-        )
+        upsertChat.run(c.chatId, c.name, c.chatType, c.isP2p, c.chatterCount, c.lastMessageTime, c.rawJson, now)
       }
       for (const ch of chatters) {
-        upsertChatter.run(
-          ch.chatterId,
-          ch.name,
-          ch.enName,
-          ch.alias,
-          ch.chatterType,
-          ch.avatarKey,
-          ch.rawJson,
-          now
-        )
+        upsertChatter.run(ch.chatterId, ch.name, ch.enName, ch.alias, ch.chatterType, ch.avatarKey, ch.rawJson, now)
       }
       for (const m of keptMessages) {
         let senderName = m.senderName
@@ -752,6 +870,11 @@ export class FmsDatabase {
           m.updateTime,
           now
         )
+        const pendingOmid = this.pendingOpenMessageIds.get(m.messageId)
+        if (pendingOmid) {
+          this.db.prepare(`UPDATE messages SET open_message_id = ? WHERE message_id = ?`).run(pendingOmid, m.messageId)
+          this.pendingOpenMessageIds.delete(m.messageId)
+        }
         touchChatLastTime.run(m.chatId, chatName, m.createTime, now)
       }
       if (chatters.length > 0) {
@@ -796,7 +919,8 @@ export class FmsDatabase {
 
   // ============== Access Token 管理 ==============
 
-  createAccessToken(name) {
+  createAccessToken(name, scope = 'read') {
+    const normalizedScope = scope === 'write' ? 'write' : 'read'
     const id = crypto.randomUUID()
     const token = `fms_${crypto.randomBytes(24).toString('hex')}`
     const tokenHash = hashToken(token)
@@ -804,17 +928,17 @@ export class FmsDatabase {
     const createdAt = Date.now()
     this.db
       .prepare(
-        `INSERT INTO access_tokens (id, name, token_hash, token_prefix, created_at) VALUES (?, ?, ?, ?, ?)`
+        `INSERT INTO access_tokens (id, name, scope, token_hash, token_prefix, created_at) VALUES (?, ?, ?, ?, ?, ?)`
       )
-      .run(id, String(name || 'default'), tokenHash, tokenPrefix, createdAt)
+      .run(id, String(name || 'default'), normalizedScope, tokenHash, tokenPrefix, createdAt)
 
-    return { id, name: String(name || 'default'), token, tokenPrefix, createdAt }
+    return { id, name: String(name || 'default'), scope: normalizedScope, token, tokenPrefix, createdAt }
   }
 
   listAccessTokens() {
     return this.db
       .prepare(
-        `SELECT id, name, token_prefix AS tokenPrefix, created_at AS createdAt, last_used_at AS lastUsedAt
+        `SELECT id, name, scope, token_prefix AS tokenPrefix, created_at AS createdAt, last_used_at AS lastUsedAt
          FROM access_tokens
          WHERE revoked_at IS NULL
          ORDER BY created_at DESC`
@@ -836,14 +960,17 @@ export class FmsDatabase {
     const tokenHash = hashToken(rawToken.trim())
     const row = this.db
       .prepare(
-        `SELECT id, name, token_prefix AS tokenPrefix FROM access_tokens WHERE token_hash = ? AND revoked_at IS NULL`
+        `SELECT id, name, scope, token_prefix AS tokenPrefix FROM access_tokens WHERE token_hash = ? AND revoked_at IS NULL`
       )
       .get(tokenHash)
     if (!row) {
       return null
     }
     this.db.prepare(`UPDATE access_tokens SET last_used_at = ? WHERE id = ?`).run(Date.now(), row.id)
-    return row
+    return {
+      ...row,
+      scope: row.scope === 'write' ? 'write' : 'read',
+    }
   }
 
   // ============== 查询接口 ==============
@@ -856,9 +983,7 @@ export class FmsDatabase {
       .get()
     const chatRow = this.db.prepare(`SELECT COUNT(*) AS count FROM chats`).get()
     const chatterRow = this.db.prepare(`SELECT COUNT(*) AS count FROM chatters`).get()
-    const tokenRow = this.db
-      .prepare(`SELECT COUNT(*) AS count FROM access_tokens WHERE revoked_at IS NULL`)
-      .get()
+    const tokenRow = this.db.prepare(`SELECT COUNT(*) AS count FROM access_tokens WHERE revoked_at IS NULL`).get()
     const excludedRow = this.db.prepare(`SELECT COUNT(*) AS count FROM excluded_chats`).get()
     const byType = this.db
       .prepare(
@@ -901,13 +1026,14 @@ export class FmsDatabase {
     const safeOffset = Math.max(Number(offset) || 0, 0)
     const keyword = String(q || '').trim()
 
-    const where = keyword ? `WHERE c.name LIKE ? OR c.chat_id = ?` : ''
-    const params = keyword ? [`%${keyword}%`, keyword, safeLimit, safeOffset] : [safeLimit, safeOffset]
+    const where = keyword ? `WHERE c.name LIKE ? OR c.chat_id = ? OR c.open_chat_id = ?` : ''
+    const params = keyword ? [`%${keyword}%`, keyword, keyword, safeLimit, safeOffset] : [safeLimit, safeOffset]
 
     return this.db
       .prepare(
         `SELECT
            c.chat_id AS chatId,
+           c.open_chat_id AS openChatId,
            c.name,
            c.chat_type AS chatType,
            c.is_p2p AS isP2p,
@@ -1011,7 +1137,9 @@ export class FmsDatabase {
 
     const selectCols = `
       m.message_id AS messageId,
+      m.open_message_id AS openMessageId,
       m.chat_id AS chatId,
+      COALESCE(c.open_chat_id, '') AS openChatId,
       COALESCE(NULLIF(m.chat_name, ''), c.name, '') AS chatName,
       m.sender_id AS senderId,
       COALESCE(NULLIF(m.sender_name, ''), NULLIF(ch.alias, ''), ch.name, '') AS senderName,
@@ -1116,7 +1244,9 @@ export class FmsDatabase {
         .prepare(
           `SELECT
              m.message_id AS messageId,
+             m.open_message_id AS openMessageId,
              m.chat_id AS chatId,
+             COALESCE(c.open_chat_id, '') AS openChatId,
              COALESCE(NULLIF(m.chat_name, ''), c.name, '') AS chatName,
              m.sender_id AS senderId,
              COALESCE(NULLIF(m.sender_name, ''), NULLIF(ch.alias, ''), ch.name, '') AS senderName,

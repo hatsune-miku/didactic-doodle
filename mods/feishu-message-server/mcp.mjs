@@ -1,6 +1,6 @@
 const SERVER_INFO = {
   name: 'feishu-message-server',
-  version: '0.5.0',
+  version: '0.6.0',
 }
 
 const PROTOCOL_VERSION = '2025-03-26'
@@ -64,6 +64,11 @@ const TOOLS = [
         msgType: { type: 'string', description: '限定消息类型，如 TEXT / POST / CARD / FILE / IMAGE' },
         since: { type: 'number', description: '起始时间戳（毫秒或秒）' },
         until: { type: 'number', description: '截止时间戳（毫秒或秒）' },
+        sinceSeq: {
+          type: 'integer',
+          minimum: 0,
+          description: '增量游标：仅返回全局序号 seq 严格大于该值的消息（默认按 seq 升序返回）',
+        },
         limit: { type: 'integer', minimum: 1, maximum: MCP_LIMITS.searchMax, default: MCP_LIMITS.searchDefault },
         offset: { type: 'integer', minimum: 0, default: 0 },
       },
@@ -178,6 +183,11 @@ const TOOLS = [
           default: false,
           description: '设为 true 时仅执行 7004 转换校验并返回 cardKey，不实际发送卡片',
         },
+        idempotencyKey: {
+          type: 'string',
+          maxLength: 128,
+          description: '可选幂等键（防重发编号）：相同幂等键与相同参数重试时直接返回上次成功结果，避免重复发送',
+        },
       },
       required: ['chatId', 'card'],
       additionalProperties: false,
@@ -223,9 +233,11 @@ function slimChat(row) {
 function slimMessage(row, { includeChat = true } = {}) {
   const out = {
     id: row.messageId,
+    seq: Number(row.seq || 0),
     sender: row.senderName || row.senderId || 'unknown',
     time: formatTime(row.createTime),
   }
+  if (row.senderType) out.senderType = row.senderType
   if (row.openMessageId) out.openMessageId = row.openMessageId
   if (includeChat) {
     out.chatId = row.chatId
@@ -236,6 +248,12 @@ function slimMessage(row, { includeChat = true } = {}) {
     out.type = row.msgType
   }
   out.text = truncateText(row.textContent, MCP_LIMITS.maxTextChars)
+  if (Array.isArray(row.mentions) && row.mentions.length > 0) {
+    out.mentions = row.mentions
+  }
+  if (row.isAtAll) {
+    out.isAtAll = true
+  }
   if (row.parentId) {
     const reply = { id: row.parentId }
     if (row.parentSenderName) reply.sender = row.parentSenderName
@@ -287,6 +305,8 @@ async function callTool(db, name, args = {}, syncController = null, verifiedToke
         messages: s.messages,
         chats: s.chats,
         chatters: s.chatters,
+        latestSeq: s.latestSeq,
+        currentUser: db.getCurrentUser(),
         earliestTime: formatTime(s.earliestMessageTime),
         latestTime: formatTime(s.latestMessageTime),
         byType,
@@ -306,6 +326,7 @@ async function callTool(db, name, args = {}, syncController = null, verifiedToke
     case 'fms_search_messages': {
       const limit = clampInt(args.limit, MCP_LIMITS.searchDefault, 1, MCP_LIMITS.searchMax)
       const offset = clampInt(args.offset, 0, 0, 10000)
+      const hasSinceSeq = args.sinceSeq !== undefined && args.sinceSeq !== null && args.sinceSeq !== ''
       const rows = db.queryMessages({
         q: args.q,
         regex: args.regex,
@@ -315,12 +336,24 @@ async function callTool(db, name, args = {}, syncController = null, verifiedToke
         msgType: args.msgType,
         since: args.since,
         until: args.until,
+        sinceSeq: hasSinceSeq ? args.sinceSeq : null,
         limit,
         offset,
-        order: 'desc',
+        order: hasSinceSeq ? 'seq_asc' : 'desc',
       })
       const { messages, truncated } = packMessagesWithinBudget(rows, { includeChat: !args.chatId })
-      const out = { messages }
+      const latestSeq = db.getLatestSeq()
+      const maxReturnedSeq = messages.reduce((acc, m) => Math.max(acc, Number(m.seq || 0)), 0)
+      const out = {
+        messages,
+        latestSeq,
+        nextSeq:
+          maxReturnedSeq > 0
+            ? maxReturnedSeq
+            : hasSinceSeq
+              ? Math.max(0, Math.trunc(Number(args.sinceSeq)))
+              : latestSeq,
+      }
       if (args.chatId) out.chatId = args.chatId
       if (truncated) out.truncated = true
       return out
@@ -423,6 +456,7 @@ async function callTool(db, name, args = {}, syncController = null, verifiedToke
         card: args.card,
         appId: args.appId,
         dryRun: Boolean(args.dryRun),
+        idempotencyKey: args.idempotencyKey || '',
         verifiedToken,
       })
     }

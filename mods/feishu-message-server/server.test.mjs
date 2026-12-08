@@ -1022,6 +1022,319 @@ describe('Feishu Message Server (FMS)', () => {
     }
   })
 
+  it('supports bridge identity (/api/me), mentions/isAtAll/senderType, cross-chat monotonic seq, and send_card idempotencyKey', async () => {
+    const v6 = createFmsServer({
+      port: 0,
+      dbPath: ':memory:',
+      ingestToken: 'v6-ingest',
+      adminToken: 'v6-admin',
+      writeRateLimitWindowMs: 60000,
+      writeRateLimitMax: 5,
+    })
+    const { host, port } = await v6.start()
+    const v6Base = `http://${host}:${port}`
+    try {
+      const rwTok = await (
+        await fetch(`${v6Base}/api/tokens`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-FMS-Admin-Token': 'v6-admin' },
+          body: JSON.stringify({ name: 'patrol-bot', scope: 'write' }),
+        })
+      ).json()
+      const authHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${rwTok.token}` }
+      const bridgeHeaders = {
+        'Content-Type': 'application/json',
+        'X-FMS-Ingest-Token': 'v6-ingest',
+        Origin: 'file://',
+      }
+
+      // 1. Bridge reports current logged-in Feishu user
+      const idRes = await fetch(`${v6Base}/bridge/identity`, {
+        method: 'POST',
+        headers: bridgeHeaders,
+        body: JSON.stringify({
+          userId: '7369048451516825603',
+          name: '关镇（cake）',
+          enName: 'Guan Zhen',
+          tenantId: '6789045875625689089',
+        }),
+      })
+      assert.equal(idRes.status, 200)
+
+      const meRes = await fetch(`${v6Base}/api/me`, { headers: authHeaders })
+      assert.equal(meRes.status, 200)
+      const meData = await meRes.json()
+      assert.equal(meData.user.userId, '7369048451516825603')
+      assert.equal(meData.user.name, '关镇（cake）')
+      assert.equal(meData.user.tenantId, '6789045875625689089')
+
+      const health = await (await fetch(`${v6Base}/health`)).json()
+      assert.equal(health.currentUserId, '7369048451516825603')
+      assert.equal(health.latestSeq, 0)
+
+      // 2. Ingest messages across two chats (user + bot senders, @mentions, @all, card jsonAttachment.atUsers)
+      const ing1 = await fetch(`${v6Base}/ingest`, {
+        method: 'POST',
+        headers: bridgeHeaders,
+        body: JSON.stringify({
+          events: [
+            {
+              cmdValue: 5065,
+              entity: {
+                chats: {
+                  chat_a: { id: 'chat_a', name: '前端群', type: 2 },
+                  chat_b: { id: 'chat_b', name: '告警群', type: 2 },
+                },
+                chatters: {
+                  u_alice: { id: 'u_alice', name: 'Alice', type: 1 },
+                  b_jira: { id: 'b_jira', name: 'Jira Agent', type: 2 },
+                },
+                messages: {
+                  seq_m1: {
+                    id: 'seq_m1',
+                    chatId: 'chat_a',
+                    fromId: 'u_alice',
+                    type: 4,
+                    createTime: '1765001000',
+                    content: {
+                      richText: {
+                        elementIds: ['e1', 'e2'],
+                        elements: {
+                          e1: { tag: 5, property: { at: { userId: '7369048451516825603', content: '@关镇（cake）' } } },
+                          e2: { tag: 1, property: { text: { content: ' 请看一下巡检告警' } } },
+                        },
+                      },
+                    },
+                  },
+                  seq_m2: {
+                    id: 'seq_m2',
+                    chatId: 'chat_b',
+                    fromId: 'b_jira',
+                    type: 13,
+                    isAtAll: true,
+                    createTime: '1765001010',
+                    content: {
+                      cardContent: {
+                        cardVersion: 2,
+                        jsonBody: JSON.stringify({
+                          body: {
+                            elements: [
+                              {
+                                tag: 'div',
+                                property: { text: { tag: 'plain_text', property: { content: 'Jira 变更通知' } } },
+                              },
+                            ],
+                          },
+                        }),
+                        jsonAttachment: {
+                          atUsers: {
+                            ou_cake_123: { userId: '7369048451516825603', content: '关镇（cake）' },
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          ],
+        }),
+      })
+      assert.equal(ing1.status, 200)
+
+      // Duplicate re-ingest of seq_m1 must NOT change its seq or advance latestSeq
+      await fetch(`${v6Base}/ingest`, {
+        method: 'POST',
+        headers: bridgeHeaders,
+        body: JSON.stringify({
+          events: [
+            {
+              cmdValue: 5065,
+              entity: {
+                messages: {
+                  seq_m1: {
+                    id: 'seq_m1',
+                    chatId: 'chat_a',
+                    fromId: 'u_alice',
+                    type: 4,
+                    createTime: '1765001000',
+                    content: { text: '@关镇（cake） 请看一下巡检告警' },
+                  },
+                },
+              },
+            },
+          ],
+        }),
+      })
+
+      const page1 = await (await fetch(`${v6Base}/api/messages?sinceSeq=0`, { headers: authHeaders })).json()
+      assert.equal(page1.latestSeq, 2)
+      assert.equal(page1.nextSeq, 2)
+      assert.equal(page1.messages.length, 2)
+      assert.equal(page1.messages[0].messageId, 'seq_m1')
+      assert.equal(page1.messages[0].seq, 1)
+      assert.equal(page1.messages[0].senderType, 'user')
+      assert.deepEqual(page1.messages[0].mentions, [{ userId: '7369048451516825603', name: '关镇（cake）' }])
+      assert.equal(page1.messages[0].isAtAll, false)
+
+      assert.equal(page1.messages[1].messageId, 'seq_m2')
+      assert.equal(page1.messages[1].seq, 2)
+      assert.equal(page1.messages[1].senderType, 'bot')
+      assert.deepEqual(page1.messages[1].mentions, [{ userId: '7369048451516825603', name: '关镇（cake）' }])
+      assert.equal(page1.messages[1].isAtAll, true)
+
+      // Ingest a 3rd message and verify incremental polling sinceSeq=2 returns only seq=3
+      await fetch(`${v6Base}/ingest`, {
+        method: 'POST',
+        headers: bridgeHeaders,
+        body: JSON.stringify({
+          events: [
+            {
+              cmdValue: 5065,
+              entity: {
+                messages: {
+                  seq_m3: {
+                    id: 'seq_m3',
+                    chatId: 'chat_a',
+                    fromId: 'u_alice',
+                    type: 4,
+                    createTime: '1765001020',
+                    content: { text: '已恢复' },
+                  },
+                },
+              },
+            },
+          ],
+        }),
+      })
+      const page2 = await (await fetch(`${v6Base}/api/messages?sinceSeq=2`, { headers: authHeaders })).json()
+      assert.equal(page2.latestSeq, 3)
+      assert.equal(page2.nextSeq, 3)
+      assert.equal(page2.messages.length, 1)
+      assert.equal(page2.messages[0].messageId, 'seq_m3')
+      assert.equal(page2.messages[0].seq, 3)
+
+      // Context endpoint also hydrates seq / senderType / mentions / isAtAll
+      const ctx = await (await fetch(`${v6Base}/api/messages/seq_m3/context`, { headers: authHeaders })).json()
+      assert.equal(ctx.anchor.seq, 3)
+      assert.equal(ctx.before[0].senderType, 'user')
+      assert.equal(ctx.before[0].mentions[0].userId, '7369048451516825603')
+
+      // MCP fms_stats and fms_search_messages expose currentUser, latestSeq, sinceSeq, nextSeq, mentions, senderType
+      const mcpStats = await (
+        await fetch(`${v6Base}/mcp`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 101,
+            method: 'tools/call',
+            params: { name: 'fms_stats', arguments: {} },
+          }),
+        })
+      ).json()
+      const mcpStatsData = JSON.parse(mcpStats.result.content[0].text)
+      assert.equal(mcpStatsData.currentUser.userId, '7369048451516825603')
+      assert.equal(mcpStatsData.latestSeq, 3)
+
+      const mcpSearch = await (
+        await fetch(`${v6Base}/mcp`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 102,
+            method: 'tools/call',
+            params: { name: 'fms_search_messages', arguments: { sinceSeq: 1 } },
+          }),
+        })
+      ).json()
+      const mcpSearchData = JSON.parse(mcpSearch.result.content[0].text)
+      assert.equal(mcpSearchData.latestSeq, 3)
+      assert.equal(mcpSearchData.nextSeq, 3)
+      assert.equal(mcpSearchData.messages.length, 2)
+      assert.equal(mcpSearchData.messages[0].seq, 2)
+      assert.equal(mcpSearchData.messages[0].senderType, 'bot')
+      assert.equal(mcpSearchData.messages[0].isAtAll, true)
+
+      // 3. send_card idempotencyKey: replay returns cached result without invoking bridge twice; mismatch returns 409
+      const pollUrl = `${v6Base}/bridge/tasks?bridgeVersion=0.6.0&capabilities=backfill_chat,sync_chatters,list_bots,invite_bot,send_card`
+      await fetch(pollUrl, { headers: bridgeHeaders })
+
+      let bridgeDispatches = 0
+      const fulfillOne = async () => {
+        for (let i = 0; i < 30; i++) {
+          const poll = await (await fetch(pollUrl, { headers: bridgeHeaders })).json()
+          if (poll.tasks.length > 0) {
+            bridgeDispatches++
+            const t = poll.tasks[0]
+            await fetch(`${v6Base}/bridge/tasks/${t.id}/report`, {
+              method: 'POST',
+              headers: bridgeHeaders,
+              body: JSON.stringify({
+                status: 'done',
+                result: {
+                  dryRun: false,
+                  chatId: 'chat_a',
+                  openChatId: 'oc_chat_a',
+                  openMessageId: 'om_idem_1',
+                  messageId: 'm_idem_1',
+                  appId: 'cli_patrol',
+                  cardKey: 'ck_idem',
+                  status: 0,
+                },
+              }),
+            })
+            return
+          }
+          await new Promise((r) => setTimeout(r, 15))
+        }
+        throw new Error('Bridge did not receive task')
+      }
+
+      const cardBody = { header: { title: { tag: 'plain_text', content: '巡检提醒' } }, elements: [] }
+      const send1Promise = fetch(`${v6Base}/api/chats/chat_a/card`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'Idempotency-Key': 'patrol-alert-001' },
+        body: JSON.stringify({ appId: 'cli_patrol', card: cardBody }),
+      })
+      await fulfillOne()
+      const send1 = await send1Promise
+      assert.equal(send1.status, 200)
+      const send1Data = await send1.json()
+      assert.equal(send1Data.openMessageId, 'om_idem_1')
+      assert.equal(send1Data.idempotentReplay, undefined)
+      assert.equal(bridgeDispatches, 1)
+
+      // Identical replay (using body idempotencyKey this time) returns cached result immediately without bridge task
+      const send2 = await fetch(`${v6Base}/api/chats/chat_a/card`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ appId: 'cli_patrol', card: cardBody, idempotencyKey: 'patrol-alert-001' }),
+      })
+      assert.equal(send2.status, 200)
+      const send2Data = await send2.json()
+      assert.equal(send2Data.idempotentReplay, true)
+      assert.equal(send2Data.openMessageId, 'om_idem_1')
+      assert.equal(bridgeDispatches, 1)
+
+      // Same idempotencyKey with different card content returns 409 Conflict
+      const send3 = await fetch(`${v6Base}/api/chats/chat_a/card`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          appId: 'cli_patrol',
+          card: { header: { title: { tag: 'plain_text', content: '不同内容' } }, elements: [] },
+          idempotencyKey: 'patrol-alert-001',
+        }),
+      })
+      assert.equal(send3.status, 409)
+      assert.equal(bridgeDispatches, 1)
+    } finally {
+      await v6.stop()
+    }
+  })
+
   it('revokes Access Token and immediately denies further access', async () => {
     const delRes = await fetch(`${baseUrl}/api/tokens/${accessTokenId}`, {
       method: 'DELETE',

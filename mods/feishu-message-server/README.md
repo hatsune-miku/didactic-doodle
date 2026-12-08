@@ -19,12 +19,13 @@
 所有对外 `/api/*` 与 `/mcp` 接口均需携带已签发的 Access Token（`Authorization: Bearer <token>` 或 `X-FMS-Token: <token>`），并统一受 **30 秒 60 次**滑动窗口频率限制（超限返回 `429` 与 `Retry-After`）。平时仅被动接收飞书推送事件，不会自发调用飞书接口；主动拉取仅在显式触发时执行，且单次仅限单个群聊并串行互斥：
 
 - `GET /` 或 `GET /ui`：内置数据检视 WebUI（输入 Access Token 后通过 `/api/*` 浏览数据）
-- `GET /health`：健康检查（含 `bridgeOnline`、`bridgeVersion`、`bridgeCapabilities`、`bridgeOutdated`、`defaultCardAppIdConfigured`，不含聊天正文）
-- `GET /api/stats`：库内消息、会话、联系人统计、桥接版本与当前令牌权限 `tokenScope`
+- `GET /health`：健康检查（含 `bridgeOnline`、`bridgeVersion`、`bridgeCapabilities`、`bridgeOutdated`、`currentUserId`、`latestSeq`、`defaultCardAppIdConfigured`，不含聊天正文）
+- `GET /api/me`：查询当前登录飞书客户端的用户身份（`{ ok, bridgeOnline, user: { userId, name, enName, alias, tenantId, updatedAt } }`）
+- `GET /api/stats`：库内消息、会话、联系人统计、`latestSeq`、`currentUser`、桥接版本与当前令牌权限 `tokenScope`
 - `GET /api/audit-logs?limit=50&offset=0`：查看写操作（拉机器人 / 发卡片）审计日志
 - `GET /api/chats?q=&limit=50&offset=0`：最近活跃会话列表（返回并支持按 `openChatId` 检索）
 - `GET /api/chatters?q=&limit=50&offset=0`：联系人与机器人列表（含消息数）
-- `GET /api/messages?q=&regex=&regexFlags=i&chatId=&senderId=&type=&since=&until=&limit=50&offset=0`：消息检索（支持关键词与正则表达式，由 FTS5 `trigram` 倒排索引加速）
+- `GET /api/messages?q=&regex=&regexFlags=i&chatId=&senderId=&type=&since=&until=&sinceSeq=&untilSeq=&order=&limit=50&offset=0`：消息检索与跨会话增量拉取（返回 `{ messages, latestSeq, nextSeq }`，每条消息包含 `seq`、`senderType`、`mentions`、`isAtAll`；传入 `sinceSeq` 时默认按 `seq_asc` 顺序返回）
 - `GET /api/messages/:messageId`：单条完整消息（透明从冷库 `fms_raw.db` 解压 `rawJson`）
 - `GET /api/messages/:messageId/context?before=5&after=5`：单条消息上下文
 - `GET /api/exclusions`、`POST /api/exclusions`、`DELETE /api/exclusions/:ruleKey`：管理排除的噪音群规则（默认排除 `工单-TASK通知`、`机器人测试`、`邮箱助手`，支持一键清理历史）
@@ -34,7 +35,7 @@
 - `GET /api/sync/tasks`：查看飞书桥接在线状态与最近同步任务
 - `GET /api/bots?q=&offset=0&count=20`：通过在线飞书客户端列出当前用户可见的应用机器人（`2038 GET_BOTS`，支持关键词 `q` 自动翻页筛选，返回 `botId`、文本 `description` 与关联 `appId`）
 - `POST /api/chats/:chatId/bots`（需 `scope=write` 令牌，写操作独立限流 10 次/60s）：以当前用户身份邀请应用机器人进群（`1107` 检查在群 + `2013 ADD_CHAT_CHATTERS` + `2 MGET_CHATS`，返回 `alreadyInChat`、`newlyAdded`、`verifiedInChat`、`chatterCount`）
-- `POST /api/chats/:chatId/card`（需 `scope=write` 令牌，写操作独立限流 10 次/60s）：以当前用户身份发送飞书消息卡片（`7004 CARD_JSON_TO_PB` → `7005 SEND_PREVIEW_CARD`）；`appId` 必填（可在 WAL 本地服务面板配置默认卡片 App ID），严格检查每个会话 `status === 0`，顶层返回并自动持久化 `openChatId` 与 `openMessageId`
+- `POST /api/chats/:chatId/card`（需 `scope=write` 令牌，写操作独立限流 10 次/60s）：以当前用户身份发送飞书消息卡片（`7004 CARD_JSON_TO_PB` → `7005 SEND_PREVIEW_CARD`）；`appId` 必填（可在 WAL 本地服务面板配置默认卡片 App ID），支持 `idempotencyKey`（请求体或 `Idempotency-Key` / `X-Idempotency-Key` 请求头，同键同参返回 `idempotentReplay: true`，同键异参返回 `409`），顶层返回并自动持久化 `openChatId` 与 `openMessageId`
 
 ## MCP 接入
 

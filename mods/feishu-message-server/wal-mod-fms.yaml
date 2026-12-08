@@ -31,7 +31,7 @@ asarPatches:
           const TOKEN = '{{WAL_SERVICE_TOKEN}}'
           const BASE_URL = `http://127.0.0.1:${PORT}`
           const ENDPOINT = `${BASE_URL}/ingest`
-          const BRIDGE_VERSION = '0.5.0'
+          const BRIDGE_VERSION = '0.6.0'
           const BRIDGE_CAPABILITIES = ['backfill_chat', 'sync_chatters', 'list_bots', 'invite_bot', 'send_card']
           const CMD_GET_CHAT_MESSAGES = '1020|im.v1.GetChatMessagesRequest|im.v1.GetChatMessagesResponse|1|GET_CHAT_MESSAGES'
           const CMD_MGET_CHATS = '2|im.v1.MGetChatsRequest|im.v1.MGetChatsResponse|1|MGET_CHATS'
@@ -657,6 +657,53 @@ asarPatches:
             }
           }
 
+          let lastReportedIdentityKey = ''
+          const reportCurrentUser = async () => {
+            try {
+              let userId = ''
+              let name = ''
+              let enName = ''
+              let tenantId = ''
+              const passport = globalThis.LarkAPI?.passport
+              if (typeof passport?.getCurrentUserInfo === 'function') {
+                const info = await passport.getCurrentUserInfo()
+                const u = info?.user || info || {}
+                userId = String(u.id || u.userId || '')
+                name = String(u.name || u.localizedName || '')
+                enName = String(u.enName || u.enUsName || '')
+                tenantId = String(u.tenantId || u.tenant?.id || '')
+              }
+              if (!userId && typeof passport?.getUserId === 'function') {
+                userId = String((await passport.getUserId()) || '')
+              }
+              if (!userId) return
+              if (!name) {
+                try {
+                  const data = await callSdk(CMD_MGET_CHATTERS, { chatterIds: [userId], isFromServer: false })
+                  const c = (data?.entity?.chatters || data?.chatters || {})[userId]
+                  if (c) {
+                    name = String(c.name || c.localizedName || '')
+                    enName = enName || String(c.enName || c.enUsName || '')
+                    tenantId = tenantId || String(c.tenantId || '')
+                  }
+                } catch {}
+              }
+              const key = `${userId}|${name}|${enName}|${tenantId}`
+              if (key === lastReportedIdentityKey) return
+              const res = await fetch(`${BASE_URL}/bridge/identity`, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'X-FMS-Ingest-Token': TOKEN,
+                },
+                body: JSON.stringify({ userId, name, enName, tenantId }),
+              })
+              if (res.ok) {
+                lastReportedIdentityKey = key
+              }
+            } catch {}
+          }
+
           const boot = () => {
             if (typeof globalThis.LarkAPI?.transport?.onSdkPush !== 'function') return
             try {
@@ -667,8 +714,10 @@ asarPatches:
             } catch {}
             setInterval(flushOffline, 10000)
             setInterval(pollBridgeTasks, 1500)
+            setInterval(reportCurrentUser, 300000)
             flushOffline()
             pollBridgeTasks()
+            reportCurrentUser()
           }
 
           let tries = 0

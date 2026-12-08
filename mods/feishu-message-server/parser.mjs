@@ -23,7 +23,7 @@ const MSG_TYPE_MAP = {
   25: 'HONGBAO',
 }
 
-export const PARSER_VERSION = 4
+export const PARSER_VERSION = 5
 
 const BLOCK_ELEMENT_TAGS = new Set([
   3,
@@ -742,6 +742,68 @@ export function normalizeChatter(chatterId, raw) {
 }
 
 /**
+ * 从单条消息体中提取被 @ 提及的用户列表与是否 @所有人。
+ * @returns {{ mentions: Array<{ userId: string, name: string }>, isAtAll: boolean }}
+ */
+export function extractMentions(raw) {
+  const mentions = []
+  const seen = new Set()
+  let isAtAll = Boolean(raw?.isAtAll)
+
+  if (!raw || typeof raw !== 'object') {
+    return { mentions, isAtAll }
+  }
+
+  function addMention(userId, rawName) {
+    const uid = String(userId || '').trim()
+    const name = String(rawName || '')
+      .replace(/^@/, '')
+      .trim()
+    if (uid.toLowerCase() === 'all' || name === '所有人' || name.toLowerCase() === 'all') {
+      isAtAll = true
+      return
+    }
+    if (!uid && !name) return
+    const key = uid ? `id:${uid}` : `name:${name}`
+    if (seen.has(key)) return
+    seen.add(key)
+    mentions.push({ userId: uid, name })
+  }
+
+  function scanRichTextElements(elements) {
+    if (!elements || typeof elements !== 'object') return
+    for (const el of Object.values(elements)) {
+      if (!el || typeof el !== 'object') continue
+      const prop = el.property && typeof el.property === 'object' ? el.property : {}
+      const tagUpper = typeof el.tag === 'string' ? el.tag.toUpperCase() : ''
+      if (prop.at && typeof prop.at === 'object') {
+        addMention(prop.at.userId || prop.at.id, prop.at.content || prop.at.name)
+      } else if (el.tag === 5 || tagUpper === 'AT') {
+        addMention(prop.userId || prop.id, prop.content || prop.name)
+      }
+    }
+  }
+
+  const content = raw.content
+  if (content && typeof content === 'object') {
+    scanRichTextElements(content.richText?.elements)
+    scanRichTextElements(content.cardContent?.richtext?.elements)
+    const atUsers = content.cardContent?.jsonAttachment?.atUsers
+    if (atUsers && typeof atUsers === 'object') {
+      for (const [k, v] of Object.entries(atUsers)) {
+        if (v && typeof v === 'object') {
+          addMention(v.userId || v.id || k, v.name || v.content || '')
+        } else if (typeof v === 'string') {
+          addMention(k, v)
+        }
+      }
+    }
+  }
+
+  return { mentions, isAtAll }
+}
+
+/**
  * 从单条消息体中提取内嵌联系人信息（如 @ 提及的 userId/content、合并转发内的 chatters 等）。
  */
 export function extractEmbeddedChattersFromMessage(raw) {
@@ -826,6 +888,7 @@ function normalizeMessage(msgId, raw, chatsMap, chattersMap) {
   const senderId = String(raw.fromId || raw.senderId || raw.chatterId || '')
   const msgType = normalizeMsgType(raw.type)
   const textContent = extractReadableText(raw, msgType)
+  const { mentions, isAtAll } = extractMentions(raw)
   const createTime = normalizeTimestampMs(raw.createTime)
   const updateTime = raw.updateTime ? normalizeTimestampMs(raw.updateTime) : createTime
 
@@ -840,6 +903,8 @@ function normalizeMessage(msgId, raw, chatsMap, chattersMap) {
     chatName: chat ? chat.name : '',
     msgType,
     textContent,
+    mentions,
+    isAtAll: isAtAll ? 1 : 0,
     rootId: String(raw.rootId || ''),
     parentId: String(raw.parentId || ''),
     threadId: String(raw.threadId || ''),

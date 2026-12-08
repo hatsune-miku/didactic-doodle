@@ -18,7 +18,7 @@ const DEFAULT_WRITE_RATE_LIMIT_WINDOW_MS = 60 * 1000
 const DEFAULT_WRITE_RATE_LIMIT_MAX = 10
 const SYNC_TASK_STALE_MS = 60 * 1000
 const BRIDGE_ACTION_TIMEOUT_MS = 15 * 1000
-const SERVER_VERSION = '0.5.0'
+const SERVER_VERSION = '0.6.0'
 const EXPECTED_BRIDGE_CAPABILITIES = ['backfill_chat', 'sync_chatters', 'list_bots', 'invite_bot', 'send_card']
 const LEGACY_BRIDGE_CAPABILITIES = ['backfill_chat', 'sync_chatters']
 
@@ -172,6 +172,7 @@ export function createFmsServer({
   let bridgeCapabilities = null
   const tasks = []
   const taskWaiters = new Map()
+  const inFlightIdempotencyKeys = new Set()
   const MAX_TASKS = 30
 
   function isBridgeOnline() {
@@ -463,13 +464,17 @@ export function createFmsServer({
       cardContent,
       appId,
       dryRun = false,
+      idempotencyKey = '',
       verifiedToken = null,
       timeoutMs = BRIDGE_ACTION_TIMEOUT_MS,
     } = {}) {
-      if (verifiedToken) {
-        enforceWritePermission(verifiedToken, 'send_card')
-      }
       const id = validateSingleId(chatId, 'chatId')
+      const cleanIdemKey = String(idempotencyKey || '').trim()
+      if (cleanIdemKey.length > 128) {
+        const err = new Error('idempotencyKey exceeds 128 characters limit')
+        err.status = 400
+        throw err
+      }
       const rawCard = card !== undefined ? card : cardContent
       let cardJson = ''
       let cardTitle = ''
@@ -514,7 +519,41 @@ export function createFmsServer({
         err.status = 400
         throw err
       }
-      const summary = `appId=${effectiveAppId} dryRun=${Boolean(dryRun)}${cardTitle ? ` title=${cardTitle}` : ''}`
+
+      // 校验写权限（先验权限再查幂等记录，避免只读令牌探测）
+      if (verifiedToken) {
+        enforceWritePermission(verifiedToken, 'send_card', { countRateLimit: false })
+      }
+
+      const requestHash = cleanIdemKey
+        ? crypto
+            .createHash('sha256')
+            .update(JSON.stringify({ chatId: id, appId: effectiveAppId, cardJson, dryRun: Boolean(dryRun) }), 'utf8')
+            .digest('hex')
+        : ''
+      if (cleanIdemKey) {
+        const existing = db.getIdempotencyRecord(cleanIdemKey)
+        if (existing) {
+          if (existing.requestHash !== requestHash) {
+            const err = new Error('idempotencyKey 已被用于不同的请求参数，请更换新的幂等键')
+            err.status = 409
+            throw err
+          }
+          return { ...existing.response, idempotentReplay: true }
+        }
+        if (inFlightIdempotencyKeys.has(cleanIdemKey)) {
+          const err = new Error('相同 idempotencyKey 的请求正在执行中，请勿并发重发')
+          err.status = 409
+          throw err
+        }
+      }
+
+      if (verifiedToken) {
+        enforceWritePermission(verifiedToken, 'send_card', { countRateLimit: true })
+      }
+
+      const summary = `appId=${effectiveAppId} dryRun=${Boolean(dryRun)}${cleanIdemKey ? ` idem=${cleanIdemKey}` : ''}${cardTitle ? ` title=${cardTitle}` : ''}`
+      if (cleanIdemKey) inFlightIdempotencyKeys.add(cleanIdemKey)
       try {
         const result = await executeBridgeAction(
           'send_card',
@@ -526,6 +565,14 @@ export function createFmsServer({
         }
         if (result.messageId && result.openMessageId) {
           db.setMessageOpenId(result.messageId, result.openMessageId)
+        }
+        if (cleanIdemKey) {
+          db.saveIdempotencyRecord({
+            key: cleanIdemKey,
+            action: dryRun ? 'send_card_dry_run' : 'send_card',
+            requestHash,
+            response: result,
+          })
         }
         db.recordWriteAudit({
           tokenId: verifiedToken?.id,
@@ -552,6 +599,8 @@ export function createFmsServer({
           error: String(err?.message || err),
         })
         throw err
+      } finally {
+        if (cleanIdemKey) inFlightIdempotencyKeys.delete(cleanIdemKey)
       }
     },
     waitForTask,
@@ -592,6 +641,7 @@ export function createFmsServer({
     // 2. 健康检查（不含敏感聊天数据）
     if (req.method === 'GET' && pathname === '/health') {
       const stats = db.getStats()
+      const currentUser = db.getCurrentUser()
       sendJson(res, 200, {
         ok: true,
         service: 'feishu-message-server',
@@ -601,6 +651,8 @@ export function createFmsServer({
         bridgeVersion,
         bridgeCapabilities: bridgeCapabilities || [],
         bridgeOutdated: isBridgeOutdated(),
+        currentUserId: currentUser?.userId || null,
+        latestSeq: stats.latestSeq,
         defaultCardAppIdConfigured: Boolean(getEffectiveDefaultCardAppId()),
         stats: {
           messages: stats.messages,
@@ -624,6 +676,21 @@ export function createFmsServer({
         return
       }
       bridgeLastSeenAt = Date.now()
+
+      if (req.method === 'POST' && pathname === '/bridge/identity') {
+        try {
+          const body = await readJsonBody(req)
+          const saved = db.setCurrentUser(body)
+          if (!saved) {
+            sendJson(res, 400, { error: 'userId is required' }, cors)
+            return
+          }
+          sendJson(res, 200, { ok: true, user: saved }, cors)
+        } catch (err) {
+          sendJson(res, 400, { error: String(err?.message || err) }, cors)
+        }
+        return
+      }
 
       if (req.method === 'GET' && pathname === '/bridge/tasks') {
         const reportedVersion = (url.searchParams.get('bridgeVersion') || '').trim()
@@ -826,12 +893,27 @@ export function createFmsServer({
         return
       }
 
+      if (req.method === 'GET' && pathname === '/api/me') {
+        sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            bridgeOnline: isBridgeOnline(),
+            user: db.getCurrentUser(),
+          },
+          rateHeaders
+        )
+        return
+      }
+
       if (req.method === 'GET' && pathname === '/api/stats') {
         sendJson(
           res,
           200,
           {
             ...db.getStats(),
+            currentUser: db.getCurrentUser(),
             bridgeOnline: isBridgeOnline(),
             bridgeLastSeenAt: bridgeLastSeenAt || null,
             bridgeVersion,
@@ -983,12 +1065,14 @@ export function createFmsServer({
         const chatId = decodeURIComponent(pathname.slice('/api/chats/'.length, -'/card'.length))
         try {
           const body = await readJsonBody(req)
+          const headerIdem = req.headers['idempotency-key'] || req.headers['x-idempotency-key'] || ''
           const result = await syncController.sendCard({
             chatId,
             card: body?.card,
             cardContent: body?.cardContent,
             appId: body?.appId,
             dryRun: Boolean(body?.dryRun),
+            idempotencyKey: body?.idempotencyKey || (typeof headerIdem === 'string' ? headerIdem : ''),
             verifiedToken: verified,
           })
           sendJson(res, 200, { ok: true, ...result }, rateHeaders)
@@ -1033,6 +1117,8 @@ export function createFmsServer({
 
       if (req.method === 'GET' && pathname === '/api/messages') {
         try {
+          const sinceSeqRaw = url.searchParams.get('sinceSeq') ?? url.searchParams.get('since_seq')
+          const untilSeqRaw = url.searchParams.get('untilSeq') ?? url.searchParams.get('until_seq')
           const messages = db.queryMessages({
             chatId: url.searchParams.get('chatId') || url.searchParams.get('chat_id') || '',
             senderId: url.searchParams.get('senderId') || url.searchParams.get('sender_id') || '',
@@ -1042,12 +1128,22 @@ export function createFmsServer({
             msgType: url.searchParams.get('type') || url.searchParams.get('msgType') || '',
             since: url.searchParams.get('since'),
             until: url.searchParams.get('until'),
+            sinceSeq: sinceSeqRaw,
+            untilSeq: untilSeqRaw,
             limit: url.searchParams.get('limit') || 50,
             offset: url.searchParams.get('offset') || 0,
-            order: url.searchParams.get('order') || 'desc',
+            order: url.searchParams.get('order') || '',
             includeRaw: url.searchParams.get('includeRaw') === '1',
           })
-          sendJson(res, 200, { messages }, rateHeaders)
+          const latestSeq = db.getLatestSeq()
+          const maxReturnedSeq = messages.reduce((acc, m) => Math.max(acc, Number(m.seq || 0)), 0)
+          const nextSeq =
+            maxReturnedSeq > 0
+              ? maxReturnedSeq
+              : sinceSeqRaw !== null && sinceSeqRaw !== '' && Number.isFinite(Number(sinceSeqRaw))
+                ? Math.max(0, Math.trunc(Number(sinceSeqRaw)))
+                : latestSeq
+          sendJson(res, 200, { messages, latestSeq, nextSeq }, rateHeaders)
         } catch (err) {
           sendJson(res, 400, { error: String(err?.message || err) }, rateHeaders)
         }

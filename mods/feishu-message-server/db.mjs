@@ -4,7 +4,13 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import zlib from 'node:zlib'
 
-import { PARSER_VERSION, extractEmbeddedChattersFromMessage, extractReadableText, normalizeMsgType } from './parser.mjs'
+import {
+  PARSER_VERSION,
+  extractEmbeddedChattersFromMessage,
+  extractMentions,
+  extractReadableText,
+  normalizeMsgType,
+} from './parser.mjs'
 import { buildFtsSubstringQuery, compileSearchRegex } from './regex-index.mjs'
 
 const DEFAULT_EXCLUDED_CHAT_NAMES = ['工单-TASK通知', '机器人测试', '邮箱助手']
@@ -118,6 +124,7 @@ export class FmsDatabase {
 
       CREATE TABLE IF NOT EXISTS messages (
         message_id TEXT PRIMARY KEY,
+        seq INTEGER NOT NULL DEFAULT 0,
         open_message_id TEXT NOT NULL DEFAULT '',
         chat_id TEXT NOT NULL,
         sender_id TEXT NOT NULL DEFAULT '',
@@ -125,6 +132,8 @@ export class FmsDatabase {
         chat_name TEXT NOT NULL DEFAULT '',
         msg_type TEXT NOT NULL DEFAULT 'UNKNOWN',
         text_content TEXT NOT NULL DEFAULT '',
+        mentions_json TEXT NOT NULL DEFAULT '[]',
+        is_at_all INTEGER NOT NULL DEFAULT 0,
         root_id TEXT NOT NULL DEFAULT '',
         parent_id TEXT NOT NULL DEFAULT '',
         thread_id TEXT NOT NULL DEFAULT '',
@@ -138,6 +147,7 @@ export class FmsDatabase {
       CREATE INDEX IF NOT EXISTS idx_messages_chat_time ON messages(chat_id, create_time DESC);
       CREATE INDEX IF NOT EXISTS idx_messages_sender_time ON messages(sender_id, create_time DESC);
       CREATE INDEX IF NOT EXISTS idx_messages_create_time ON messages(create_time DESC);
+      CREATE INDEX IF NOT EXISTS idx_messages_seq ON messages(seq);
 
       CREATE TABLE IF NOT EXISTS excluded_chats (
         rule_key TEXT PRIMARY KEY,
@@ -172,6 +182,16 @@ export class FmsDatabase {
       );
 
       CREATE INDEX IF NOT EXISTS idx_write_audit_created ON write_audit_logs(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS idempotency_keys (
+        key TEXT PRIMARY KEY,
+        action TEXT NOT NULL DEFAULT '',
+        request_hash TEXT NOT NULL,
+        response_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency_keys(created_at);
     `)
   }
 
@@ -192,7 +212,17 @@ export class FmsDatabase {
     if (!msgCols.includes('open_message_id')) {
       this.db.exec(`ALTER TABLE messages ADD COLUMN open_message_id TEXT NOT NULL DEFAULT ''`)
     }
+    if (!msgCols.includes('seq')) {
+      this.db.exec(`ALTER TABLE messages ADD COLUMN seq INTEGER NOT NULL DEFAULT 0`)
+    }
+    if (!msgCols.includes('mentions_json')) {
+      this.db.exec(`ALTER TABLE messages ADD COLUMN mentions_json TEXT NOT NULL DEFAULT '[]'`)
+    }
+    if (!msgCols.includes('is_at_all')) {
+      this.db.exec(`ALTER TABLE messages ADD COLUMN is_at_all INTEGER NOT NULL DEFAULT 0`)
+    }
     this.db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_open_message_id ON messages(open_message_id)`)
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_seq ON messages(seq)`)
 
     const tokCols = this.db
       .prepare(`PRAGMA table_info(access_tokens)`)
@@ -200,6 +230,165 @@ export class FmsDatabase {
       .map((c) => c.name)
     if (!tokCols.includes('scope')) {
       this.db.exec(`ALTER TABLE access_tokens ADD COLUMN scope TEXT NOT NULL DEFAULT 'read'`)
+    }
+
+    // 为历史 seq = 0 的消息按 create_time ASC, rowid ASC 补齐单调递增序号
+    const maxSeqRow = this.db.prepare(`SELECT MAX(seq) AS maxSeq FROM messages`).get()
+    let currentSeq = Math.max(Number(this.getMeta('message_seq') || 0), Number(maxSeqRow?.maxSeq || 0))
+    const zeroRows = this.db
+      .prepare(`SELECT message_id FROM messages WHERE seq = 0 ORDER BY create_time ASC, rowid ASC`)
+      .all()
+    if (zeroRows.length > 0) {
+      const assignSeq = this.db.prepare(`UPDATE messages SET seq = ? WHERE message_id = ?`)
+      this.db.exec('BEGIN')
+      try {
+        for (const r of zeroRows) {
+          currentSeq += 1
+          assignSeq.run(currentSeq, r.message_id)
+        }
+        this.setMeta('message_seq', String(currentSeq))
+        this.db.exec('COMMIT')
+      } catch (err) {
+        this.db.exec('ROLLBACK')
+        throw err
+      }
+    } else if (currentSeq > Number(this.getMeta('message_seq') || 0)) {
+      this.setMeta('message_seq', String(currentSeq))
+    }
+  }
+
+  getLatestSeq() {
+    const metaSeq = Number(this.getMeta('message_seq') || 0)
+    const row = this.db.prepare(`SELECT MAX(seq) AS maxSeq FROM messages`).get()
+    return Math.max(metaSeq, Number(row?.maxSeq || 0))
+  }
+
+  getCurrentUser() {
+    const raw = this.getMeta('current_user')
+    if (!raw) return null
+    try {
+      const parsed = JSON.parse(raw)
+      if (!parsed || typeof parsed !== 'object' || !parsed.userId) return null
+      const userId = String(parsed.userId)
+      let name = String(parsed.name || '')
+      let enName = String(parsed.enName || '')
+      let alias = String(parsed.alias || '')
+      if (!name || !enName) {
+        const ch = this.db
+          .prepare(`SELECT name, en_name AS enName, alias FROM chatters WHERE chatter_id = ?`)
+          .get(userId)
+        if (ch) {
+          if (!name && ch.name) name = String(ch.name)
+          if (!enName && ch.enName) enName = String(ch.enName)
+          if (!alias && ch.alias) alias = String(ch.alias)
+        }
+      }
+      return {
+        userId,
+        name,
+        enName,
+        alias,
+        tenantId: String(parsed.tenantId || ''),
+        updatedAt: Number(parsed.updatedAt || 0) || null,
+      }
+    } catch {
+      return null
+    }
+  }
+
+  setCurrentUser(user = {}) {
+    const userId = String(user?.userId || user?.id || '').trim()
+    if (!userId) return null
+    const now = Date.now()
+    const existing = this.getCurrentUser()
+    const sameUser = existing && existing.userId === userId
+    const saved = {
+      userId,
+      name: String(user?.name || (sameUser ? existing.name : '') || '').trim(),
+      enName: String(user?.enName || (sameUser ? existing.enName : '') || '').trim(),
+      alias: String(user?.alias || (sameUser ? existing.alias : '') || '').trim(),
+      tenantId: String(user?.tenantId || (sameUser ? existing.tenantId : '') || '').trim(),
+      updatedAt: now,
+    }
+    this.setMeta('current_user', JSON.stringify(saved))
+    if (saved.name || saved.enName) {
+      this.db
+        .prepare(
+          `INSERT INTO chatters (chatter_id, name, en_name, alias, chatter_type, avatar_key, raw_json, updated_at)
+           VALUES (?, ?, ?, ?, 'user', '', NULL, ?)
+           ON CONFLICT(chatter_id) DO UPDATE SET
+             name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chatters.name END,
+             en_name = CASE WHEN excluded.en_name != '' THEN excluded.en_name ELSE chatters.en_name END,
+             alias = CASE WHEN excluded.alias != '' THEN excluded.alias ELSE chatters.alias END,
+             updated_at = excluded.updated_at`
+        )
+        .run(saved.userId, saved.name, saved.enName, saved.alias, now)
+    }
+    return this.getCurrentUser()
+  }
+
+  getIdempotencyRecord(key) {
+    const cleanKey = String(key || '').trim()
+    if (!cleanKey) return null
+    const row = this.db
+      .prepare(
+        `SELECT key, action, request_hash AS requestHash, response_json AS responseJson, created_at AS createdAt
+         FROM idempotency_keys
+         WHERE key = ?`
+      )
+      .get(cleanKey)
+    if (!row) return null
+    try {
+      return {
+        key: String(row.key),
+        action: String(row.action || ''),
+        requestHash: String(row.requestHash || ''),
+        response: JSON.parse(String(row.responseJson || '{}')),
+        createdAt: Number(row.createdAt || 0),
+      }
+    } catch {
+      return null
+    }
+  }
+
+  saveIdempotencyRecord({ key, action = '', requestHash = '', response = {} }) {
+    const cleanKey = String(key || '').trim()
+    if (!cleanKey) return false
+    const now = Date.now()
+    const cutoff = now - 7 * 24 * 60 * 60 * 1000
+    this.db.prepare(`DELETE FROM idempotency_keys WHERE created_at < ?`).run(cutoff)
+    this.db
+      .prepare(
+        `INSERT INTO idempotency_keys (key, action, request_hash, response_json, created_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           action = excluded.action,
+           request_hash = excluded.request_hash,
+           response_json = excluded.response_json,
+           created_at = excluded.created_at`
+      )
+      .run(cleanKey, String(action || ''), String(requestHash || ''), JSON.stringify(response || {}), now)
+    return true
+  }
+
+  hydrateMessageRow(row) {
+    if (!row) return row
+    const { mentionsJson, isAtAll, seq, senderType, ...rest } = row
+    let mentions = []
+    if (typeof mentionsJson === 'string' && mentionsJson && mentionsJson !== '[]') {
+      try {
+        const parsed = JSON.parse(mentionsJson)
+        if (Array.isArray(parsed)) {
+          mentions = parsed
+        }
+      } catch {}
+    }
+    return {
+      ...rest,
+      seq: Number(seq || 0),
+      senderType: String(senderType || ''),
+      mentions,
+      isAtAll: Boolean(isAtAll),
     }
   }
 
@@ -675,7 +864,8 @@ export class FmsDatabase {
 
     const updateMsg = this.db.prepare(`
       UPDATE messages
-      SET msg_type = ?, text_content = ?, position = CASE WHEN ? > 0 THEN ? ELSE position END
+      SET msg_type = ?, text_content = ?, mentions_json = ?, is_at_all = ?,
+          position = CASE WHEN ? > 0 THEN ? ELSE position END
       WHERE message_id = ?
     `)
 
@@ -700,8 +890,9 @@ export class FmsDatabase {
         }
         const msgType = normalizeMsgType(raw.type ?? row.msg_type)
         const textContent = extractReadableText(raw, msgType)
+        const { mentions, isAtAll } = extractMentions(raw)
         const pos = Number(raw.position) || 0
-        updateMsg.run(msgType, textContent, pos, pos, row.message_id)
+        updateMsg.run(msgType, textContent, JSON.stringify(mentions), isAtAll ? 1 : 0, pos, pos, row.message_id)
         reparsedMessages++
       }
 
@@ -800,19 +991,23 @@ export class FmsDatabase {
       `SELECT CASE WHEN alias != '' THEN alias WHEN name != '' THEN name ELSE en_name END AS display_name FROM chatters WHERE chatter_id = ?`
     )
     const lookupChatName = this.db.prepare(`SELECT name FROM chats WHERE chat_id = ?`)
+    const lookupMessageSeq = this.db.prepare(`SELECT seq FROM messages WHERE message_id = ?`)
 
     const upsertMessage = this.db.prepare(`
       INSERT INTO messages (
-        message_id, chat_id, sender_id, sender_name, chat_name, msg_type,
-        text_content, root_id, parent_id, thread_id, position, is_recalled,
+        message_id, seq, chat_id, sender_id, sender_name, chat_name, msg_type,
+        text_content, mentions_json, is_at_all, root_id, parent_id, thread_id, position, is_recalled,
         create_time, update_time, ingested_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(message_id) DO UPDATE SET
+        seq = CASE WHEN messages.seq > 0 THEN messages.seq ELSE excluded.seq END,
         sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
         chat_name = CASE WHEN excluded.chat_name != '' THEN excluded.chat_name ELSE messages.chat_name END,
         msg_type = excluded.msg_type,
         text_content = CASE WHEN excluded.text_content != '' THEN excluded.text_content ELSE messages.text_content END,
+        mentions_json = CASE WHEN excluded.mentions_json != '[]' THEN excluded.mentions_json ELSE messages.mentions_json END,
+        is_at_all = MAX(messages.is_at_all, excluded.is_at_all),
         position = CASE WHEN excluded.position > 0 THEN excluded.position ELSE messages.position END,
         is_recalled = excluded.is_recalled,
         update_time = MAX(messages.update_time, excluded.update_time),
@@ -826,6 +1021,9 @@ export class FmsDatabase {
         last_message_time = MAX(COALESCE(chats.last_message_time, 0), excluded.last_message_time),
         updated_at = excluded.updated_at
     `)
+
+    let currentSeq = this.getLatestSeq()
+    let seqAdvanced = false
 
     this.db.exec('BEGIN')
     try {
@@ -853,14 +1051,26 @@ export class FmsDatabase {
             chatName = String(row.name)
           }
         }
+        const existingSeqRow = lookupMessageSeq.get(m.messageId)
+        let assignedSeq = Number(existingSeqRow?.seq || 0)
+        if (assignedSeq <= 0) {
+          currentSeq += 1
+          assignedSeq = currentSeq
+          seqAdvanced = true
+        }
+        const mentionsJson = JSON.stringify(Array.isArray(m.mentions) ? m.mentions : [])
+        const isAtAllInt = m.isAtAll ? 1 : 0
         upsertMessage.run(
           m.messageId,
+          assignedSeq,
           m.chatId,
           m.senderId,
           senderName,
           chatName,
           m.msgType,
           m.textContent,
+          mentionsJson,
+          isAtAllInt,
           m.rootId,
           m.parentId,
           m.threadId,
@@ -876,6 +1086,9 @@ export class FmsDatabase {
           this.pendingOpenMessageIds.delete(m.messageId)
         }
         touchChatLastTime.run(m.chatId, chatName, m.createTime, now)
+      }
+      if (seqAdvanced) {
+        this.setMeta('message_seq', String(currentSeq))
       }
       if (chatters.length > 0) {
         this.db.exec(`
@@ -1012,6 +1225,7 @@ export class FmsDatabase {
       chatters: Number(chatterRow?.count || 0),
       activeTokens: Number(tokenRow?.count || 0),
       excludedRules: Number(excludedRow?.count || 0),
+      latestSeq: this.getLatestSeq(),
       earliestMessageTime: msgRow?.earliestTime ?? null,
       latestMessageTime: msgRow?.latestTime ?? null,
       byType,
@@ -1096,14 +1310,29 @@ export class FmsDatabase {
     msgType = '',
     since = null,
     until = null,
+    sinceSeq = null,
+    untilSeq = null,
     limit = 50,
     offset = 0,
-    order = 'desc',
+    order = '',
     includeRaw = false,
   } = {}) {
     const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 200)
     const safeOffset = Math.max(Number(offset) || 0, 0)
-    const sortDir = String(order).toLowerCase() === 'asc' ? 'ASC' : 'DESC'
+    const hasSinceSeq = sinceSeq !== null && sinceSeq !== undefined && sinceSeq !== ''
+    const hasUntilSeq = untilSeq !== null && untilSeq !== undefined && untilSeq !== ''
+    const rawOrder = String(order || '')
+      .trim()
+      .toLowerCase()
+    const effectiveOrder = rawOrder || (hasSinceSeq ? 'seq_asc' : 'desc')
+    let orderByClause = 'm.create_time DESC, m.seq DESC'
+    if (effectiveOrder === 'seq_asc') {
+      orderByClause = 'm.seq ASC'
+    } else if (effectiveOrder === 'seq_desc') {
+      orderByClause = 'm.seq DESC'
+    } else if (effectiveOrder === 'asc') {
+      orderByClause = 'm.create_time ASC, m.seq ASC'
+    }
 
     const conds = []
     const params = []
@@ -1134,17 +1363,35 @@ export class FmsDatabase {
         params.push(val < 1e12 ? val * 1000 : val)
       }
     }
+    if (hasSinceSeq) {
+      const val = Math.trunc(Number(sinceSeq))
+      if (Number.isFinite(val)) {
+        conds.push('m.seq > ?')
+        params.push(val)
+      }
+    }
+    if (hasUntilSeq) {
+      const val = Math.trunc(Number(untilSeq))
+      if (Number.isFinite(val)) {
+        conds.push('m.seq <= ?')
+        params.push(val)
+      }
+    }
 
     const selectCols = `
       m.message_id AS messageId,
+      m.seq AS seq,
       m.open_message_id AS openMessageId,
       m.chat_id AS chatId,
       COALESCE(c.open_chat_id, '') AS openChatId,
       COALESCE(NULLIF(m.chat_name, ''), c.name, '') AS chatName,
       m.sender_id AS senderId,
       COALESCE(NULLIF(m.sender_name, ''), NULLIF(ch.alias, ''), ch.name, '') AS senderName,
+      COALESCE(ch.chatter_type, '') AS senderType,
       m.msg_type AS msgType,
       m.text_content AS textContent,
+      m.mentions_json AS mentionsJson,
+      m.is_at_all AS isAtAll,
       m.root_id AS rootId,
       m.parent_id AS parentId,
       m.thread_id AS threadId,
@@ -1181,7 +1428,7 @@ export class FmsDatabase {
         ${joins}
         ${ftsJoin}
         ${where}
-        ORDER BY m.create_time ${sortDir}
+        ORDER BY ${orderByClause}
       `)
 
       const matched = []
@@ -1223,7 +1470,7 @@ export class FmsDatabase {
         `SELECT ${selectCols}
          ${joins}
          ${where}
-         ORDER BY m.create_time ${sortDir}
+         ORDER BY ${orderByClause}
          LIMIT ? OFFSET ?`
       )
       .all(...params, safeLimit, safeOffset)
@@ -1232,10 +1479,13 @@ export class FmsDatabase {
   }
 
   attachRawIfNeeded(rows, includeRaw) {
-    if (!includeRaw || !rows || rows.length === 0) {
-      return rows
+    if (!rows || rows.length === 0) {
+      return []
     }
-    return rows.map((r) => ({ ...r, rawJson: this.getRawJson(r.messageId) }))
+    return rows.map((r) => {
+      const hydrated = this.hydrateMessageRow(r)
+      return includeRaw ? { ...hydrated, rawJson: this.getRawJson(hydrated.messageId) } : hydrated
+    })
   }
 
   getMessageById(messageId, includeRaw = true) {
@@ -1244,14 +1494,18 @@ export class FmsDatabase {
         .prepare(
           `SELECT
              m.message_id AS messageId,
+             m.seq AS seq,
              m.open_message_id AS openMessageId,
              m.chat_id AS chatId,
              COALESCE(c.open_chat_id, '') AS openChatId,
              COALESCE(NULLIF(m.chat_name, ''), c.name, '') AS chatName,
              m.sender_id AS senderId,
              COALESCE(NULLIF(m.sender_name, ''), NULLIF(ch.alias, ''), ch.name, '') AS senderName,
+             COALESCE(ch.chatter_type, '') AS senderType,
              m.msg_type AS msgType,
              m.text_content AS textContent,
+             m.mentions_json AS mentionsJson,
+             m.is_at_all AS isAtAll,
              m.root_id AS rootId,
              m.parent_id AS parentId,
              m.thread_id AS threadId,
@@ -1271,10 +1525,11 @@ export class FmsDatabase {
         .get(String(messageId)) || null
 
     if (!row) return null
+    const hydrated = this.hydrateMessageRow(row)
     if (includeRaw) {
-      row.rawJson = this.getRawJson(row.messageId)
+      hydrated.rawJson = this.getRawJson(hydrated.messageId)
     }
-    return row
+    return hydrated
   }
 
   getMessageContext(messageId, before = 5, after = 5) {
@@ -1287,9 +1542,11 @@ export class FmsDatabase {
 
     const prev = this.db
       .prepare(
-        `SELECT m.message_id AS messageId, m.chat_id AS chatId, m.sender_id AS senderId,
+        `SELECT m.message_id AS messageId, m.seq AS seq, m.chat_id AS chatId, m.sender_id AS senderId,
                 COALESCE(NULLIF(m.sender_name, ''), NULLIF(ch.alias, ''), ch.name, '') AS senderName,
-                m.msg_type AS msgType, m.text_content AS textContent, m.create_time AS createTime
+                COALESCE(ch.chatter_type, '') AS senderType,
+                m.msg_type AS msgType, m.text_content AS textContent,
+                m.mentions_json AS mentionsJson, m.is_at_all AS isAtAll, m.create_time AS createTime
          FROM messages m
          LEFT JOIN chatters ch ON ch.chatter_id = m.sender_id
          WHERE m.chat_id = ? AND m.create_time < ?
@@ -1298,12 +1555,15 @@ export class FmsDatabase {
       )
       .all(anchor.chatId, anchor.createTime, safeBefore)
       .reverse()
+      .map((r) => this.hydrateMessageRow(r))
 
     const next = this.db
       .prepare(
-        `SELECT m.message_id AS messageId, m.chat_id AS chatId, m.sender_id AS senderId,
+        `SELECT m.message_id AS messageId, m.seq AS seq, m.chat_id AS chatId, m.sender_id AS senderId,
                 COALESCE(NULLIF(m.sender_name, ''), NULLIF(ch.alias, ''), ch.name, '') AS senderName,
-                m.msg_type AS msgType, m.text_content AS textContent, m.create_time AS createTime
+                COALESCE(ch.chatter_type, '') AS senderType,
+                m.msg_type AS msgType, m.text_content AS textContent,
+                m.mentions_json AS mentionsJson, m.is_at_all AS isAtAll, m.create_time AS createTime
          FROM messages m
          LEFT JOIN chatters ch ON ch.chatter_id = m.sender_id
          WHERE m.chat_id = ? AND m.create_time > ?
@@ -1311,6 +1571,7 @@ export class FmsDatabase {
          LIMIT ?`
       )
       .all(anchor.chatId, anchor.createTime, safeAfter)
+      .map((r) => this.hydrateMessageRow(r))
 
     return { anchor, before: prev, after: next }
   }

@@ -1440,6 +1440,97 @@ describe('Feishu Message Server (FMS)', () => {
     }
   })
 
+  it('migrates a legacy v0.4.0 SQLite database cleanly without failing on missing seq/chat_mode/scope columns', async () => {
+    const fs = await import('node:fs')
+    const os = await import('node:os')
+    const path = await import('node:path')
+    const { DatabaseSync } = await import('node:sqlite')
+    const { FmsDatabase } = await import('./db.mjs')
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fms-legacy-mig-'))
+    const dbFile = path.join(tmpDir, 'fms.db')
+    try {
+      // Seed exact v0.4.0 schema (no seq, open_chat_id, chat_mode, open_message_id, mentions_json, is_at_all, scope)
+      const legacy = new DatabaseSync(dbFile)
+      legacy.exec(`
+        CREATE TABLE fms_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE chats (
+          chat_id TEXT PRIMARY KEY,
+          name TEXT NOT NULL DEFAULT '',
+          chat_type TEXT NOT NULL DEFAULT 'group',
+          is_p2p INTEGER NOT NULL DEFAULT 0,
+          chatter_count INTEGER NOT NULL DEFAULT 0,
+          last_message_time INTEGER,
+          raw_json TEXT,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE chatters (
+          chatter_id TEXT PRIMARY KEY,
+          name TEXT NOT NULL DEFAULT '',
+          en_name TEXT NOT NULL DEFAULT '',
+          alias TEXT NOT NULL DEFAULT '',
+          chatter_type TEXT NOT NULL DEFAULT 'user',
+          avatar_key TEXT NOT NULL DEFAULT '',
+          raw_json TEXT,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE messages (
+          message_id TEXT PRIMARY KEY,
+          chat_id TEXT NOT NULL,
+          sender_id TEXT NOT NULL DEFAULT '',
+          sender_name TEXT NOT NULL DEFAULT '',
+          chat_name TEXT NOT NULL DEFAULT '',
+          msg_type TEXT NOT NULL DEFAULT 'UNKNOWN',
+          text_content TEXT NOT NULL DEFAULT '',
+          root_id TEXT NOT NULL DEFAULT '',
+          parent_id TEXT NOT NULL DEFAULT '',
+          thread_id TEXT NOT NULL DEFAULT '',
+          position INTEGER NOT NULL DEFAULT 0,
+          is_recalled INTEGER NOT NULL DEFAULT 0,
+          create_time INTEGER NOT NULL,
+          update_time INTEGER NOT NULL,
+          ingested_at INTEGER NOT NULL
+        );
+        CREATE TABLE excluded_chats (
+          rule_key TEXT PRIMARY KEY,
+          match_type TEXT NOT NULL,
+          match_value TEXT NOT NULL,
+          chat_name TEXT NOT NULL DEFAULT '',
+          created_at INTEGER NOT NULL
+        );
+        CREATE TABLE access_tokens (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          token_hash TEXT NOT NULL UNIQUE,
+          token_prefix TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          last_used_at INTEGER,
+          revoked_at INTEGER
+        );
+        INSERT INTO chats VALUES ('c_topic', 'mikugrouptest22', '2', 0, 2, 1765000000000, '{"id":"c_topic","chatMode":3}', 1765000000000);
+        INSERT INTO messages VALUES ('m_old_1', 'c_topic', 'u1', '关镇', 'mikugrouptest22', 'POST', '旧消息1', '', '', 'm_old_1', 1, 0, 1765000001000, 1765000001000, 1765000001000);
+        INSERT INTO messages VALUES ('m_old_2', 'c_topic', 'u1', '关镇', 'mikugrouptest22', 'POST', '旧消息2', '', '', 'm_old_2', 2, 0, 1765000002000, 1765000002000, 1765000002000);
+      `)
+      legacy.close()
+
+      const upgraded = new FmsDatabase(dbFile, { seedDefaultExclusions: false })
+      try {
+        assert.equal(upgraded.getLatestSeq(), 2)
+        const chats = upgraded.listChats()
+        assert.equal(chats[0].chatMode, 3)
+        assert.equal(chats[0].isTopicGroup, true)
+        const msgs = upgraded.queryMessages({ sinceSeq: 0 })
+        assert.equal(msgs.length, 2)
+        assert.equal(msgs[0].seq, 1)
+        assert.equal(msgs[1].seq, 2)
+      } finally {
+        upgraded.close()
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
   it('revokes Access Token and immediately denies further access', async () => {
     const delRes = await fetch(`${baseUrl}/api/tokens/${accessTokenId}`, {
       method: 'DELETE',

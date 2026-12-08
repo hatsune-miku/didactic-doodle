@@ -74,7 +74,7 @@ mockIPC(
     const args = payload as Record<string, unknown>
     switch (command) {
       case 'plugin:app|version':
-        return '1.3.4'
+        return '1.3.5'
       case 'plugin:window|set_title':
         return
       case 'get_lark_base_path':

@@ -148,7 +148,6 @@ export class FmsDatabase {
       CREATE INDEX IF NOT EXISTS idx_messages_chat_time ON messages(chat_id, create_time DESC);
       CREATE INDEX IF NOT EXISTS idx_messages_sender_time ON messages(sender_id, create_time DESC);
       CREATE INDEX IF NOT EXISTS idx_messages_create_time ON messages(create_time DESC);
-      CREATE INDEX IF NOT EXISTS idx_messages_seq ON messages(seq);
 
       CREATE TABLE IF NOT EXISTS excluded_chats (
         rule_key TEXT PRIMARY KEY,

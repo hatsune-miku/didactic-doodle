@@ -1,6 +1,6 @@
 id: feishu-message-server
 name: Feishu Message Server (FMS)
-description: 实时采集飞书消息至本地 SQLite，支持按群拉取更早历史与补全联系人，对外提供带 Access Token 鉴权的 REST 与 MCP 接口
+description: 实时采集飞书消息至本地 SQLite，支持按群回填历史、用户身份邀请应用机器人进群与发送消息卡片，对外提供带鉴权的 REST 与 MCP 接口
 author: wal
 service:
   command: node
@@ -33,9 +33,14 @@ asarPatches:
           const ENDPOINT = `${BASE_URL}/ingest`
           const CMD_GET_CHAT_MESSAGES = '1020|im.v1.GetChatMessagesRequest|im.v1.GetChatMessagesResponse|1|GET_CHAT_MESSAGES'
           const CMD_MGET_CHATTERS = '3|contact.v1.MGetChattersRequest|contact.v1.MGetChattersResponse|1|MGET_CHATTERS'
+          const CMD_GET_BOTS = '2038|contact.v1.GetBotsRequest|contact.v1.GetBotsResponse|1|GET_BOTS'
+          const CMD_ADD_CHAT_CHATTERS = '2013|im.v1.AddChatChattersRequest|im.v1.AddChatChattersResponse|1|ADD_CHAT_CHATTERS'
+          const CMD_CARD_JSON_TO_PB = '7004|openplatform.v1.CardJsonToPBRequest|openplatform.v1.CardJsonToPBResponse|1|CARD_JSON_TO_PB'
+          const CMD_SEND_PREVIEW_CARD = '7005|openplatform.v1.SendPreviewCardRequest|openplatform.v1.SendPreviewCardResponse|1|SEND_PREVIEW_CARD'
           const DB_NAME = 'wal_fms_offline_queue'
           const STORE_NAME = 'pending'
           const MAX_QUEUE = 3000
+          let excludedChatIds = new Set()
 
           const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
@@ -152,12 +157,34 @@ asarPatches:
           const handlePushEvent = (evt) => {
             const entity = evt?.data?.entity
             if (!entity || (!entity.messages && !entity.chats && !entity.chatters && !entity.chatChatters)) return
+            const rawMsgs = entity.messages || {}
+            const rawChats = entity.chats || {}
+            const filteredMsgs = {}
+            const filteredChats = {}
+            for (const [k, m] of Object.entries(rawMsgs)) {
+              const cid = String(m?.chatId || m?.channel?.id || '')
+              if (cid && excludedChatIds.has(cid)) continue
+              filteredMsgs[k] = m
+            }
+            for (const [k, c] of Object.entries(rawChats)) {
+              const cid = String(c?.id || c?.chatId || k || '')
+              if (cid && excludedChatIds.has(cid)) continue
+              filteredChats[k] = c
+            }
+            if (
+              Object.keys(filteredMsgs).length === 0 &&
+              Object.keys(filteredChats).length === 0 &&
+              Object.keys(entity.chatters || {}).length === 0 &&
+              Object.keys(entity.chatChatters || {}).length === 0
+            ) {
+              return
+            }
             const payload = {
               contextId: evt.contextId || '',
               cmdValue: evt.cmdValue || 5065,
               entity: {
-                messages: entity.messages || {},
-                chats: entity.chats || {},
+                messages: filteredMsgs,
+                chats: filteredChats,
                 chatters: entity.chatters || {},
                 chatChatters: entity.chatChatters || {},
               },
@@ -167,6 +194,20 @@ asarPatches:
               .catch(() => enqueueOffline(payload))
           }
 
+          function formatSdkError(err) {
+            if (!err) return 'Unknown SDK error'
+            if (typeof err === 'string') return err
+            const code = err.code ?? err.errorCode
+            const msg = err.displayMessage || err.debugMessage || err.message || ''
+            if (code !== undefined && msg) return `[${code}] ${msg}`
+            if (msg) return String(msg)
+            try {
+              return JSON.stringify(err)
+            } catch {
+              return String(err)
+            }
+          }
+
           const callSdk = async (cmd, payload) => {
             const fn = globalThis.LarkAPI?.transport?.callSdkApi
             if (typeof fn !== 'function') {
@@ -174,6 +215,127 @@ asarPatches:
             }
             const res = await fn(cmd, payload, {})
             return res?.data ?? res ?? {}
+          }
+
+          const runListBotsTask = async (task) => {
+            const offset = Math.max(Number(task.params?.offset) || 0, 0)
+            const count = Math.min(Math.max(Number(task.params?.count) || 20, 1), 50)
+            await reportTask(task.id, { status: 'running' })
+            const data = await callSdk(CMD_GET_BOTS, { offset, count })
+            const chatterMap = data?.entity?.chatters || data?.chatters || {}
+            const bots = []
+            const seen = new Set()
+            const idOrder = Array.isArray(data?.chatterIds)
+              ? data.chatterIds
+              : Array.isArray(data?.botIds)
+                ? data.botIds
+                : Object.keys(chatterMap)
+            for (const rawId of idOrder) {
+              const id = String(rawId || '')
+              if (!id || seen.has(id)) continue
+              seen.add(id)
+              const c = chatterMap[id] || {}
+              bots.push({
+                botId: id,
+                name: c.name || c.localizedName || c.enName || id,
+                enName: c.enName || '',
+                description: c.description || '',
+                avatarKey: c.avatarKey || '',
+              })
+            }
+            if (bots.length === 0 && Array.isArray(data?.bots)) {
+              for (const b of data.bots) {
+                const id = String(b?.id || b?.botId || b?.chatterId || '')
+                if (!id || seen.has(id)) continue
+                seen.add(id)
+                bots.push({
+                  botId: id,
+                  name: b?.name || b?.localizedName || id,
+                  enName: b?.enName || '',
+                  description: b?.description || '',
+                  avatarKey: b?.avatarKey || '',
+                })
+              }
+            }
+            if (Object.keys(chatterMap).length > 0) {
+              try {
+                await postEvents([{ cmdValue: 2038, entity: { chatters: chatterMap } }])
+              } catch {}
+            }
+            await reportTask(task.id, {
+              status: 'done',
+              result: {
+                bots,
+                offset,
+                count,
+                hasMore: Boolean(data?.hasMore),
+              },
+            })
+          }
+
+          const runInviteBotTask = async (task) => {
+            const chatId = String(task.params?.chatId || '')
+            const botIds = Array.isArray(task.params?.botIds) ? task.params.botIds.map((x) => String(x)).filter(Boolean) : []
+            await reportTask(task.id, { status: 'running' })
+            const data = await callSdk(CMD_ADD_CHAT_CHATTERS, {
+              chatId,
+              chatterIds: botIds,
+              type: 1, // INVITATION
+            })
+            await reportTask(task.id, {
+              status: 'done',
+              result: {
+                chatId,
+                botIds,
+                chat: data?.chat ? { id: String(data.chat.id || chatId), name: data.chat.name || '' } : undefined,
+              },
+            })
+          }
+
+          const runSendCardTask = async (task) => {
+            const chatId = String(task.params?.chatId || '')
+            const appId = String(task.params?.appId || '')
+            const jsonStr = String(task.params?.cardJson || '')
+            const dryRun = Boolean(task.params?.dryRun)
+            await reportTask(task.id, { status: 'running' })
+            const pbRes = await callSdk(CMD_CARD_JSON_TO_PB, {
+              jsonStr,
+              appId,
+              chatId,
+            })
+            if (pbRes?.status !== 0 || !pbRes?.cardKey) {
+              throw new Error(
+                `CARD_JSON_TO_PB failed (status=${pbRes?.status ?? 'unknown'}): check card JSON schema and appId permission`
+              )
+            }
+            if (dryRun) {
+              await reportTask(task.id, {
+                status: 'done',
+                result: {
+                  dryRun: true,
+                  chatId,
+                  appId,
+                  cardKey: pbRes.cardKey,
+                  cardVersion: pbRes?.cardContent?.cardVersion ?? null,
+                },
+              })
+              return
+            }
+            const sendRes = await callSdk(CMD_SEND_PREVIEW_CARD, {
+              cardKey: pbRes.cardKey,
+              chatIds: [chatId],
+              version: 2,
+            })
+            await reportTask(task.id, {
+              status: 'done',
+              result: {
+                dryRun: false,
+                chatId,
+                appId,
+                cardKey: pbRes.cardKey,
+                sendCardInfos: sendRes?.sendCardInfos ?? sendRes ?? null,
+              },
+            })
           }
 
           const syncChattersBatch = async (chatterIds) => {
@@ -303,6 +465,9 @@ asarPatches:
               })
               if (!res.ok) return
               const data = await res.json().catch(() => ({}))
+              if (Array.isArray(data?.excludedChatIds)) {
+                excludedChatIds = new Set(data.excludedChatIds.map((x) => String(x)))
+              }
               const list = Array.isArray(data?.tasks) ? data.tasks : []
               for (const task of list) {
                 try {
@@ -312,11 +477,17 @@ asarPatches:
                     await reportTask(task.id, { status: 'running' })
                     const count = await syncChattersBatch(task.params?.chatterIds || [])
                     await reportTask(task.id, { status: 'done', fetchedChatters: count })
+                  } else if (task.type === 'list_bots') {
+                    await runListBotsTask(task)
+                  } else if (task.type === 'invite_bot') {
+                    await runInviteBotTask(task)
+                  } else if (task.type === 'send_card') {
+                    await runSendCardTask(task)
                   } else {
                     await reportTask(task.id, { status: 'error', error: `Unsupported task: ${task.type}` })
                   }
                 } catch (err) {
-                  await reportTask(task.id, { status: 'error', error: String(err?.message || err) })
+                  await reportTask(task.id, { status: 'error', error: formatSdkError(err) })
                 }
               }
             } catch {
@@ -335,7 +506,7 @@ asarPatches:
               )
             } catch {}
             setInterval(flushOffline, 10000)
-            setInterval(pollBridgeTasks, 3000)
+            setInterval(pollBridgeTasks, 1500)
             flushOffline()
             pollBridgeTasks()
           }

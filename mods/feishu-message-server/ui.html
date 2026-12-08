@@ -839,9 +839,13 @@
                 <input
                   id="msgSearch"
                   type="text"
-                  placeholder="搜索消息正文、发送人或会话"
+                  placeholder="搜索消息正文、发送人或会话（支持勾选正则）"
                   aria-label="搜索消息"
                 />
+                <label class="toggle-label" title="使用正则表达式搜索正文（自动走 FTS5 trigram 粗筛）">
+                  <input id="msgRegexMode" type="checkbox" />
+                  正则
+                </label>
                 <select id="msgTypeFilter" aria-label="消息类型">
                   <option value="">全部类型</option>
                 </select>
@@ -857,6 +861,7 @@
                   <option value="150">更早 150 条</option>
                 </select>
                 <button type="button" id="backfillBtn" class="btn-small btn-primary">拉取更早消息</button>
+                <button type="button" id="excludeChatBtn" class="btn-small btn-ghost">屏蔽并清理此群</button>
                 <span id="backfillHint" class="topbar-stats"></span>
               </div>
               <div id="activeFilterChips" class="filter-chips" hidden></div>
@@ -899,6 +904,16 @@
             </div>
             <div id="typeTableWrap"></div>
           </div>
+          <div class="card">
+            <div class="detail-head" style="margin-bottom: 10px">
+              <h2 class="detail-title">已排除的噪音群规则</h2>
+            </div>
+            <div class="filter-row" style="margin-bottom: 10px">
+              <input id="newExcludeName" type="text" placeholder="输入精确群名（如：工单通知群）" aria-label="新增排除群名" />
+              <button type="button" id="addExcludeBtn" class="btn-small">添加排除并清理历史</button>
+            </div>
+            <div id="exclusionsWrap"></div>
+          </div>
         </div>
       </section>
     </div>
@@ -921,8 +936,10 @@
         messagesOffset: 0,
         messagesHasMore: false,
         msgSearch: '',
+        msgRegexMode: false,
         msgType: '',
         msgOrder: 'desc',
+        exclusions: [],
         senderId: '',
         senderLabel: '',
         selectedMessageId: '',
@@ -967,6 +984,13 @@
           d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()
         if (sameDay) return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
         return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+      }
+
+      function formatBytes(bytes) {
+        if (!Number.isFinite(bytes) || bytes < 0) return '-'
+        if (bytes < 1024) return `${bytes} B`
+        if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+        return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
       }
 
       function formatUptime(sec) {
@@ -1060,7 +1084,10 @@
           panel.classList.toggle('active', panel.id === `tab-${tab}`)
         }
         if (tab === 'chatters') loadChatters(true)
-        if (tab === 'overview') renderOverview()
+        if (tab === 'overview') {
+          renderOverview()
+          loadExclusions().catch(() => {})
+        }
       }
 
       async function loadStats() {
@@ -1230,7 +1257,10 @@
         if (state.selectedChatId) params.set('chatId', state.selectedChatId)
         if (state.senderId) params.set('senderId', state.senderId)
         if (state.msgType) params.set('type', state.msgType)
-        if (state.msgSearch.trim()) params.set('q', state.msgSearch.trim())
+        if (state.msgSearch.trim()) {
+          if (state.msgRegexMode) params.set('regex', state.msgSearch.trim())
+          else params.set('q', state.msgSearch.trim())
+        }
 
         const data = await apiFetch(`/api/messages?${params.toString()}`)
         const batch = data.messages || []
@@ -1479,6 +1509,70 @@
         </table>${more}`
       }
 
+      async function loadExclusions() {
+        const data = await apiFetch('/api/exclusions')
+        state.exclusions = data.exclusions || []
+        renderExclusions()
+      }
+
+      function renderExclusions() {
+        const wrap = $('exclusionsWrap')
+        if (!wrap) return
+        if (state.exclusions.length === 0) {
+          wrap.innerHTML = '<div class="empty-state">暂无排除规则</div>'
+          return
+        }
+        wrap.innerHTML = `<table class="data-table">
+          <thead>
+            <tr>
+              <th>类型</th>
+              <th>匹配值</th>
+              <th>群名称</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${state.exclusions
+              .map(
+                (ex) => `<tr>
+                  <td><span class="badge">${ex.matchType === 'id' ? '按群 ID' : '按群名'}</span></td>
+                  <td class="mono copyable">${esc(ex.matchValue)}</td>
+                  <td>${esc(ex.chatName || '-')}</td>
+                  <td><button type="button" class="btn-small btn-ghost" data-del-exclude="${esc(ex.ruleKey)}">移除</button></td>
+                </tr>`
+              )
+              .join('')}
+          </tbody>
+        </table>`
+      }
+
+      async function excludeCurrentChat() {
+        if (!state.selectedChatId) return
+        const chat = state.chats.find((c) => c.chatId === state.selectedChatId)
+        const label = chat?.name || state.selectedChatId
+        if (!confirm(`确定屏蔽「${label}」并删除该群在本地库中的历史消息？`)) return
+        try {
+          const res = await apiFetch('/api/exclusions', {
+            method: 'POST',
+            body: JSON.stringify({
+              matchType: 'id',
+              matchValue: state.selectedChatId,
+              chatName: chat?.name || '',
+              purge: true,
+            }),
+          })
+          showToast(`已屏蔽并清理 ${res.purgedMessages || 0} 条消息`)
+          state.selectedChatId = ''
+          state.selectedMessageId = ''
+          state.selectedMessageDetail = null
+          renderMessageDetail()
+          await refreshAll()
+          await loadExclusions().catch(() => {})
+        } catch (err) {
+          showToast(`屏蔽失败: ${err.message}`)
+        }
+      }
+
       function renderOverview() {
         const s = state.stats
         if (!s) return
@@ -1486,7 +1580,9 @@
           ['已采集消息', String(s.messages)],
           ['会话数', String(s.chats)],
           ['联系人数', String(s.chatters)],
-          ['有效 Access Token', String(s.activeTokens)],
+          ['热库体积 (fms.db)', formatBytes(s.hotDbBytes), true],
+          ['冷库体积 (fms_raw.db)', formatBytes(s.coldDbBytes), true],
+          ['已排除规则', String(s.excludedRules ?? 0)],
           ['最早消息时间', formatTime(s.earliestMessageTime), true],
           ['最新消息时间', formatTime(s.latestMessageTime), true],
           ['服务运行时长', formatUptime(state.health?.uptimeSec), true],
@@ -1602,7 +1698,40 @@
 
       $('refreshBtn').addEventListener('click', () => refreshAll())
       $('backfillBtn').addEventListener('click', () => triggerBackfillChat())
+      $('excludeChatBtn').addEventListener('click', () => excludeCurrentChat())
       $('syncChattersBtn').addEventListener('click', () => triggerSyncChatters())
+      $('msgRegexMode').addEventListener('change', (e) => {
+        state.msgRegexMode = e.target.checked
+        if (state.msgSearch.trim()) {
+          loadMessages(true).catch((err) => showToast(err.message))
+        }
+      })
+      $('addExcludeBtn').addEventListener('click', async () => {
+        const name = $('newExcludeName').value.trim()
+        if (!name) return
+        try {
+          const res = await apiFetch('/api/exclusions', {
+            method: 'POST',
+            body: JSON.stringify({ matchType: 'name', matchValue: name, chatName: name, purge: true }),
+          })
+          $('newExcludeName').value = ''
+          showToast(`已添加排除规则，清理 ${res.purgedMessages || 0} 条历史消息`)
+          await Promise.all([refreshAll(), loadExclusions()])
+        } catch (err) {
+          showToast(`添加失败: ${err.message}`)
+        }
+      })
+      $('exclusionsWrap').addEventListener('click', async (e) => {
+        const btn = e.target.closest('button[data-del-exclude]')
+        if (!btn) return
+        try {
+          await apiFetch(`/api/exclusions/${encodeURIComponent(btn.dataset.delExclude)}`, { method: 'DELETE' })
+          showToast('已移除排除规则')
+          await Promise.all([loadStats(), loadExclusions()])
+        } catch (err) {
+          showToast(`移除失败: ${err.message}`)
+        }
+      })
 
       $('logoutBtn').addEventListener('click', () => {
         localStorage.removeItem(TOKEN_KEY)
@@ -1645,7 +1774,7 @@
         'input',
         debounce((e) => {
           state.msgSearch = e.target.value
-          loadMessages(true).catch(() => {})
+          loadMessages(true).catch((err) => showToast(err.message))
         })
       )
 
@@ -1665,8 +1794,10 @@
         state.senderLabel = ''
         state.msgType = ''
         state.msgSearch = ''
+        state.msgRegexMode = false
         state.msgOrder = 'desc'
         $('msgSearch').value = ''
+        $('msgRegexMode').checked = false
         $('msgTypeFilter').value = ''
         $('msgOrder').value = 'desc'
         renderChatList()

@@ -32,10 +32,25 @@ try {
     console.log(JSON.stringify(db.getStats(), null, 2))
   } else if (cmd === 'reparse') {
     console.log(JSON.stringify(db.reparseAll(), null, 2))
+  } else if (cmd === 'exclude' && sub === 'list') {
+    console.log(JSON.stringify(db.listExclusions(), null, 2))
+  } else if (cmd === 'exclude' && sub === 'add-name' && arg) {
+    console.log(JSON.stringify(db.addExclusion({ matchType: 'name', matchValue: arg, chatName: arg, purge: true }), null, 2))
+  } else if (cmd === 'exclude' && sub === 'add-id' && arg) {
+    console.log(JSON.stringify(db.addExclusion({ matchType: 'id', matchValue: arg, purge: true }), null, 2))
+  } else if (cmd === 'exclude' && sub === 'remove' && arg) {
+    console.log(JSON.stringify({ ok: db.removeExclusion(arg) }))
+  } else if (cmd === 'purge-chat' && sub) {
+    console.log(JSON.stringify(db.purgeChat(sub), null, 2))
   } else {
     console.log(`Usage:
   node cli.mjs stats
   node cli.mjs reparse
+  node cli.mjs exclude list
+  node cli.mjs exclude add-name <chatName>
+  node cli.mjs exclude add-id <chatId>
+  node cli.mjs exclude remove <ruleKey>
+  node cli.mjs purge-chat <chatId>
   node cli.mjs token create [name]
   node cli.mjs token list
   node cli.mjs token revoke <id>

@@ -1,0 +1,102 @@
+# 04 — FMS 本地存储、四层安全边界、限流与 MCP 上下文收敛
+
+本篇总结 FMS 本地服务端的数据持久化模型、纵深安全防护设计、频率限制机制，以及为什么面向个人工作台的 MCP 协议与面向人工排障的 REST 接口采用截然不同的数据收敛策略。
+
+对应核心实现：
+- [mods/feishu-message-server/db.mjs](../../mods/feishu-message-server/db.mjs)
+- [mods/feishu-message-server/server.mjs](../../mods/feishu-message-server/server.mjs)
+- [mods/feishu-message-server/mcp.mjs](../../mods/feishu-message-server/mcp.mjs)
+- [mods/feishu-message-server/ui.html](../../mods/feishu-message-server/ui.html)
+
+---
+
+## 1. 零外部依赖的本地持久化模型
+
+### 1.1 运行时选型：`node:sqlite` + WAL 模式
+
+FMS 直接使用 Node.js 22.5+ 内置的 `node:sqlite`（`DatabaseSync`），零原生插件编译、零 `node_modules` 依赖，便于随 Mod 目录直接分发。
+
+数据库采用**冷热分离双 SQLite** 存放在 `<WAL_SERVICE_DATA_DIR>/`（`fms.db` 热库 + `fms_raw.db` 冷库），开启：
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+```
+
+- **热库 `fms.db`**：剥离大体积 `raw_json`，提升 `position` 为独立列，并挂载多列 External Content `FTS5 trigram` 倒排索引（`text_content`、`sender_name`、`chat_name`），配合 [regex-index.mjs](../../mods/feishu-message-server/regex-index.mjs) 的必含字面量析取提取，保证正则检索 **100% 召回率**且在十万级消息下仍保持毫秒级响应。
+- **冷库 `fms_raw.db`**：以 `zstd` 压缩 BLOB 归档原始 `raw_json`，仅在按 `messageId` 查看详情或解析器版本升级时按需透明解压。
+- **噪音群两级排除**：默认在 `/ingest` 与飞书注入端双向丢弃高频噪音群（`工单-TASK通知`、`机器人测试`、`邮箱助手`），支持通过 `/api/exclusions` 动态维护并自动锁定 `chat_id`。
+
+### 1.2 关系表设计与幂等语义
+
+| 表名 | 主键 | 核心职责 |
+| :--- | :--- | :--- |
+| `chats` | `chat_id` | 会话元数据（群名、私聊标记 `is_p2p`、`last_message_time`、`raw_json`） |
+| `chatters` | `chatter_id` | 联系人与机器人（`name`、`en_name`、`alias`、`chatter_type`、`raw_json`） |
+| `messages` | `message_id` | 规范化消息（`chat_id`、`sender_id`、`sender_name`、`chat_name`、`msg_type`、`text_content`、`root_id`/`parent_id`/`thread_id`、`is_recalled`、`create_time`/`update_time`、`raw_json`） |
+| `access_tokens` | `id` | 对外只读令牌元数据（仅存 `SHA-256(token)` 的 `token_hash`、前缀 `token_prefix`、`created_at`、`last_used_at`、`revoked_at`） |
+| `fms_meta` | `key` | 内部元数据（如 `parser_version`，用于解析器升级自动重解析） |
+
+关键查询与写入设计：
+- **三组复合索引**：`(chat_id, create_time DESC)`、`(sender_id, create_time DESC)`、`(create_time DESC)`，支撑按群翻页、按人筛选和全局检索。
+- **非破坏性 Upsert**：所有实体写入均采用 `ON CONFLICT DO UPDATE`，配合 `CASE WHEN excluded.xxx != ''` 与 `COALESCE(excluded.raw_json, old.raw_json)`，确保后续信息更稀疏的推送不会覆盖已有的完整姓名或 `raw_json`。
+- **引用回复自联表**：查询消息时通过 `LEFT JOIN messages pm ON pm.message_id = m.parent_id` 与发送人联表，一次查出 `parentSenderName`、`parentMsgType`、`parentTextContent`，直接还原「回复某人的某条消息/图片」语义。
+
+---
+
+## 2. 四层纵深安全边界（Threat Model）
+
+本地消息库包含个人全部工作沟通，面临三类典型本地威胁：**局域网/公网探测**、**浏览器恶意网页跨站读取 localhost**、**外部 Agent 或失控脚本越权/刷爆接口**。FMS 采用四层隔离进行纵深防御：
+
+### 第 1 层：网络回环隔离
+- HTTP 服务强制绑定 `host = '127.0.0.1'`，绝不监听 `0.0.0.0`，从传输层阻断局域网与外部主机直连。
+
+### 第 2 层：Origin 与 CORS 严格分流
+- 仅飞书内部通道 `/ingest` 与 `/bridge/*` 对 `file://`、`native-resource://`（及无 Origin）返回 CORS 头；
+- 高权限管理接口 `/api/tokens` 与全部对外查询接口 `/api/*`、`/mcp` **一律不返回 CORS 头**，阻止浏览器中打开的第三方网页跨域读取本地响应。
+
+### 第 3 层：三权分立令牌体系
+
+| 令牌 | 持有方 | 权限范围 | 存储与校验方式 |
+| :--- | :--- | :--- | :--- |
+| **`X-FMS-Ingest-Token`** | 仅飞书注入脚本 | 写 `/ingest`、轮询 `/bridge/tasks`、回报进度 | WAL 启动时生成，经环境变量注入；`crypto.timingSafeEqual` 常量时间比对 |
+| **`X-FMS-Admin-Token`** | 仅 WAL Rust 端 | `GET/POST/DELETE /api/tokens` | 同上，仅由 WAL 原生回环代理携带，不暴露给任何浏览器 |
+| **Access Token (`fms_<48 hex>`)** | WebUI / AI Agent / 外部脚本 | `/api/*` 查询、单群回填、应用机器人列表/邀请、用户身份发卡片、`/mcp` | 仅签发瞬间返回一次明文，SQLite 内只保存 `SHA-256` 摘要；支持按条即时吊销（`revoked_at`） |
+
+### 第 4 层：统一频率限制与同步互斥
+- **对外 30 秒 60 次滑动窗口限流**（`createSlidingWindowLimiter`）：
+  - 覆盖全部对外端点（`/api/*` 与 `/mcp`，含未鉴权请求以防暴力枚举 Token）；
+  - 按 `SHA-256(token)` 前缀或来源 IP 独立计数，每次响应附带标准头 `X-RateLimit-Limit`、`X-RateLimit-Remaining`、`X-RateLimit-Reset`；
+  - 超限时立即返回 HTTP `429` + `Retry-After`（MCP 端点返回 JSON-RPC 2.0 错误码 `-32029`）。
+- **内部通道解耦**：飞书被动推送 `/ingest` 与本地桥接 `/bridge/*` 不计入对外限流，避免外部查询触发限流时丢掉实时到达的飞书消息。
+- **主动回填单飞保护**：结合 [03 号文档](./03-feishu-sdk-bridge-and-protocol.md) 的单群校验与 60 秒单飞锁，确保即使在 60 次/30 秒的对外额度内，也不可能并发触发多路飞书拉取任务。
+
+---
+
+## 3. REST 与 MCP 的定位分化：面向个人工作台的上下文收敛
+
+FMS 同时提供 REST（`/api/*`）与标准 Streamable HTTP MCP（`/mcp`，JSON-RPC 2.0，协议版本 `2025-03-26`），但两者服务对象不同，因此刻意做了策略分化：
+
+| 维度 | REST (`/api/*`) | MCP (`/mcp`) |
+| :--- | :--- | :--- |
+| **服务对象** | 内置 WebUI、人工排障、离线脚本 | 个人工作台 AI Agent（记忆产品在 PRD 之外的口头 patch 与特殊决策） |
+| **返回字段** | 完整字段，单条详情附带完整 `rawJson` | **仅保留决策相关字段**，剔除无关内部字段 |
+| **单次条数** | 不设低限（分页默认 50，最高 200） | 严格收紧（会话 ≤ 30、搜索 ≤ 30、单群消息 ≤ 40、上下文前后各 ≤ 8、回填 ≤ 60） |
+| **响应体积** | 不截断 | 单条正文 ≤ 1200 字、引用 ≤ 200 字、单次响应总预算 **20,000 字符**，紧凑 JSON 序列化 |
+
+### 3.1 MCP 字段收敛原则（只删真正无关的噪声）
+
+- **保留**（决定「谁在什么时间对什么议题/回复做出了什么决定」）：
+  - `id`、`sender`（已解析姓名时直接给姓名，省去重复的 19 位数字 ID）、`time`（可读时间 `YYYY-MM-DD HH:mm:ss`，比 13 位毫秒时间戳更利于 LLM 推理时序）、`text`、`type`（常规 `TEXT` 省略，仅非文本如 `CARD`/`POST`/`IMAGE` 附带）、`replyTo`（仅存在引用回复时附带 `{ id, sender, text }`）、`recalled: true`（仅撤回时附带）；跨群搜索保留 `chatId`/`chat`，单群查询则提升到顶层避免逐条重复。
+- **剔除**（对语义决策无价值的协议内部冗余）：
+  - `rawJson`、`updateTime`、`rootId`、`threadId`、`isRecalled: 0`、空字符串字段、列表中的 `chatType`/`chatterCount` 等。
+- **预算截断信号**：当按条打包超过 20KB 字符预算时提前截断并附带 `"truncated": true`，提示 Agent 缩小时间窗或改用关键词检索，而非静默撑爆上下文窗口。
+
+---
+
+## 4. 零依赖内置 WebUI 原理
+
+[ui.html](../../mods/feishu-message-server/ui.html) 由 `server.mjs` 在 `GET /` 与 `GET /ui` 以 `Cache-Control: no-store` 直接托管：
+- **静态壳与数据分离**：HTML 源码本身不包含任何聊天数据；打开时先通过免鉴权的 `GET /health` 展示服务连通状态与总数，只有输入有效 Access Token 后才通过同源 `fetch` 调用 `/api/*`。
+- **凭据最小暴露**：Token 保存在当前浏览器 `localStorage`（支持 URL `#token=...` 一次性带入并立即 `history.replaceState` 清除 hash，避免滞留在地址栏与历史记录中）。
+- **XSS 防护**：飞书消息正文、群名、用户名、卡片文本与原始 JSON 在注入 DOM 前全部经 `esc()` 严格转义，杜绝恶意消息内容在本地检视页触发脚本执行。

@@ -1,6 +1,6 @@
 const SERVER_INFO = {
   name: 'feishu-message-server',
-  version: '0.2.0',
+  version: '0.4.0',
 }
 
 const PROTOCOL_VERSION = '2025-03-26'
@@ -49,11 +49,16 @@ const TOOLS = [
   {
     name: 'fms_search_messages',
     description:
-      '按关键词、会话 ID、发送者、消息类型或时间范围检索本地保存的飞书消息（单次最多 30 条并受总字符预算限制；文本消息默认省略 type 字段）。',
+      '按关键词、正则表达式、会话 ID、发送者、消息类型或时间范围检索本地保存的飞书消息（由 FTS5 trigram 索引加速，单次最多 30 条并受 20KB 字符预算限制；文本消息默认省略 type 字段）。',
     inputSchema: {
       type: 'object',
       properties: {
-        q: { type: 'string', description: '关键词（匹配正文、发送者、会话名）' },
+        q: { type: 'string', description: '子串关键词（匹配正文、发送者、会话名）' },
+        regex: {
+          type: 'string',
+          description: '正则表达式（如 "RAPID-\\d+|灰度.*全量"），优先走 FTS5 trigram 倒排粗筛',
+        },
+        regexFlags: { type: 'string', description: '正则标志，默认 "i"', default: 'i' },
         chatId: { type: 'string', description: '限定会话 ID' },
         senderId: { type: 'string', description: '限定发送者 ID' },
         msgType: { type: 'string', description: '限定消息类型，如 TEXT / POST / CARD / FILE / IMAGE' },
@@ -115,6 +120,65 @@ const TOOLS = [
         },
       },
       required: ['chatId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'fms_list_bots',
+    description:
+      '通过本机在线飞书客户端查询当前登录用户可见的应用机器人列表（2038 GET_BOTS），返回 64 位数字 botId，可用于 fms_invite_bot 邀请进群。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        offset: { type: 'integer', minimum: 0, default: 0, description: '分页偏移量' },
+        count: { type: 'integer', minimum: 1, maximum: 50, default: 20, description: '返回条数（1-50）' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'fms_invite_bot',
+    description:
+      '以当前登录飞书用户身份将指定应用机器人邀请加入目标群聊（2013 ADD_CHAT_CHATTERS，type=1）。受群权限与群类型约束，不支持加密/密聊群或新建自定义 Webhook 机器人。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        chatId: { type: 'string', description: '目标群聊的 64 位数字 chatId' },
+        botId: { type: 'string', description: '单个应用机器人的 64 位数字 botId / chatterId（与 botIds 二选一）' },
+        botIds: {
+          type: 'array',
+          items: { type: 'string' },
+          minItems: 1,
+          maxItems: 10,
+          description: '应用机器人 botId 列表（最多 10 个）',
+        },
+      },
+      required: ['chatId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'fms_send_card',
+    description:
+      '以当前登录飞书用户身份向目标会话发送飞书消息卡片（7004 CARD_JSON_TO_PB -> 7005 SEND_PREVIEW_CARD）。发出的卡片显示为你本人发送，服务端会校验 appId 合法性；可设 dryRun=true 仅校验转换而不发送。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        chatId: { type: 'string', description: '目标会话的 64 位数字 chatId' },
+        card: {
+          description: '飞书卡片 JSON 对象或 JSON 字符串（遵循飞书卡片结构规范）',
+        },
+        appId: {
+          type: 'string',
+          description: '可选，开放平台应用 appId（cli_xxx）；留空则使用 FMS_DEFAULT_CARD_APP_ID 或空串交由服务端校验',
+        },
+        dryRun: {
+          type: 'boolean',
+          default: false,
+          description: '设为 true 时仅执行 7004 转换校验并返回 cardKey，不实际发送卡片',
+        },
+      },
+      required: ['chatId', 'card'],
       additionalProperties: false,
     },
   },
@@ -235,6 +299,8 @@ async function callTool(db, name, args = {}, syncController = null) {
       const offset = clampInt(args.offset, 0, 0, 10000)
       const rows = db.queryMessages({
         q: args.q,
+        regex: args.regex,
+        regexFlags: args.regexFlags ?? 'i',
         chatId: args.chatId,
         senderId: args.senderId,
         msgType: args.msgType,
@@ -311,6 +377,42 @@ async function callTool(db, name, args = {}, syncController = null) {
         reachedBeginning: Boolean(finalTask?.reachedBeginning),
         ...(finalTask?.error ? { error: finalTask.error } : {}),
       }
+    }
+    case 'fms_list_bots': {
+      if (!syncController) {
+        throw new Error('Feishu bridge is not enabled')
+      }
+      return syncController.listBots({
+        offset: clampInt(args.offset, 0, 0, 10000),
+        count: clampInt(args.count, 20, 1, 50),
+      })
+    }
+    case 'fms_invite_bot': {
+      if (!syncController) {
+        throw new Error('Feishu bridge is not enabled')
+      }
+      if (!args.chatId) {
+        throw new Error('chatId is required')
+      }
+      return syncController.inviteBot({
+        chatId: args.chatId,
+        botId: args.botId,
+        botIds: args.botIds,
+      })
+    }
+    case 'fms_send_card': {
+      if (!syncController) {
+        throw new Error('Feishu bridge is not enabled')
+      }
+      if (!args.chatId) {
+        throw new Error('chatId is required')
+      }
+      return syncController.sendCard({
+        chatId: args.chatId,
+        card: args.card,
+        appId: args.appId,
+        dryRun: Boolean(args.dryRun),
+      })
     }
     default:
       throw new Error(`unknown tool: ${name}`)

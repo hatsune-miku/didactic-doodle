@@ -3,16 +3,19 @@ import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+
 import { FmsDatabase } from './db.mjs'
-import { parseIngestPayload } from './parser.mjs'
 import { handleMcpRequest } from './mcp.mjs'
+import { parseIngestPayload } from './parser.mjs'
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url))
 const UI_HTML_PATH = path.join(MODULE_DIR, 'ui.html')
 const MAX_BODY_BYTES = 10 * 1024 * 1024
+const MAX_CARD_JSON_BYTES = 256 * 1024
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 30 * 1000
 const DEFAULT_RATE_LIMIT_MAX = 60
 const SYNC_TASK_STALE_MS = 60 * 1000
+const BRIDGE_ACTION_TIMEOUT_MS = 15 * 1000
 
 function createSlidingWindowLimiter(windowMs, maxRequests) {
   const buckets = new Map()
@@ -144,6 +147,7 @@ export function createFmsServer({
   dbPath,
   ingestToken = '',
   adminToken = '',
+  defaultCardAppId = process.env.FMS_DEFAULT_CARD_APP_ID || '',
   rateLimitWindowMs = DEFAULT_RATE_LIMIT_WINDOW_MS,
   rateLimitMax = DEFAULT_RATE_LIMIT_MAX,
 } = {}) {
@@ -178,6 +182,7 @@ export function createFmsServer({
       fetchedMessages: 0,
       fetchedChatters: 0,
       reachedBeginning: false,
+      result: null,
       error: null,
       createdAt: now,
       updatedAt: now,
@@ -238,10 +243,52 @@ export function createFmsServer({
           notifyTaskWaiters(task)
           continue
         }
-        return task
+        if (task.type === 'backfill_chat' || task.type === 'sync_chatters') {
+          return task
+        }
       }
     }
     return null
+  }
+
+  function validateSingleId(value, label) {
+    if (typeof value !== 'string') {
+      const err = new Error(`${label} must be a single ID string`)
+      err.status = 400
+      throw err
+    }
+    const id = value.trim()
+    if (!id || /[\s,;|*]/.test(id)) {
+      const err = new Error(`${label} must be a single valid ID`)
+      err.status = 400
+      throw err
+    }
+    return id
+  }
+
+  function assertBridgeOnline() {
+    if (!isBridgeOnline()) {
+      const err = new Error('Feishu client bridge is offline; please ensure Feishu is running with the updated FMS Mod')
+      err.status = 503
+      throw err
+    }
+  }
+
+  async function executeBridgeAction(type, params, timeoutMs = BRIDGE_ACTION_TIMEOUT_MS) {
+    assertBridgeOnline()
+    const task = pushTask(type, params)
+    const finalTask = await waitForTask(task.id, timeoutMs)
+    if (!finalTask || (finalTask.status !== 'done' && finalTask.status !== 'error')) {
+      const err = new Error(`Timed out waiting for Feishu bridge (${type})`)
+      err.status = 504
+      throw err
+    }
+    if (finalTask.status === 'error') {
+      const err = new Error(finalTask.error || `Feishu bridge action failed (${type})`)
+      err.status = 502
+      throw err
+    }
+    return { taskId: finalTask.id, ...(finalTask.result || {}) }
   }
 
   const syncController = {
@@ -264,9 +311,8 @@ export function createFmsServer({
         throw err
       }
       const safeCount = Math.min(Math.max(Number(count) || 50, 1), 200)
-      const explicitPos = beforePosition !== null && beforePosition !== undefined && beforePosition !== ''
-        ? Number(beforePosition)
-        : null
+      const explicitPos =
+        beforePosition !== null && beforePosition !== undefined && beforePosition !== '' ? Number(beforePosition) : null
       const startPos = Number.isFinite(explicitPos) && explicitPos > 0 ? explicitPos : db.getChatMinPosition(id)
       return pushTask('backfill_chat', {
         chatId: id,
@@ -289,6 +335,68 @@ export function createFmsServer({
         return null
       }
       return pushTask('sync_chatters', { chatterIds: list })
+    },
+    async listBots({ offset = 0, count = 20, timeoutMs = BRIDGE_ACTION_TIMEOUT_MS } = {}) {
+      const safeOffset = Math.max(Number(offset) || 0, 0)
+      const safeCount = Math.min(Math.max(Number(count) || 20, 1), 50)
+      return executeBridgeAction('list_bots', { offset: safeOffset, count: safeCount }, timeoutMs)
+    },
+    async inviteBot({ chatId, botId, botIds, timeoutMs = BRIDGE_ACTION_TIMEOUT_MS } = {}) {
+      const id = validateSingleId(chatId, 'chatId')
+      const rawList = Array.isArray(botIds) ? botIds : botId !== undefined ? [botId] : []
+      const cleaned = [...new Set(rawList.map((item) => validateSingleId(String(item), 'botId')))]
+      if (cleaned.length === 0) {
+        const err = new Error('At least one botId is required')
+        err.status = 400
+        throw err
+      }
+      if (cleaned.length > 10) {
+        const err = new Error('At most 10 bots can be invited in a single request')
+        err.status = 400
+        throw err
+      }
+      return executeBridgeAction('invite_bot', { chatId: id, botIds: cleaned }, timeoutMs)
+    },
+    async sendCard({ chatId, card, cardContent, appId, dryRun = false, timeoutMs = BRIDGE_ACTION_TIMEOUT_MS } = {}) {
+      const id = validateSingleId(chatId, 'chatId')
+      const rawCard = card !== undefined ? card : cardContent
+      let cardJson = ''
+      if (typeof rawCard === 'string') {
+        const trimmed = rawCard.trim()
+        if (!trimmed) {
+          const err = new Error('card JSON string cannot be empty')
+          err.status = 400
+          throw err
+        }
+        try {
+          const parsed = JSON.parse(trimmed)
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error('must be a JSON object')
+          }
+          cardJson = trimmed
+        } catch (parseErr) {
+          const err = new Error(`Invalid card JSON: ${String(parseErr?.message || parseErr)}`)
+          err.status = 400
+          throw err
+        }
+      } else if (rawCard && typeof rawCard === 'object' && !Array.isArray(rawCard)) {
+        cardJson = JSON.stringify(rawCard)
+      } else {
+        const err = new Error('card must be a JSON object or JSON string')
+        err.status = 400
+        throw err
+      }
+      if (Buffer.byteLength(cardJson, 'utf8') > MAX_CARD_JSON_BYTES) {
+        const err = new Error(`card JSON exceeds ${MAX_CARD_JSON_BYTES} bytes limit`)
+        err.status = 400
+        throw err
+      }
+      const effectiveAppId = String(appId !== undefined && appId !== null ? appId : defaultCardAppId || '').trim()
+      return executeBridgeAction(
+        'send_card',
+        { chatId: id, cardJson, appId: effectiveAppId, dryRun: Boolean(dryRun) },
+        timeoutMs
+      )
     },
     waitForTask,
   }
@@ -331,7 +439,7 @@ export function createFmsServer({
       sendJson(res, 200, {
         ok: true,
         service: 'feishu-message-server',
-        version: '0.2.0',
+        version: '0.4.0',
         uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
         bridgeOnline: isBridgeOnline(),
         stats: {
@@ -366,7 +474,7 @@ export function createFmsServer({
             pending.push(tasks[i])
           }
         }
-        sendJson(res, 200, { tasks: pending }, cors)
+        sendJson(res, 200, { tasks: pending, excludedChatIds: db.getExcludedChatIds() }, cors)
         return
       }
 
@@ -390,6 +498,9 @@ export function createFmsServer({
           }
           if (typeof body.reachedBeginning === 'boolean') {
             task.reachedBeginning = body.reachedBeginning
+          }
+          if (body.result !== undefined) {
+            task.result = body.result
           }
           if (body.error !== undefined) {
             task.error = body.error ? String(body.error) : null
@@ -593,6 +704,88 @@ export function createFmsServer({
         return
       }
 
+      if (req.method === 'GET' && pathname === '/api/exclusions') {
+        sendJson(res, 200, { exclusions: db.listExclusions() }, rateHeaders)
+        return
+      }
+
+      if (req.method === 'POST' && pathname === '/api/exclusions') {
+        try {
+          const body = await readJsonBody(req)
+          const result = db.addExclusion({
+            matchType: body?.matchType || (body?.chatId ? 'id' : 'name'),
+            matchValue: body?.matchValue ?? body?.chatId ?? body?.chatName ?? '',
+            chatName: body?.chatName || '',
+            purge: Boolean(body?.purge),
+          })
+          sendJson(res, 201, { ok: true, ...result }, rateHeaders)
+        } catch (err) {
+          sendJson(res, 400, { error: String(err?.message || err) }, rateHeaders)
+        }
+        return
+      }
+
+      if (req.method === 'DELETE' && pathname.startsWith('/api/exclusions/')) {
+        const ruleKey = decodeURIComponent(pathname.slice('/api/exclusions/'.length))
+        const ok = db.removeExclusion(ruleKey)
+        sendJson(res, ok ? 200 : 404, { ok }, rateHeaders)
+        return
+      }
+
+      if (req.method === 'GET' && pathname === '/api/bots') {
+        try {
+          const result = await syncController.listBots({
+            offset: url.searchParams.get('offset') || 0,
+            count: url.searchParams.get('count') || 20,
+          })
+          sendJson(res, 200, { ok: true, ...result }, rateHeaders)
+        } catch (err) {
+          sendJson(res, err?.status || 400, { error: String(err?.message || err) }, rateHeaders)
+        }
+        return
+      }
+
+      if (req.method === 'POST' && pathname.startsWith('/api/chats/') && pathname.endsWith('/bots')) {
+        const chatId = decodeURIComponent(pathname.slice('/api/chats/'.length, -'/bots'.length))
+        try {
+          const body = await readJsonBody(req)
+          const result = await syncController.inviteBot({
+            chatId,
+            botId: body?.botId,
+            botIds: body?.botIds,
+          })
+          sendJson(res, 200, { ok: true, ...result }, rateHeaders)
+        } catch (err) {
+          sendJson(res, err?.status || 400, { error: String(err?.message || err) }, rateHeaders)
+        }
+        return
+      }
+
+      if (req.method === 'POST' && pathname.startsWith('/api/chats/') && pathname.endsWith('/card')) {
+        const chatId = decodeURIComponent(pathname.slice('/api/chats/'.length, -'/card'.length))
+        try {
+          const body = await readJsonBody(req)
+          const result = await syncController.sendCard({
+            chatId,
+            card: body?.card,
+            cardContent: body?.cardContent,
+            appId: body?.appId,
+            dryRun: Boolean(body?.dryRun),
+          })
+          sendJson(res, 200, { ok: true, ...result }, rateHeaders)
+        } catch (err) {
+          sendJson(res, err?.status || 400, { error: String(err?.message || err) }, rateHeaders)
+        }
+        return
+      }
+
+      if (req.method === 'DELETE' && pathname.startsWith('/api/chats/')) {
+        const chatId = decodeURIComponent(pathname.slice('/api/chats/'.length))
+        const result = db.purgeChat(chatId)
+        sendJson(res, 200, { ok: true, chatId, ...result }, rateHeaders)
+        return
+      }
+
       if (req.method === 'GET' && pathname === '/api/chats') {
         const chats = db.listChats({
           q: url.searchParams.get('q') || '',
@@ -614,19 +807,25 @@ export function createFmsServer({
       }
 
       if (req.method === 'GET' && pathname === '/api/messages') {
-        const messages = db.queryMessages({
-          chatId: url.searchParams.get('chatId') || url.searchParams.get('chat_id') || '',
-          senderId: url.searchParams.get('senderId') || url.searchParams.get('sender_id') || '',
-          q: url.searchParams.get('q') || '',
-          msgType: url.searchParams.get('type') || url.searchParams.get('msgType') || '',
-          since: url.searchParams.get('since'),
-          until: url.searchParams.get('until'),
-          limit: url.searchParams.get('limit') || 50,
-          offset: url.searchParams.get('offset') || 0,
-          order: url.searchParams.get('order') || 'desc',
-          includeRaw: url.searchParams.get('includeRaw') === '1',
-        })
-        sendJson(res, 200, { messages }, rateHeaders)
+        try {
+          const messages = db.queryMessages({
+            chatId: url.searchParams.get('chatId') || url.searchParams.get('chat_id') || '',
+            senderId: url.searchParams.get('senderId') || url.searchParams.get('sender_id') || '',
+            q: url.searchParams.get('q') || '',
+            regex: url.searchParams.get('regex') || '',
+            regexFlags: url.searchParams.get('regexFlags') || 'i',
+            msgType: url.searchParams.get('type') || url.searchParams.get('msgType') || '',
+            since: url.searchParams.get('since'),
+            until: url.searchParams.get('until'),
+            limit: url.searchParams.get('limit') || 50,
+            offset: url.searchParams.get('offset') || 0,
+            order: url.searchParams.get('order') || 'desc',
+            includeRaw: url.searchParams.get('includeRaw') === '1',
+          })
+          sendJson(res, 200, { messages }, rateHeaders)
+        } catch (err) {
+          sendJson(res, 400, { error: String(err?.message || err) }, rateHeaders)
+        }
         return
       }
 

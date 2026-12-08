@@ -23,12 +23,17 @@
 - `GET /api/stats`：库内消息、会话、联系人统计与消息类型分布
 - `GET /api/chats?q=&limit=50&offset=0`：最近活跃会话列表
 - `GET /api/chatters?q=&limit=50&offset=0`：联系人与机器人列表（含消息数）
-- `GET /api/messages?q=&chatId=&senderId=&type=&since=&until=&limit=50&offset=0`：消息检索
-- `GET /api/messages/:messageId`：单条完整消息（含 `rawJson`）
+- `GET /api/messages?q=&regex=&regexFlags=i&chatId=&senderId=&type=&since=&until=&limit=50&offset=0`：消息检索（支持关键词与正则表达式，由 FTS5 `trigram` 倒排索引加速）
+- `GET /api/messages/:messageId`：单条完整消息（透明从冷库 `fms_raw.db` 解压 `rawJson`）
 - `GET /api/messages/:messageId/context?before=5&after=5`：单条消息上下文
+- `GET /api/exclusions`、`POST /api/exclusions`、`DELETE /api/exclusions/:ruleKey`：管理排除的噪音群规则（默认排除 `工单-TASK通知`、`机器人测试`、`邮箱助手`，支持一键清理历史）
+- `DELETE /api/chats/:chatId`：按群删除该群的热/冷全部消息
 - `POST /api/sync/backfill-chat`：通过在线飞书客户端向前拉取指定群更早历史消息（只读，`{ chatId, count }`）
 - `POST /api/sync/chatters`：通过在线飞书客户端补全库内未知发送人的姓名
 - `GET /api/sync/tasks`：查看飞书桥接在线状态与最近同步任务
+- `GET /api/bots?offset=0&count=20`：通过在线飞书客户端列出当前用户可见的应用机器人（`2038 GET_BOTS`，返回 64 位 `botId`）
+- `POST /api/chats/:chatId/bots`：以当前用户身份邀请应用机器人进群（`2013 ADD_CHAT_CHATTERS`，body：`{ botId }` 或 `{ botIds: [...] }`）
+- `POST /api/chats/:chatId/card`：以当前用户身份向会话发送飞书消息卡片（`7004 CARD_JSON_TO_PB` → `7005 SEND_PREVIEW_CARD`，body：`{ card, appId?, dryRun? }`；可选环境变量 `FMS_DEFAULT_CARD_APP_ID` 提供默认 `appId`）
 
 ## MCP 接入
 
@@ -39,6 +44,9 @@ FMS 在 `http://127.0.0.1:19533/mcp` 提供标准 Streamable HTTP MCP 端点（J
 - `fms_get_chat_messages`（最多 40 条）
 - `fms_get_message_context`（前后各最多 8 条）
 - `fms_backfill_chat`（通过本机在线飞书向前补拉指定群历史，单次最多 60 条）
+- `fms_list_bots`（列出当前用户可见的应用机器人及 `botId`）
+- `fms_invite_bot`（以当前用户身份邀请应用机器人进入指定群聊）
+- `fms_send_card`（以当前用户身份向指定会话发送飞书卡片消息，支持 `dryRun` 校验）
 
 客户端配置示例（可在 WAL「本地服务」生成 Token 后直接复制）：
 

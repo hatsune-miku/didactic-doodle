@@ -794,6 +794,7 @@ function normalizeMessage(msgId, raw, chatsMap, chattersMap) {
     rootId: String(raw.rootId || ''),
     parentId: String(raw.parentId || ''),
     threadId: String(raw.threadId || ''),
+    position: Number(raw.position) || 0,
     isRecalled: raw.isRecalled ? 1 : 0,
     createTime,
     updateTime,

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import zlib from 'node:zlib'
 import { DatabaseSync } from 'node:sqlite'
 import {
   PARSER_VERSION,
@@ -8,20 +9,80 @@ import {
   extractReadableText,
   normalizeMsgType,
 } from './parser.mjs'
+import { buildFtsSubstringQuery, compileSearchRegex } from './regex-index.mjs'
+
+const DEFAULT_EXCLUDED_CHAT_NAMES = ['工单-TASK通知', '机器人测试', '邮箱助手']
+const HAS_ZSTD = typeof zlib.zstdCompressSync === 'function' && typeof zlib.zstdDecompressSync === 'function'
 
 function hashToken(raw) {
   return crypto.createHash('sha256').update(raw, 'utf8').digest('hex')
 }
 
+function compressRawJson(rawJson) {
+  const buf = Buffer.from(String(rawJson), 'utf8')
+  if (HAS_ZSTD) {
+    return { encoding: 'zstd', blob: zlib.zstdCompressSync(buf) }
+  }
+  return { encoding: 'deflate', blob: zlib.deflateRawSync(buf, { level: 6 }) }
+}
+
+function decompressRawJson(blob, encoding = 'zstd') {
+  if (!blob) return null
+  const buf = Buffer.isBuffer(blob) ? blob : Buffer.from(blob)
+  if (encoding === 'zstd' && HAS_ZSTD) {
+    return zlib.zstdDecompressSync(buf).toString('utf8')
+  }
+  if (encoding === 'deflate') {
+    return zlib.inflateRawSync(buf).toString('utf8')
+  }
+  return buf.toString('utf8')
+}
+
+function deriveColdDbPath(hotDbPath) {
+  if (hotDbPath === ':memory:') {
+    return ':memory:'
+  }
+  const dir = path.dirname(hotDbPath)
+  const ext = path.extname(hotDbPath)
+  const base = path.basename(hotDbPath, ext)
+  return path.join(dir, `${base}_raw${ext || '.db'}`)
+}
+
 export class FmsDatabase {
-  constructor(dbPath) {
+  constructor(dbPath, { seedDefaultExclusions = true } = {}) {
     if (dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true })
     }
     this.dbPath = dbPath
+    this.coldDbPath = deriveColdDbPath(dbPath)
     this.db = new DatabaseSync(dbPath)
+    this.coldDb = new DatabaseSync(this.coldDbPath)
+
+    this.initColdSchema()
     this.initSchema()
+    this.migrateHotColdIfNeeded()
+    this.ensureFtsIndex()
+    if (seedDefaultExclusions) {
+      this.seedDefaultExclusionsIfNeeded()
+    }
     this.migrateParserIfNeeded()
+  }
+
+  initColdSchema() {
+    this.coldDb.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+
+      CREATE TABLE IF NOT EXISTS message_raw (
+        message_id TEXT PRIMARY KEY,
+        chat_id TEXT NOT NULL DEFAULT '',
+        encoding TEXT NOT NULL DEFAULT 'zstd',
+        raw_blob BLOB NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_message_raw_chat ON message_raw(chat_id);
+    `)
   }
 
   initSchema() {
@@ -67,16 +128,24 @@ export class FmsDatabase {
         root_id TEXT NOT NULL DEFAULT '',
         parent_id TEXT NOT NULL DEFAULT '',
         thread_id TEXT NOT NULL DEFAULT '',
+        position INTEGER NOT NULL DEFAULT 0,
         is_recalled INTEGER NOT NULL DEFAULT 0,
         create_time INTEGER NOT NULL,
         update_time INTEGER NOT NULL,
-        raw_json TEXT,
         ingested_at INTEGER NOT NULL
       );
 
       CREATE INDEX IF NOT EXISTS idx_messages_chat_time ON messages(chat_id, create_time DESC);
       CREATE INDEX IF NOT EXISTS idx_messages_sender_time ON messages(sender_id, create_time DESC);
       CREATE INDEX IF NOT EXISTS idx_messages_create_time ON messages(create_time DESC);
+
+      CREATE TABLE IF NOT EXISTS excluded_chats (
+        rule_key TEXT PRIMARY KEY,
+        match_type TEXT NOT NULL,
+        match_value TEXT NOT NULL,
+        chat_name TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL
+      );
 
       CREATE TABLE IF NOT EXISTS access_tokens (
         id TEXT PRIMARY KEY,
@@ -90,9 +159,337 @@ export class FmsDatabase {
     `)
   }
 
+  /**
+   * 自动迁移旧版单表库（messages 含 raw_json 且无 position 列）：
+   * 1. 将所有 raw_json 用 zstd 压缩迁入冷库 fms_raw.db，同时提取 position 标量列；
+   * 2. 重建紧凑热表 messages（不含 raw_json）；
+   * 3. 执行 VACUUM 立即回收 85%+ 历史膨胀空间。
+   */
+  migrateHotColdIfNeeded() {
+    const cols = this.db.prepare(`PRAGMA table_info(messages)`).all().map((c) => c.name)
+    const hasRawJson = cols.includes('raw_json')
+    const hasPosition = cols.includes('position')
+
+    if (!hasRawJson && hasPosition) {
+      this.db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_chat_pos ON messages(chat_id, position)`)
+      return
+    }
+
+    if (hasRawJson) {
+      const now = Date.now()
+      const rows = this.db
+        .prepare(`SELECT message_id, chat_id, raw_json FROM messages WHERE raw_json IS NOT NULL`)
+        .all()
+
+      const upsertCold = this.coldDb.prepare(`
+        INSERT INTO message_raw (message_id, chat_id, encoding, raw_blob, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(message_id) DO UPDATE SET
+          chat_id = excluded.chat_id,
+          encoding = excluded.encoding,
+          raw_blob = excluded.raw_blob,
+          updated_at = excluded.updated_at
+      `)
+
+      this.coldDb.exec('BEGIN')
+      try {
+        for (const r of rows) {
+          const { encoding, blob } = compressRawJson(r.raw_json)
+          upsertCold.run(r.message_id, r.chat_id, encoding, blob, now)
+        }
+        this.coldDb.exec('COMMIT')
+      } catch (err) {
+        this.coldDb.exec('ROLLBACK')
+        throw err
+      }
+
+      // 删掉旧触发器（如果存在），重建不含 raw_json 的紧凑热表
+      this.db.exec(`
+        DROP TRIGGER IF EXISTS trg_messages_ai;
+        DROP TRIGGER IF EXISTS trg_messages_ad;
+        DROP TRIGGER IF EXISTS trg_messages_au;
+        DROP TABLE IF EXISTS messages_fts;
+      `)
+
+      this.db.exec('BEGIN')
+      try {
+        this.db.exec(`
+          CREATE TABLE messages_new (
+            message_id TEXT PRIMARY KEY,
+            chat_id TEXT NOT NULL,
+            sender_id TEXT NOT NULL DEFAULT '',
+            sender_name TEXT NOT NULL DEFAULT '',
+            chat_name TEXT NOT NULL DEFAULT '',
+            msg_type TEXT NOT NULL DEFAULT 'UNKNOWN',
+            text_content TEXT NOT NULL DEFAULT '',
+            root_id TEXT NOT NULL DEFAULT '',
+            parent_id TEXT NOT NULL DEFAULT '',
+            thread_id TEXT NOT NULL DEFAULT '',
+            position INTEGER NOT NULL DEFAULT 0,
+            is_recalled INTEGER NOT NULL DEFAULT 0,
+            create_time INTEGER NOT NULL,
+            update_time INTEGER NOT NULL,
+            ingested_at INTEGER NOT NULL
+          );
+
+          INSERT INTO messages_new (
+            message_id, chat_id, sender_id, sender_name, chat_name, msg_type,
+            text_content, root_id, parent_id, thread_id, position,
+            is_recalled, create_time, update_time, ingested_at
+          )
+          SELECT
+            message_id, chat_id, sender_id, sender_name, chat_name, msg_type,
+            text_content, root_id, parent_id, thread_id,
+            COALESCE(CAST(json_extract(raw_json, '$.position') AS INTEGER), 0),
+            is_recalled, create_time, update_time, ingested_at
+          FROM messages;
+
+          DROP TABLE messages;
+          ALTER TABLE messages_new RENAME TO messages;
+
+          CREATE INDEX idx_messages_chat_time ON messages(chat_id, create_time DESC);
+          CREATE INDEX idx_messages_sender_time ON messages(sender_id, create_time DESC);
+          CREATE INDEX idx_messages_create_time ON messages(create_time DESC);
+          CREATE INDEX idx_messages_chat_pos ON messages(chat_id, position);
+        `)
+        this.db.exec('COMMIT')
+      } catch (err) {
+        this.db.exec('ROLLBACK')
+        throw err
+      }
+
+      if (this.dbPath !== ':memory:') {
+        this.db.exec('VACUUM')
+      }
+      console.log(`[FMS] migrated ${rows.length} raw_json blobs to cold store (${path.basename(this.coldDbPath)})`)
+    } else if (!hasPosition) {
+      this.db.exec(`
+        ALTER TABLE messages ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+        CREATE INDEX IF NOT EXISTS idx_messages_chat_pos ON messages(chat_id, position);
+      `)
+    }
+  }
+
+  ensureFtsIndex() {
+    const ftsExists = Boolean(
+      this.db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'`).get()
+    )
+
+    this.db.exec(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+        text_content,
+        sender_name,
+        chat_name,
+        content='messages',
+        content_rowid='rowid',
+        tokenize='trigram'
+      );
+
+      CREATE TRIGGER IF NOT EXISTS trg_messages_ai AFTER INSERT ON messages BEGIN
+        INSERT INTO messages_fts(rowid, text_content, sender_name, chat_name)
+        VALUES (new.rowid, new.text_content, new.sender_name, new.chat_name);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_messages_ad AFTER DELETE ON messages BEGIN
+        INSERT INTO messages_fts(messages_fts, rowid, text_content, sender_name, chat_name)
+        VALUES('delete', old.rowid, old.text_content, old.sender_name, old.chat_name);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_messages_au AFTER UPDATE OF text_content, sender_name, chat_name ON messages BEGIN
+        INSERT INTO messages_fts(messages_fts, rowid, text_content, sender_name, chat_name)
+        VALUES('delete', old.rowid, old.text_content, old.sender_name, old.chat_name);
+        INSERT INTO messages_fts(rowid, text_content, sender_name, chat_name)
+        VALUES (new.rowid, new.text_content, new.sender_name, new.chat_name);
+      END;
+    `)
+
+    if (!ftsExists) {
+      const msgCount = Number(this.db.prepare(`SELECT COUNT(*) AS c FROM messages`).get()?.c || 0)
+      if (msgCount > 0) {
+        this.db.exec(`INSERT INTO messages_fts(messages_fts) VALUES('rebuild')`)
+      }
+    }
+  }
+
+  seedDefaultExclusionsIfNeeded() {
+    const seeded = this.db.prepare(`SELECT value FROM fms_meta WHERE key = 'default_exclusions_seeded'`).get()
+    if (seeded) return
+
+    let purgedTotal = 0
+    for (const name of DEFAULT_EXCLUDED_CHAT_NAMES) {
+      const res = this.addExclusion({ matchType: 'name', matchValue: name, chatName: name, purge: true })
+      purgedTotal += res.purgedMessages
+    }
+    this.db
+      .prepare(
+        `INSERT INTO fms_meta (key, value) VALUES ('default_exclusions_seeded', '1')
+         ON CONFLICT(key) DO UPDATE SET value = '1'`
+      )
+      .run()
+    if (purgedTotal > 0 && this.dbPath !== ':memory:') {
+      this.db.exec('VACUUM')
+      this.coldDb.exec('VACUUM')
+      console.log(`[FMS] seeded default excluded chats and purged ${purgedTotal} noisy messages`)
+    }
+  }
+
   close() {
     this.db.close()
+    this.coldDb.close()
   }
+
+  // ============== 噪音群排除管理 ==============
+
+  listExclusions() {
+    return this.db
+      .prepare(
+        `SELECT rule_key AS ruleKey, match_type AS matchType, match_value AS matchValue,
+                chat_name AS chatName, created_at AS createdAt
+         FROM excluded_chats
+         ORDER BY created_at DESC, rule_key ASC`
+      )
+      .all()
+  }
+
+  getExcludedChatIds() {
+    return this.db
+      .prepare(`SELECT match_value AS chatId FROM excluded_chats WHERE match_type = 'id'`)
+      .all()
+      .map((r) => String(r.chatId))
+  }
+
+  loadExclusionMatcher() {
+    const rows = this.db.prepare(`SELECT match_type, match_value FROM excluded_chats`).all()
+    const idSet = new Set()
+    const nameSet = new Set()
+    for (const r of rows) {
+      if (r.match_type === 'id') idSet.add(String(r.match_value))
+      else if (r.match_type === 'name') nameSet.add(String(r.match_value).trim())
+    }
+    return { idSet, nameSet }
+  }
+
+  addExclusion({ matchType = 'id', matchValue = '', chatName = '', purge = false } = {}) {
+    const type = matchType === 'name' ? 'name' : 'id'
+    const val = String(matchValue || '').trim()
+    if (!val) {
+      throw new Error('matchValue is required')
+    }
+    const now = Date.now()
+    const ruleKey = `${type}:${val}`
+    let resolvedChatName = String(chatName || '').trim()
+
+    if (type === 'id' && !resolvedChatName) {
+      const row = this.db.prepare(`SELECT name FROM chats WHERE chat_id = ?`).get(val)
+      if (row?.name) resolvedChatName = String(row.name)
+    }
+
+    this.db
+      .prepare(
+        `INSERT INTO excluded_chats (rule_key, match_type, match_value, chat_name, created_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(rule_key) DO UPDATE SET
+           chat_name = CASE WHEN excluded.chat_name != '' THEN excluded.chat_name ELSE excluded_chats.chat_name END`
+      )
+      .run(ruleKey, type, val, resolvedChatName || (type === 'name' ? val : ''), now)
+
+    // 若按群名添加，同步锁定库内已匹配到的所有 chat_id
+    const matchedChatIds = new Set()
+    if (type === 'id') {
+      matchedChatIds.add(val)
+    } else {
+      const matchingChats = this.db.prepare(`SELECT chat_id, name FROM chats WHERE name = ?`).all(val)
+      for (const c of matchingChats) {
+        matchedChatIds.add(String(c.chat_id))
+        this.db
+          .prepare(
+            `INSERT INTO excluded_chats (rule_key, match_type, match_value, chat_name, created_at)
+             VALUES (?, 'id', ?, ?, ?)
+             ON CONFLICT(rule_key) DO NOTHING`
+          )
+          .run(`id:${c.chat_id}`, String(c.chat_id), String(c.name || val), now)
+      }
+    }
+
+    let purgedMessages = 0
+    if (purge) {
+      for (const cid of matchedChatIds) {
+        purgedMessages += this.purgeChat(cid).deletedMessages
+      }
+    }
+
+    return {
+      ruleKey,
+      matchType: type,
+      matchValue: val,
+      matchedChatIds: [...matchedChatIds],
+      purgedMessages,
+    }
+  }
+
+  removeExclusion(ruleKey) {
+    const res = this.db.prepare(`DELETE FROM excluded_chats WHERE rule_key = ?`).run(String(ruleKey))
+    return Number(res.changes || 0) > 0
+  }
+
+  purgeChat(chatId) {
+    const id = String(chatId || '').trim()
+    if (!id) return { deletedMessages: 0, deletedRaw: 0 }
+    let deletedMessages = 0
+    this.db.exec('BEGIN')
+    try {
+      const delMsg = this.db.prepare(`DELETE FROM messages WHERE chat_id = ?`).run(id)
+      deletedMessages = Number(delMsg.changes || 0)
+      this.db.prepare(`DELETE FROM chats WHERE chat_id = ?`).run(id)
+      this.db.exec('COMMIT')
+    } catch (err) {
+      this.db.exec('ROLLBACK')
+      throw err
+    }
+    const delRaw = this.coldDb.prepare(`DELETE FROM message_raw WHERE chat_id = ?`).run(id)
+    return { deletedMessages, deletedRaw: Number(delRaw.changes || 0) }
+  }
+
+  // ============== 冷库 Raw JSON 读写 ==============
+
+  getRawJson(messageId) {
+    const row = this.coldDb
+      .prepare(`SELECT encoding, raw_blob FROM message_raw WHERE message_id = ?`)
+      .get(String(messageId))
+    if (!row) return null
+    try {
+      return decompressRawJson(row.raw_blob, row.encoding)
+    } catch {
+      return null
+    }
+  }
+
+  putRawJsonBatch(entries, now = Date.now()) {
+    if (!entries || entries.length === 0) return
+    const stmt = this.coldDb.prepare(`
+      INSERT INTO message_raw (message_id, chat_id, encoding, raw_blob, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(message_id) DO UPDATE SET
+        chat_id = excluded.chat_id,
+        encoding = excluded.encoding,
+        raw_blob = excluded.raw_blob,
+        updated_at = excluded.updated_at
+    `)
+    this.coldDb.exec('BEGIN')
+    try {
+      for (const item of entries) {
+        if (!item.rawJson) continue
+        const { encoding, blob } = compressRawJson(item.rawJson)
+        stmt.run(item.messageId, item.chatId, encoding, blob, now)
+      }
+      this.coldDb.exec('COMMIT')
+    } catch (err) {
+      this.coldDb.exec('ROLLBACK')
+      throw err
+    }
+  }
+
+  // ============== 解析器升级自动重解析 ==============
 
   migrateParserIfNeeded() {
     const row = this.db.prepare(`SELECT value FROM fms_meta WHERE key = 'parser_version'`).get()
@@ -116,7 +513,7 @@ export class FmsDatabase {
 
   reparseAll() {
     const now = Date.now()
-    const rows = this.db.prepare(`SELECT message_id, sender_id, msg_type, raw_json FROM messages WHERE raw_json IS NOT NULL`).all()
+    const rows = this.db.prepare(`SELECT message_id, sender_id, msg_type FROM messages`).all()
 
     const upsertChatter = this.db.prepare(`
       INSERT INTO chatters (chatter_id, name, en_name, alias, chatter_type, avatar_key, raw_json, updated_at)
@@ -133,7 +530,7 @@ export class FmsDatabase {
 
     const updateMsg = this.db.prepare(`
       UPDATE messages
-      SET msg_type = ?, text_content = ?
+      SET msg_type = ?, text_content = ?, position = CASE WHEN ? > 0 THEN ? ELSE position END
       WHERE message_id = ?
     `)
 
@@ -143,9 +540,11 @@ export class FmsDatabase {
     this.db.exec('BEGIN')
     try {
       for (const row of rows) {
+        const rawJson = this.getRawJson(row.message_id)
+        if (!rawJson) continue
         let raw
         try {
-          raw = JSON.parse(row.raw_json)
+          raw = JSON.parse(rawJson)
         } catch {
           continue
         }
@@ -165,11 +564,11 @@ export class FmsDatabase {
         }
         const msgType = normalizeMsgType(raw.type ?? row.msg_type)
         const textContent = extractReadableText(raw, msgType)
-        updateMsg.run(msgType, textContent, row.message_id)
+        const pos = Number(raw.position) || 0
+        updateMsg.run(msgType, textContent, pos, pos, row.message_id)
         reparsedMessages++
       }
 
-      // 同步回填 messages.sender_name（已入库的历史消息若 chatters 新补齐则一并更新）
       this.db.exec(`
         UPDATE messages
         SET sender_name = COALESCE(
@@ -189,8 +588,51 @@ export class FmsDatabase {
     return { messages: reparsedMessages, chatters: harvestedChatters }
   }
 
+  // ============== 写入（入口自动过滤噪音群） ==============
+
   upsertIngest({ chats = [], chatters = [], messages = [] }) {
     const now = Date.now()
+    const { idSet, nameSet } = this.loadExclusionMatcher()
+    const newlyLockedIds = []
+
+    // 1. 先检查本批 chats 是否命中群名排除规则，命中则自动升级绑定 chat_id
+    const keptChats = []
+    for (const c of chats) {
+      const cleanName = String(c.name || '').trim()
+      if (idSet.has(c.chatId)) {
+        continue
+      }
+      if (cleanName && nameSet.has(cleanName)) {
+        idSet.add(c.chatId)
+        newlyLockedIds.push({ chatId: c.chatId, name: cleanName })
+        continue
+      }
+      keptChats.push(c)
+    }
+
+    // 2. 过滤屏蔽群的消息（0 落盘、0 建索引、0 冷存）
+    const keptMessages = []
+    let skippedExcluded = 0
+    for (const m of messages) {
+      const cleanChatName = String(m.chatName || '').trim()
+      if (idSet.has(m.chatId)) {
+        skippedExcluded++
+        continue
+      }
+      if (cleanChatName && nameSet.has(cleanChatName)) {
+        idSet.add(m.chatId)
+        newlyLockedIds.push({ chatId: m.chatId, name: cleanChatName })
+        skippedExcluded++
+        continue
+      }
+      keptMessages.push(m)
+    }
+
+    const lockExcludedId = this.db.prepare(`
+      INSERT INTO excluded_chats (rule_key, match_type, match_value, chat_name, created_at)
+      VALUES (?, 'id', ?, ?, ?)
+      ON CONFLICT(rule_key) DO NOTHING
+    `)
 
     const upsertChat = this.db.prepare(`
       INSERT INTO chats (chat_id, name, chat_type, is_p2p, chatter_count, last_message_time, raw_json, updated_at)
@@ -226,8 +668,8 @@ export class FmsDatabase {
     const upsertMessage = this.db.prepare(`
       INSERT INTO messages (
         message_id, chat_id, sender_id, sender_name, chat_name, msg_type,
-        text_content, root_id, parent_id, thread_id, is_recalled,
-        create_time, update_time, raw_json, ingested_at
+        text_content, root_id, parent_id, thread_id, position, is_recalled,
+        create_time, update_time, ingested_at
       )
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(message_id) DO UPDATE SET
@@ -235,9 +677,9 @@ export class FmsDatabase {
         chat_name = CASE WHEN excluded.chat_name != '' THEN excluded.chat_name ELSE messages.chat_name END,
         msg_type = excluded.msg_type,
         text_content = CASE WHEN excluded.text_content != '' THEN excluded.text_content ELSE messages.text_content END,
+        position = CASE WHEN excluded.position > 0 THEN excluded.position ELSE messages.position END,
         is_recalled = excluded.is_recalled,
         update_time = MAX(messages.update_time, excluded.update_time),
-        raw_json = excluded.raw_json,
         ingested_at = excluded.ingested_at
     `)
 
@@ -251,7 +693,10 @@ export class FmsDatabase {
 
     this.db.exec('BEGIN')
     try {
-      for (const c of chats) {
+      for (const item of newlyLockedIds) {
+        lockExcludedId.run(`id:${item.chatId}`, item.chatId, item.name, now)
+      }
+      for (const c of keptChats) {
         upsertChat.run(
           c.chatId,
           c.name,
@@ -275,7 +720,7 @@ export class FmsDatabase {
           now
         )
       }
-      for (const m of messages) {
+      for (const m of keptMessages) {
         let senderName = m.senderName
         if (!senderName && m.senderId) {
           const row = lookupChatterName.get(m.senderId)
@@ -301,15 +746,14 @@ export class FmsDatabase {
           m.rootId,
           m.parentId,
           m.threadId,
+          Number(m.position) || 0,
           m.isRecalled,
           m.createTime,
           m.updateTime,
-          m.rawJson,
           now
         )
         touchChatLastTime.run(m.chatId, chatName, m.createTime, now)
       }
-      // 新入库联系人或会话名后，自动回填此前缺失姓名的历史消息
       if (chatters.length > 0) {
         this.db.exec(`
           UPDATE messages
@@ -321,7 +765,7 @@ export class FmsDatabase {
           WHERE sender_name = '' AND sender_id != ''
         `)
       }
-      if (chats.length > 0) {
+      if (keptChats.length > 0) {
         this.db.exec(`
           UPDATE messages
           SET chat_name = COALESCE(
@@ -337,10 +781,16 @@ export class FmsDatabase {
       throw err
     }
 
+    // 3. 压缩 raw_json 写入独立冷库（不影响热表 B-Tree）
+    if (keptMessages.length > 0) {
+      this.putRawJsonBatch(keptMessages, now)
+    }
+
     return {
-      chats: chats.length,
+      chats: keptChats.length,
       chatters: chatters.length,
-      messages: messages.length,
+      messages: keptMessages.length,
+      skippedExcluded,
     }
   }
 
@@ -409,6 +859,7 @@ export class FmsDatabase {
     const tokenRow = this.db
       .prepare(`SELECT COUNT(*) AS count FROM access_tokens WHERE revoked_at IS NULL`)
       .get()
+    const excludedRow = this.db.prepare(`SELECT COUNT(*) AS count FROM excluded_chats`).get()
     const byType = this.db
       .prepare(
         `SELECT msg_type AS msgType, COUNT(*) AS count
@@ -418,14 +869,30 @@ export class FmsDatabase {
       )
       .all()
       .map((row) => ({ msgType: String(row.msgType || 'UNKNOWN'), count: Number(row.count || 0) }))
+
+    let hotDbBytes = null
+    let coldDbBytes = null
+    if (this.dbPath !== ':memory:') {
+      try {
+        hotDbBytes = fs.statSync(this.dbPath).size
+      } catch {}
+      try {
+        coldDbBytes = fs.statSync(this.coldDbPath).size
+      } catch {}
+    }
+
     return {
       messages: Number(msgRow?.count || 0),
       chats: Number(chatRow?.count || 0),
       chatters: Number(chatterRow?.count || 0),
       activeTokens: Number(tokenRow?.count || 0),
+      excludedRules: Number(excludedRow?.count || 0),
       earliestMessageTime: msgRow?.earliestTime ?? null,
       latestMessageTime: msgRow?.latestTime ?? null,
       byType,
+      hotDbBytes,
+      coldDbBytes,
+      ftsEnabled: true,
     }
   }
 
@@ -498,6 +965,8 @@ export class FmsDatabase {
     chatId = '',
     senderId = '',
     q = '',
+    regex = '',
+    regexFlags = 'i',
     msgType = '',
     since = null,
     until = null,
@@ -539,53 +1008,110 @@ export class FmsDatabase {
         params.push(val < 1e12 ? val * 1000 : val)
       }
     }
+
+    const selectCols = `
+      m.message_id AS messageId,
+      m.chat_id AS chatId,
+      COALESCE(NULLIF(m.chat_name, ''), c.name, '') AS chatName,
+      m.sender_id AS senderId,
+      COALESCE(NULLIF(m.sender_name, ''), NULLIF(ch.alias, ''), ch.name, '') AS senderName,
+      m.msg_type AS msgType,
+      m.text_content AS textContent,
+      m.root_id AS rootId,
+      m.parent_id AS parentId,
+      m.thread_id AS threadId,
+      m.is_recalled AS isRecalled,
+      m.create_time AS createTime,
+      m.update_time AS updateTime,
+      COALESCE(NULLIF(pm.sender_name, ''), NULLIF(pch.alias, ''), pch.name, pm.sender_id, '') AS parentSenderName,
+      COALESCE(pm.msg_type, '') AS parentMsgType,
+      COALESCE(pm.text_content, '') AS parentTextContent
+    `
+
+    const joins = `
+      FROM messages m
+      LEFT JOIN chats c ON c.chat_id = m.chat_id
+      LEFT JOIN chatters ch ON ch.chatter_id = m.sender_id
+      LEFT JOIN messages pm ON pm.message_id = m.parent_id
+      LEFT JOIN chatters pch ON pch.chatter_id = pm.sender_id
+    `
+
+    // 正则模式：优先用 FTS5 trigram 倒排索引粗筛，再用真实 JS RegExp 精筛（零漏召回）
+    const regexPattern = String(regex || '').trim()
+    if (regexPattern) {
+      const { regexp, ftsQuery } = compileSearchRegex(regexPattern, regexFlags)
+      const ftsJoin = ftsQuery ? `JOIN messages_fts fts ON fts.rowid = m.rowid` : ''
+      const allConds = [...conds]
+      const allParams = [...params]
+      if (ftsQuery) {
+        allConds.push('messages_fts MATCH ?')
+        allParams.push(`text_content : (${ftsQuery})`)
+      }
+      const where = allConds.length > 0 ? `WHERE ${allConds.join(' AND ')}` : ''
+      const stmt = this.db.prepare(`
+        SELECT ${selectCols}
+        ${joins}
+        ${ftsJoin}
+        ${where}
+        ORDER BY m.create_time ${sortDir}
+      `)
+
+      const matched = []
+      let seen = 0
+      const need = safeOffset + safeLimit
+      for (const row of stmt.iterate(...allParams)) {
+        if (regexp.test(row.textContent || '')) {
+          if (seen >= safeOffset) {
+            matched.push(row)
+          }
+          seen++
+          if (seen >= need) {
+            break
+          }
+        }
+      }
+      return this.attachRawIfNeeded(matched, includeRaw)
+    }
+
+    // 关键词模式：>= 3 码点直接走 FTS5 trigram + 轻量 chats/chatters 字典表兜底（覆盖群改名/联系人改备注）；< 3 码点走紧凑热表扫描
     const keyword = String(q || '').trim()
     if (keyword) {
+      const ftsPhrase = buildFtsSubstringQuery(keyword)
       const like = `%${keyword}%`
-      conds.push('(m.text_content LIKE ? OR m.sender_name LIKE ? OR m.chat_name LIKE ?)')
-      params.push(like, like, like)
+      if (ftsPhrase) {
+        conds.push(
+          `(m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?) OR m.chat_id IN (SELECT chat_id FROM chats WHERE name LIKE ?) OR m.sender_id IN (SELECT chatter_id FROM chatters WHERE name LIKE ? OR alias LIKE ?))`
+        )
+        params.push(ftsPhrase, like, like, like)
+      } else {
+        conds.push('(m.text_content LIKE ? OR m.sender_name LIKE ? OR m.chat_name LIKE ?)')
+        params.push(like, like, like)
+      }
     }
 
     const where = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : ''
-    const rawCol = includeRaw ? ', m.raw_json AS rawJson' : ''
-
     const rows = this.db
       .prepare(
-        `SELECT
-           m.message_id AS messageId,
-           m.chat_id AS chatId,
-           COALESCE(NULLIF(m.chat_name, ''), c.name, '') AS chatName,
-           m.sender_id AS senderId,
-           COALESCE(NULLIF(m.sender_name, ''), NULLIF(ch.alias, ''), ch.name, '') AS senderName,
-           m.msg_type AS msgType,
-           m.text_content AS textContent,
-           m.root_id AS rootId,
-           m.parent_id AS parentId,
-           m.thread_id AS threadId,
-           m.is_recalled AS isRecalled,
-           m.create_time AS createTime,
-           m.update_time AS updateTime,
-           COALESCE(NULLIF(pm.sender_name, ''), NULLIF(pch.alias, ''), pch.name, pm.sender_id, '') AS parentSenderName,
-           COALESCE(pm.msg_type, '') AS parentMsgType,
-           COALESCE(pm.text_content, '') AS parentTextContent
-           ${rawCol}
-         FROM messages m
-         LEFT JOIN chats c ON c.chat_id = m.chat_id
-         LEFT JOIN chatters ch ON ch.chatter_id = m.sender_id
-         LEFT JOIN messages pm ON pm.message_id = m.parent_id
-         LEFT JOIN chatters pch ON pch.chatter_id = pm.sender_id
+        `SELECT ${selectCols}
+         ${joins}
          ${where}
          ORDER BY m.create_time ${sortDir}
          LIMIT ? OFFSET ?`
       )
       .all(...params, safeLimit, safeOffset)
 
-    return rows
+    return this.attachRawIfNeeded(rows, includeRaw)
+  }
+
+  attachRawIfNeeded(rows, includeRaw) {
+    if (!includeRaw || !rows || rows.length === 0) {
+      return rows
+    }
+    return rows.map((r) => ({ ...r, rawJson: this.getRawJson(r.messageId) }))
   }
 
   getMessageById(messageId, includeRaw = true) {
-    const rawCol = includeRaw ? ', m.raw_json AS rawJson' : ''
-    return (
+    const row =
       this.db
         .prepare(
           `SELECT
@@ -605,7 +1131,6 @@ export class FmsDatabase {
              COALESCE(NULLIF(pm.sender_name, ''), NULLIF(pch.alias, ''), pch.name, pm.sender_id, '') AS parentSenderName,
              COALESCE(pm.msg_type, '') AS parentMsgType,
              COALESCE(pm.text_content, '') AS parentTextContent
-             ${rawCol}
            FROM messages m
            LEFT JOIN chats c ON c.chat_id = m.chat_id
            LEFT JOIN chatters ch ON ch.chatter_id = m.sender_id
@@ -614,7 +1139,12 @@ export class FmsDatabase {
            WHERE m.message_id = ?`
         )
         .get(String(messageId)) || null
-    )
+
+    if (!row) return null
+    if (includeRaw) {
+      row.rawJson = this.getRawJson(row.messageId)
+    }
+    return row
   }
 
   getMessageContext(messageId, before = 5, after = 5) {
@@ -658,11 +1188,9 @@ export class FmsDatabase {
   getChatMinPosition(chatId) {
     const row = this.db
       .prepare(
-        `SELECT MIN(CAST(json_extract(raw_json, '$.position') AS INTEGER)) AS minPos
+        `SELECT MIN(position) AS minPos
          FROM messages
-         WHERE chat_id = ?
-           AND raw_json IS NOT NULL
-           AND CAST(json_extract(raw_json, '$.position') AS INTEGER) > 0`
+         WHERE chat_id = ? AND position > 0`
       )
       .get(String(chatId))
     const val = Number(row?.minPos)

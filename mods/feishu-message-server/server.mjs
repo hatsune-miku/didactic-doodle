@@ -18,7 +18,7 @@ const DEFAULT_WRITE_RATE_LIMIT_WINDOW_MS = 60 * 1000
 const DEFAULT_WRITE_RATE_LIMIT_MAX = 10
 const SYNC_TASK_STALE_MS = 60 * 1000
 const BRIDGE_ACTION_TIMEOUT_MS = 15 * 1000
-const SERVER_VERSION = '0.7.0'
+const SERVER_VERSION = '0.7.1'
 const EXPECTED_BRIDGE_CAPABILITIES = [
   'backfill_chat',
   'sync_chatters',
@@ -475,6 +475,7 @@ export function createFmsServer({
       parentId = '',
       rootId = '',
       threadId = '',
+      isReplyInThread = false,
       dryRun = false,
       idempotencyKey = '',
       verifiedToken = null,
@@ -572,6 +573,7 @@ export function createFmsServer({
               rootId: cleanRootId || (cleanThreadId ? cleanThreadId : undefined),
               parentId: cleanParentId || (cleanThreadId ? cleanThreadId : undefined),
               threadId: cleanThreadId || undefined,
+              isReplyInThread: Boolean(isReplyInThread) || undefined,
             },
             timeoutMs
           )
@@ -717,7 +719,12 @@ export function createFmsServer({
             pending.push(tasks[i])
           }
         }
-        sendJson(res, 200, { tasks: pending, excludedChatIds: db.getExcludedChatIds() }, cors)
+        sendJson(
+          res,
+          200,
+          { tasks: pending, excludedChatIds: db.getExcludedChatIds(), topicChatIds: db.getTopicChatIds() },
+          cors
+        )
         return
       }
 
@@ -1088,6 +1095,7 @@ export function createFmsServer({
             parentId: body?.parentId || '',
             rootId: body?.rootId || '',
             threadId: body?.threadId || '',
+            isReplyInThread: Boolean(body?.isReplyInThread),
             dryRun: Boolean(body?.dryRun),
             idempotencyKey: body?.idempotencyKey || (typeof headerIdem === 'string' ? headerIdem : ''),
             verifiedToken: verified,

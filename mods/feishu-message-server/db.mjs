@@ -1307,6 +1307,13 @@ export class FmsDatabase {
     return row?.displayName ? String(row.displayName) : ''
   }
 
+  getTopicChatIds() {
+    return this.db
+      .prepare(`SELECT chat_id AS chatId FROM chats WHERE chat_mode = 3`)
+      .all()
+      .map((r) => String(r.chatId))
+  }
+
   listChatters({ q = '', limit = 50, offset = 0 } = {}) {
     const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 200)
     const safeOffset = Math.max(Number(offset) || 0, 0)

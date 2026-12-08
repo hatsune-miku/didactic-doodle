@@ -31,7 +31,7 @@ asarPatches:
           const TOKEN = '{{WAL_SERVICE_TOKEN}}'
           const BASE_URL = `http://127.0.0.1:${PORT}`
           const ENDPOINT = `${BASE_URL}/ingest`
-          const BRIDGE_VERSION = '0.7.0'
+          const BRIDGE_VERSION = '0.7.1'
           const BRIDGE_CAPABILITIES = [
             'backfill_chat',
             'sync_chatters',
@@ -52,6 +52,111 @@ asarPatches:
           const STORE_NAME = 'pending'
           const MAX_QUEUE = 3000
           let excludedChatIds = new Set()
+          let knownTopicChatIds = new Set()
+          const lastTopicSyncTimers = new Map()
+          const lastTopicSyncedAt = new Map()
+          const lastTopicPosByChat = new Map()
+
+          const scheduleTopicLocalSync = (chatId, hintPos = 0) => {
+            const cid = String(chatId || '')
+            if (!cid || excludedChatIds.has(cid)) return
+            const prevPos = lastTopicPosByChat.get(cid) || 0
+            if (hintPos > 0 && hintPos <= prevPos) return
+            if (hintPos > prevPos) lastTopicPosByChat.set(cid, hintPos)
+            if (lastTopicSyncTimers.has(cid)) return
+            const elapsed = Date.now() - (lastTopicSyncedAt.get(cid) || 0)
+            const delay = elapsed < 2000 ? 2000 - elapsed : 800
+            const timer = setTimeout(async () => {
+              lastTopicSyncTimers.delete(cid)
+              lastTopicSyncedAt.set(cid, Date.now())
+              try {
+                // 优先读取本地 Rust SDK 缓存（strategy: 2 = RETURN_LOCAL_DATA），零远端轰炸；若无新数据再回退 strategy: 3
+                let data = await callSdk(CMD_GET_CHAT_MESSAGES, {
+                  chatId: cid,
+                  scene: 1, // FIRST_SCREEN
+                  count: 15,
+                  strategy: 2, // RETURN_LOCAL_DATA
+                  redundancyCount: 0,
+                  needResponse: true,
+                  subscribChatEvent: false,
+                })
+                let entity = data?.entity || {}
+                if (!entity.messages || Object.keys(entity.messages).length === 0) {
+                  data = await callSdk(CMD_GET_CHAT_MESSAGES, {
+                    chatId: cid,
+                    scene: 1,
+                    count: 15,
+                    strategy: 3, // SYNC_SERVER_DATA
+                    redundancyCount: 0,
+                    needResponse: true,
+                    subscribChatEvent: false,
+                  })
+                  entity = data?.entity || {}
+                }
+                if (entity.messages && Object.keys(entity.messages).length > 0) {
+                  const maxPos = Object.values(entity.messages).reduce(
+                    (acc, m) => Math.max(acc, Number(m?.position || 0)),
+                    0
+                  )
+                  if (maxPos > (lastTopicPosByChat.get(cid) || 0)) {
+                    lastTopicPosByChat.set(cid, maxPos)
+                  }
+                  await postEvents([
+                    {
+                      cmdValue: 1020,
+                      entity: {
+                        messages: entity.messages || {},
+                        chats: entity.chats || {},
+                        chatters: entity.chatters || {},
+                        chatChatters: entity.chatChatters || {},
+                      },
+                    },
+                  ])
+                }
+              } catch {}
+            }, delay)
+            lastTopicSyncTimers.set(cid, timer)
+          }
+
+          const handleTopicSignalPush = (evt) => {
+            const d = evt?.data
+            if (!d || typeof d !== 'object') return
+            // 1. 5003 PUSH_CHATS: 检查 entity.chats 中 chatMode === 3 的话题群位置推进
+            const chats = d.entity?.chats || d.content?.chats || d.chats || null
+            if (chats && typeof chats === 'object') {
+              for (const [k, c] of Object.entries(chats)) {
+                if (!c || typeof c !== 'object') continue
+                const cid = String(c.id || c.chatId || k || '')
+                if (!cid || excludedChatIds.has(cid)) continue
+                const mode = Number(c.chatMode || 0)
+                if (mode === 3) {
+                  knownTopicChatIds.add(cid)
+                }
+                if (knownTopicChatIds.has(cid)) {
+                  const pos = Math.max(
+                    Number(c.lastMessagePosition || 0),
+                    Number(c.messagePosition || 0),
+                    Number(c.lastThreadPosition || 0)
+                  )
+                  scheduleTopicLocalSync(cid, pos)
+                }
+              }
+            }
+            // 2. 5130 PUSH_FEED_ENTITY_PREVIEWS: 检查 feed 卡片更新中的话题群
+            const previews = d.previewEntities || d.entityPreviews || d.feedEntityPreviews || d.previews || null
+            const previewList = Array.isArray(previews)
+              ? previews
+              : previews && typeof previews === 'object'
+                ? Object.values(previews)
+                : []
+            for (const p of previewList) {
+              if (!p || typeof p !== 'object') continue
+              const cid = String(p.feedId || p.id || p.chatId || p.basicMetaData?.feedId || '')
+              if (!cid || !knownTopicChatIds.has(cid) || excludedChatIds.has(cid)) continue
+              const pos = Number(p.lastMessagePosition || p.position || 0)
+              scheduleTopicLocalSync(cid, pos)
+            }
+          }
 
           const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
@@ -208,6 +313,9 @@ asarPatches:
             for (const [k, c] of Object.entries(rawChats)) {
               const cid = String(c?.id || c?.chatId || k || '')
               if (cid && excludedChatIds.has(cid)) continue
+              if (cid && Number(c?.chatMode || 0) === 3) {
+                knownTopicChatIds.add(cid)
+              }
               filteredChats[k] = c
             }
             for (const [k, th] of Object.entries(rawThreads)) {
@@ -448,6 +556,7 @@ asarPatches:
             const rootId = String(task.params?.rootId || '')
             const parentId = String(task.params?.parentId || '')
             const threadId = String(task.params?.threadId || '')
+            const isReplyInThread = Boolean(task.params?.isReplyInThread)
             const previewText = String(task.params?.previewText || '')
             await reportTask(task.id, { status: 'running' })
 
@@ -466,10 +575,9 @@ asarPatches:
             }
             if (rootId) createPayload.rootId = rootId
             if (parentId) createPayload.parentId = parentId
-            if (threadId) {
-              createPayload.threadId = threadId
-              createPayload.isReplyInThread = true
-            }
+            if (threadId) createPayload.threadId = threadId
+            // 注意：话题群（chatMode=3）内跟发回复不可设 isReplyInThread=true（服务端会报 5072 replyInThread not support chat）
+            if (isReplyInThread) createPayload.isReplyInThread = true
 
             let quasiRes
             try {
@@ -497,6 +605,8 @@ asarPatches:
 
             if (sendRes?.entity?.messages && Object.keys(sendRes.entity.messages).length > 0) {
               await postEvents([{ cmdValue: 2003, entity: sendRes.entity }]).catch(() => {})
+            } else if (knownTopicChatIds.has(chatId)) {
+              scheduleTopicLocalSync(chatId, 0)
             }
 
             await reportTask(task.id, {
@@ -645,6 +755,11 @@ asarPatches:
               if (Array.isArray(data?.excludedChatIds)) {
                 excludedChatIds = new Set(data.excludedChatIds.map((x) => String(x)))
               }
+              if (Array.isArray(data?.topicChatIds)) {
+                for (const tid of data.topicChatIds) {
+                  if (tid) knownTopicChatIds.add(String(tid))
+                }
+              }
               const list = Array.isArray(data?.tasks) ? data.tasks : []
               for (const task of list) {
                 try {
@@ -725,6 +840,7 @@ asarPatches:
             if (typeof globalThis.LarkAPI?.transport?.onSdkPush !== 'function') return
             const pushSubs = [
               ['5065||im.v1.PushMessageResponse||PUSH_MESSAGES_V2', 5065],
+              ['5000||basic.v1.Entity||PUSH_MESSAGES', 5000],
               ['5028||basic.v1.Entity||PUSH_THREADS', 5028],
               ['5069||im.v1.PushThreadsForTab||PUSH_THREADS_TO_INDIVIDUAL_TAB', 5069],
               ['5070||im.v1.PushMessagesForTab||PUSH_MESSAGES_TO_INDIVIDUAL_TAB', 5070],
@@ -732,6 +848,14 @@ asarPatches:
             for (const [cmdInfo, cmdNum] of pushSubs) {
               try {
                 globalThis.LarkAPI.transport.onSdkPush(cmdInfo, (evt) => handlePushEvent(evt, cmdNum))
+              } catch {}
+            }
+            for (const topicSignalCmd of [
+              '5003||basic.v1.Entity||PUSH_CHATS',
+              '5130||feed.v1.PushFeedEntityPreviews||PUSH_FEED_ENTITY_PREVIEWS',
+            ]) {
+              try {
+                globalThis.LarkAPI.transport.onSdkPush(topicSignalCmd, handleTopicSignalPush)
               } catch {}
             }
             setInterval(flushOffline, 10000)

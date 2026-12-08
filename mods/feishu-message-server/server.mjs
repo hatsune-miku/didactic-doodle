@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 import { FmsDatabase } from './db.mjs'
 import { handleMcpRequest } from './mcp.mjs'
-import { parseIngestPayload } from './parser.mjs'
+import { buildPostRichText, parseIngestPayload } from './parser.mjs'
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url))
 const UI_HTML_PATH = path.join(MODULE_DIR, 'ui.html')
@@ -18,8 +18,15 @@ const DEFAULT_WRITE_RATE_LIMIT_WINDOW_MS = 60 * 1000
 const DEFAULT_WRITE_RATE_LIMIT_MAX = 10
 const SYNC_TASK_STALE_MS = 60 * 1000
 const BRIDGE_ACTION_TIMEOUT_MS = 15 * 1000
-const SERVER_VERSION = '0.6.0'
-const EXPECTED_BRIDGE_CAPABILITIES = ['backfill_chat', 'sync_chatters', 'list_bots', 'invite_bot', 'send_card']
+const SERVER_VERSION = '0.7.0'
+const EXPECTED_BRIDGE_CAPABILITIES = [
+  'backfill_chat',
+  'sync_chatters',
+  'list_bots',
+  'invite_bot',
+  'send_card',
+  'send_message',
+]
 const LEGACY_BRIDGE_CAPABILITIES = ['backfill_chat', 'sync_chatters']
 
 function createSlidingWindowLimiter(windowMs, maxRequests) {
@@ -462,7 +469,12 @@ export function createFmsServer({
       chatId,
       card,
       cardContent,
-      appId,
+      text,
+      markdown,
+      mentions,
+      parentId = '',
+      rootId = '',
+      threadId = '',
       dryRun = false,
       idempotencyKey = '',
       verifiedToken = null,
@@ -475,60 +487,43 @@ export function createFmsServer({
         err.status = 400
         throw err
       }
+      const cleanParentId = parentId ? validateSingleId(parentId, 'parentId') : ''
+      const cleanRootId = rootId ? validateSingleId(rootId, 'rootId') : ''
+      const cleanThreadId = threadId ? validateSingleId(threadId, 'threadId') : ''
       const rawCard = card !== undefined ? card : cardContent
-      let cardJson = ''
-      let cardTitle = ''
-      if (typeof rawCard === 'string') {
-        const trimmed = rawCard.trim()
-        if (!trimmed) {
-          const err = new Error('card JSON string cannot be empty')
-          err.status = 400
-          throw err
-        }
-        try {
-          const parsed = JSON.parse(trimmed)
-          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            throw new Error('must be a JSON object')
-          }
-          cardTitle = String(parsed?.header?.title?.content || parsed?.header?.title || '').trim()
-          cardJson = trimmed
-        } catch (parseErr) {
-          const err = new Error(`Invalid card JSON: ${String(parseErr?.message || parseErr)}`)
-          err.status = 400
-          throw err
-        }
-      } else if (rawCard && typeof rawCard === 'object' && !Array.isArray(rawCard)) {
-        cardTitle = String(rawCard?.header?.title?.content || rawCard?.header?.title || '').trim()
-        cardJson = JSON.stringify(rawCard)
-      } else {
-        const err = new Error('card must be a JSON object or JSON string')
-        err.status = 400
-        throw err
-      }
-      if (Buffer.byteLength(cardJson, 'utf8') > MAX_CARD_JSON_BYTES) {
-        const err = new Error(`card JSON exceeds ${MAX_CARD_JSON_BYTES} bytes limit`)
-        err.status = 400
-        throw err
-      }
-      const effectiveAppId =
-        String(appId !== undefined && appId !== null ? appId : '').trim() || getEffectiveDefaultCardAppId()
-      if (!effectiveAppId) {
-        const err = new Error(
-          '缺少 appId：飞书 7004 CARD_JSON_TO_PB 强制校验应用 appId（cli_xxx）。请在请求中传入 appId，或在 WAL 本地服务面板中配置默认 Card App ID（或设置环境变量 FMS_DEFAULT_CARD_APP_ID）'
-        )
+      const compiled = buildPostRichText({
+        card: rawCard,
+        text,
+        markdown,
+        mentions,
+        resolveUserName: (uid) => db.getChatterDisplayName(uid),
+      })
+      const payloadJson = JSON.stringify(compiled.richText)
+      if (Buffer.byteLength(payloadJson, 'utf8') > MAX_CARD_JSON_BYTES) {
+        const err = new Error(`message payload exceeds ${MAX_CARD_JSON_BYTES} bytes limit`)
         err.status = 400
         throw err
       }
 
       // 校验写权限（先验权限再查幂等记录，避免只读令牌探测）
       if (verifiedToken) {
-        enforceWritePermission(verifiedToken, 'send_card', { countRateLimit: false })
+        enforceWritePermission(verifiedToken, 'send_message', { countRateLimit: false })
       }
 
       const requestHash = cleanIdemKey
         ? crypto
             .createHash('sha256')
-            .update(JSON.stringify({ chatId: id, appId: effectiveAppId, cardJson, dryRun: Boolean(dryRun) }), 'utf8')
+            .update(
+              JSON.stringify({
+                chatId: id,
+                richText: compiled.richText,
+                rootId: cleanRootId,
+                parentId: cleanParentId,
+                threadId: cleanThreadId,
+                dryRun: Boolean(dryRun),
+              }),
+              'utf8'
+            )
             .digest('hex')
         : ''
       if (cleanIdemKey) {
@@ -549,27 +544,42 @@ export function createFmsServer({
       }
 
       if (verifiedToken) {
-        enforceWritePermission(verifiedToken, 'send_card', { countRateLimit: true })
+        enforceWritePermission(verifiedToken, 'send_message', { countRateLimit: true })
       }
 
-      const summary = `appId=${effectiveAppId} dryRun=${Boolean(dryRun)}${cleanIdemKey ? ` idem=${cleanIdemKey}` : ''}${cardTitle ? ` title=${cardTitle}` : ''}`
+      const previewSnippet = compiled.previewText.replace(/\s+/g, ' ').slice(0, 80)
+      const summary = `channel=send_message dryRun=${Boolean(dryRun)}${cleanIdemKey ? ` idem=${cleanIdemKey}` : ''}${cleanThreadId ? ` threadId=${cleanThreadId}` : ''}${previewSnippet ? ` text=${previewSnippet}` : ''}`
       if (cleanIdemKey) inFlightIdempotencyKeys.add(cleanIdemKey)
       try {
-        const result = await executeBridgeAction(
-          'send_card',
-          { chatId: id, cardJson, appId: effectiveAppId, dryRun: Boolean(dryRun) },
-          timeoutMs
-        )
-        if (result.openChatId) {
-          db.setChatOpenId(id, result.openChatId)
-        }
-        if (result.messageId && result.openMessageId) {
-          db.setMessageOpenId(result.messageId, result.openMessageId)
+        let result
+        if (dryRun) {
+          result = {
+            dryRun: true,
+            channel: 'send_message',
+            msgType: 'POST',
+            chatId: id,
+            previewText: compiled.previewText,
+            mentionsCount: compiled.mentionsCount,
+            richText: compiled.richText,
+          }
+        } else {
+          result = await executeBridgeAction(
+            'send_message',
+            {
+              chatId: id,
+              richText: compiled.richText,
+              previewText: compiled.previewText,
+              rootId: cleanRootId || (cleanThreadId ? cleanThreadId : undefined),
+              parentId: cleanParentId || (cleanThreadId ? cleanThreadId : undefined),
+              threadId: cleanThreadId || undefined,
+            },
+            timeoutMs
+          )
         }
         if (cleanIdemKey) {
           db.saveIdempotencyRecord({
             key: cleanIdemKey,
-            action: dryRun ? 'send_card_dry_run' : 'send_card',
+            action: dryRun ? 'send_message_dry_run' : 'send_message',
             requestHash,
             response: result,
           })
@@ -578,21 +588,18 @@ export function createFmsServer({
           tokenId: verifiedToken?.id,
           tokenName: verifiedToken?.name,
           tokenPrefix: verifiedToken?.tokenPrefix,
-          action: dryRun ? 'send_card_dry_run' : 'send_card',
+          action: dryRun ? 'send_message_dry_run' : 'send_message',
           targetChatId: id,
-          summary: `${summary}${result.openChatId ? ` openChatId=${result.openChatId}` : ''}${result.openMessageId ? ` openMessageId=${result.openMessageId}` : ''}`,
+          summary: `${summary}${result.messageId ? ` messageId=${result.messageId}` : ''}`,
           status: 'ok',
         })
         return result
       } catch (err) {
-        if (err?.taskResult?.openChatId) {
-          db.setChatOpenId(id, err.taskResult.openChatId)
-        }
         db.recordWriteAudit({
           tokenId: verifiedToken?.id,
           tokenName: verifiedToken?.name,
           tokenPrefix: verifiedToken?.tokenPrefix,
-          action: dryRun ? 'send_card_dry_run' : 'send_card',
+          action: dryRun ? 'send_message_dry_run' : 'send_message',
           targetChatId: id,
           summary,
           status: 'error',
@@ -1061,8 +1068,13 @@ export function createFmsServer({
         return
       }
 
-      if (req.method === 'POST' && pathname.startsWith('/api/chats/') && pathname.endsWith('/card')) {
-        const chatId = decodeURIComponent(pathname.slice('/api/chats/'.length, -'/card'.length))
+      if (
+        req.method === 'POST' &&
+        pathname.startsWith('/api/chats/') &&
+        (pathname.endsWith('/card') || pathname.endsWith('/messages'))
+      ) {
+        const suffix = pathname.endsWith('/messages') ? '/messages' : '/card'
+        const chatId = decodeURIComponent(pathname.slice('/api/chats/'.length, -suffix.length))
         try {
           const body = await readJsonBody(req)
           const headerIdem = req.headers['idempotency-key'] || req.headers['x-idempotency-key'] || ''
@@ -1070,7 +1082,12 @@ export function createFmsServer({
             chatId,
             card: body?.card,
             cardContent: body?.cardContent,
-            appId: body?.appId,
+            text: body?.text,
+            markdown: body?.markdown,
+            mentions: body?.mentions,
+            parentId: body?.parentId || '',
+            rootId: body?.rootId || '',
+            threadId: body?.threadId || '',
             dryRun: Boolean(body?.dryRun),
             idempotencyKey: body?.idempotencyKey || (typeof headerIdem === 'string' ? headerIdem : ''),
             verifiedToken: verified,

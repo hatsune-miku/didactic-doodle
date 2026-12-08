@@ -104,6 +104,7 @@ export class FmsDatabase {
         open_chat_id TEXT NOT NULL DEFAULT '',
         name TEXT NOT NULL DEFAULT '',
         chat_type TEXT NOT NULL DEFAULT 'group',
+        chat_mode INTEGER NOT NULL DEFAULT 1,
         is_p2p INTEGER NOT NULL DEFAULT 0,
         chatter_count INTEGER NOT NULL DEFAULT 0,
         last_message_time INTEGER,
@@ -202,6 +203,21 @@ export class FmsDatabase {
       .map((c) => c.name)
     if (!chatCols.includes('open_chat_id')) {
       this.db.exec(`ALTER TABLE chats ADD COLUMN open_chat_id TEXT NOT NULL DEFAULT ''`)
+    }
+    if (!chatCols.includes('chat_mode')) {
+      this.db.exec(`ALTER TABLE chats ADD COLUMN chat_mode INTEGER NOT NULL DEFAULT 1`)
+      // 从既有 chats.raw_json 回填 chat_mode（话题群为 3）
+      const chatRows = this.db.prepare(`SELECT chat_id, raw_json FROM chats WHERE raw_json IS NOT NULL`).all()
+      const updateMode = this.db.prepare(`UPDATE chats SET chat_mode = ? WHERE chat_id = ?`)
+      for (const row of chatRows) {
+        try {
+          const parsed = JSON.parse(String(row.raw_json || ''))
+          const mode = Number(parsed?.chatMode || 0)
+          if (mode > 1) {
+            updateMode.run(mode, row.chat_id)
+          }
+        } catch {}
+      }
     }
     this.db.exec(`CREATE INDEX IF NOT EXISTS idx_chats_open_chat_id ON chats(open_chat_id)`)
 
@@ -962,11 +978,12 @@ export class FmsDatabase {
     `)
 
     const upsertChat = this.db.prepare(`
-      INSERT INTO chats (chat_id, name, chat_type, is_p2p, chatter_count, last_message_time, raw_json, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO chats (chat_id, name, chat_type, chat_mode, is_p2p, chatter_count, last_message_time, raw_json, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(chat_id) DO UPDATE SET
         name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
         chat_type = excluded.chat_type,
+        chat_mode = CASE WHEN excluded.chat_mode > 1 THEN excluded.chat_mode ELSE chats.chat_mode END,
         is_p2p = excluded.is_p2p,
         chatter_count = CASE WHEN excluded.chatter_count > 0 THEN excluded.chatter_count ELSE chats.chatter_count END,
         last_message_time = MAX(COALESCE(chats.last_message_time, 0), COALESCE(excluded.last_message_time, 0)),
@@ -1031,7 +1048,17 @@ export class FmsDatabase {
         lockExcludedId.run(`id:${item.chatId}`, item.chatId, item.name, now)
       }
       for (const c of keptChats) {
-        upsertChat.run(c.chatId, c.name, c.chatType, c.isP2p, c.chatterCount, c.lastMessageTime, c.rawJson, now)
+        upsertChat.run(
+          c.chatId,
+          c.name,
+          c.chatType,
+          Number(c.chatMode) || 1,
+          c.isP2p,
+          c.chatterCount,
+          c.lastMessageTime,
+          c.rawJson,
+          now
+        )
       }
       for (const ch of chatters) {
         upsertChatter.run(ch.chatterId, ch.name, ch.enName, ch.alias, ch.chatterType, ch.avatarKey, ch.rawJson, now)
@@ -1250,6 +1277,7 @@ export class FmsDatabase {
            c.open_chat_id AS openChatId,
            c.name,
            c.chat_type AS chatType,
+           c.chat_mode AS chatMode,
            c.is_p2p AS isP2p,
            c.chatter_count AS chatterCount,
            c.last_message_time AS lastMessageTime,
@@ -1261,6 +1289,23 @@ export class FmsDatabase {
          LIMIT ? OFFSET ?`
       )
       .all(...params)
+      .map((row) => ({
+        ...row,
+        chatMode: Number(row.chatMode || 1),
+        isTopicGroup: Number(row.chatMode) === 3,
+      }))
+  }
+
+  getChatterDisplayName(chatterId) {
+    const id = String(chatterId || '').trim()
+    if (!id) return ''
+    const row = this.db
+      .prepare(
+        `SELECT CASE WHEN alias != '' THEN alias WHEN name != '' THEN name ELSE en_name END AS displayName
+         FROM chatters WHERE chatter_id = ?`
+      )
+      .get(id)
+    return row?.displayName ? String(row.displayName) : ''
   }
 
   listChatters({ q = '', limit = 50, offset = 0 } = {}) {

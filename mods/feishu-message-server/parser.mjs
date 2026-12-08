@@ -23,7 +23,7 @@ const MSG_TYPE_MAP = {
   25: 'HONGBAO',
 }
 
-export const PARSER_VERSION = 5
+export const PARSER_VERSION = 6
 
 const BLOCK_ELEMENT_TAGS = new Set([
   3,
@@ -286,7 +286,7 @@ export function extractRichText(richText) {
   return typeof richText.innerText === 'string' ? richText.innerText.trim() : ''
 }
 
-function renderCardV2Inline(nodes) {
+function renderCardV2Inline(nodes, atUsers = null) {
   if (!Array.isArray(nodes)) {
     return ''
   }
@@ -314,7 +314,10 @@ function renderCardV2Inline(nodes) {
         parts.push(label)
       }
     } else if (tag === 'at') {
-      parts.push(formatAtText(prop.content || prop.name || prop.userId))
+      const uid = prop.userID || prop.userId || prop.id || ''
+      const atInfo = uid && atUsers && typeof atUsers === 'object' ? atUsers[uid] : null
+      const resolvedName = prop.content || prop.name || atInfo?.content || atInfo?.name || uid
+      parts.push(formatAtText(resolvedName))
     } else if (tag === 'br') {
       parts.push('\n')
     } else if (tag === 'img' || tag === 'image') {
@@ -322,17 +325,17 @@ function renderCardV2Inline(nodes) {
       parts.push(alt && String(alt).trim() ? `[图片: ${String(alt).trim()}]` : '[图片]')
     } else if (tag === 'markdown') {
       if (Array.isArray(prop.elements)) {
-        parts.push(renderCardV2Inline(prop.elements))
+        parts.push(renderCardV2Inline(prop.elements, atUsers))
       } else if (typeof prop.content === 'string') {
         parts.push(prop.content)
       }
     } else if (tag === 'list') {
-      const listText = renderCardV2Block(node)
+      const listText = renderCardV2Block(node, atUsers)
       if (listText) {
         parts.push(`\n${listText}\n`)
       }
     } else if (Array.isArray(prop.elements)) {
-      parts.push(renderCardV2Inline(prop.elements))
+      parts.push(renderCardV2Inline(prop.elements, atUsers))
     } else if (typeof prop.content === 'string') {
       parts.push(prop.content)
     } else if (typeof node.content === 'string') {
@@ -342,7 +345,7 @@ function renderCardV2Inline(nodes) {
   return parts.join('')
 }
 
-function renderCardV2Block(node) {
+function renderCardV2Block(node, atUsers = null) {
   if (!node) {
     return ''
   }
@@ -350,7 +353,10 @@ function renderCardV2Block(node) {
     return node.trim()
   }
   if (Array.isArray(node)) {
-    return node.map(renderCardV2Block).filter(Boolean).join('\n')
+    return node
+      .map((item) => renderCardV2Block(item, atUsers))
+      .filter(Boolean)
+      .join('\n')
   }
   if (typeof node !== 'object') {
     return ''
@@ -364,24 +370,24 @@ function renderCardV2Block(node) {
   }
   if (tag === 'markdown') {
     if (Array.isArray(prop.elements)) {
-      return renderCardV2Inline(prop.elements).trim()
+      return renderCardV2Inline(prop.elements, atUsers).trim()
     }
     return String(prop.content ?? node.content ?? '').trim()
   }
   if (tag === 'div') {
     const lines = []
     if (prop.text) {
-      const t = renderCardV2Block(prop.text)
+      const t = renderCardV2Block(prop.text, atUsers)
       if (t) lines.push(t)
     }
     if (Array.isArray(prop.fields)) {
       for (const f of prop.fields) {
-        const ft = renderCardV2Block(f?.text || f)
+        const ft = renderCardV2Block(f?.text || f, atUsers)
         if (ft) lines.push(ft)
       }
     }
     if (Array.isArray(prop.elements)) {
-      const et = renderCardV2Block(prop.elements)
+      const et = renderCardV2Block(prop.elements, atUsers)
       if (et) lines.push(et)
     }
     return lines.join('\n').trim()
@@ -391,8 +397,8 @@ function renderCardV2Block(node) {
     const lines = []
     for (const item of items) {
       const itemText = Array.isArray(item?.elements)
-        ? renderCardV2Inline(item.elements).trim()
-        : renderCardV2Block(item)
+        ? renderCardV2Inline(item.elements, atUsers).trim()
+        : renderCardV2Block(item, atUsers)
       if (itemText) {
         lines.push(`- ${itemText}`)
       }
@@ -401,24 +407,27 @@ function renderCardV2Block(node) {
   }
   if (tag === 'column_set') {
     const cols = Array.isArray(prop.columns) ? prop.columns : []
-    return cols.map(renderCardV2Block).filter(Boolean).join('\n')
+    return cols
+      .map((col) => renderCardV2Block(col, atUsers))
+      .filter(Boolean)
+      .join('\n')
   }
   if (tag === 'column' || tag === 'body' || tag === 'form') {
     const elems = Array.isArray(prop.elements) ? prop.elements : Array.isArray(node.elements) ? node.elements : []
-    return renderCardV2Block(elems)
+    return renderCardV2Block(elems, atUsers)
   }
   if (tag === 'collapsible_panel') {
     const lines = []
-    const title = renderCardV2Block(prop.header?.title || prop.header)
+    const title = renderCardV2Block(prop.header?.title || prop.header, atUsers)
     if (title) lines.push(title)
     if (Array.isArray(prop.elements)) {
-      const inner = renderCardV2Block(prop.elements)
+      const inner = renderCardV2Block(prop.elements, atUsers)
       if (inner) lines.push(inner)
     }
     return lines.join('\n')
   }
   if (tag === 'note') {
-    return Array.isArray(prop.elements) ? renderCardV2Inline(prop.elements).trim() : ''
+    return Array.isArray(prop.elements) ? renderCardV2Inline(prop.elements, atUsers).trim() : ''
   }
   if (tag === 'code_block') {
     return String(prop.content || prop.text || '').trim()
@@ -428,40 +437,40 @@ function renderCardV2Block(node) {
     return alt && String(alt).trim() ? `[图片: ${String(alt).trim()}]` : '[图片]'
   }
   if (tag === 'button') {
-    const label = renderCardV2Block(prop.text || prop.content)
+    const label = renderCardV2Block(prop.text || prop.content, atUsers)
     return label ? `[按钮: ${label}]` : ''
   }
   if (tag === 'hr') {
     return '---'
   }
   if (Array.isArray(prop.elements)) {
-    return renderCardV2Block(prop.elements)
+    return renderCardV2Block(prop.elements, atUsers)
   }
   if (Array.isArray(node.elements)) {
-    return renderCardV2Block(node.elements)
+    return renderCardV2Block(node.elements, atUsers)
   }
   return ''
 }
 
-function extractCardV2Json(parsed) {
+function extractCardV2Json(parsed, atUsers = null) {
   if (!parsed || typeof parsed !== 'object') {
     return ''
   }
   const lines = []
   const header = parsed.newHeader || parsed.header
   if (header) {
-    const title = renderCardV2Block(header.title || header.property?.title)
-    const subtitle = renderCardV2Block(header.subtitle || header.property?.subtitle)
+    const title = renderCardV2Block(header.title || header.property?.title, atUsers)
+    const subtitle = renderCardV2Block(header.subtitle || header.property?.subtitle, atUsers)
     if (title) lines.push(title)
     if (subtitle) lines.push(subtitle)
   }
   // 飞书卡片 Schema 2.0 中，parsed.body 往往只是“请升级至最新版本客户端”降级占位符，真实正文位于 parsed.newBody
   const primaryBody = parsed.newBody || parsed.body
   if (primaryBody) {
-    const bodyText = renderCardV2Block(primaryBody)
+    const bodyText = renderCardV2Block(primaryBody, atUsers)
     if (bodyText) lines.push(bodyText)
   } else if (Array.isArray(parsed.elements)) {
-    const elemText = renderCardV2Block(parsed.elements)
+    const elemText = renderCardV2Block(parsed.elements, atUsers)
     if (elemText) lines.push(elemText)
   }
   return lines.join('\n').trim()
@@ -525,7 +534,7 @@ function extractCardText(content) {
       parsedBody = cc.jsonBody
     }
     if (parsedBody) {
-      const v2Text = extractCardV2Json(parsedBody)
+      const v2Text = extractCardV2Json(parsedBody, cc.jsonAttachment?.atUsers)
       const summaryText = extractCardSummary(cc)
       if (v2Text && !isOnlyFooterOrPlaceholder(v2Text, parsedBody)) {
         lines.push(v2Text)
@@ -709,10 +718,12 @@ function normalizeChat(chatId, raw) {
   }
   const chatTypeRaw = raw.type ?? raw.chatType ?? ''
   const isP2p = chatTypeRaw === 1 || String(chatTypeRaw).toUpperCase() === 'P2P' || Boolean(raw.isP2p)
+  const chatMode = Number(raw.chatMode || 0) || (chatTypeRaw === 3 ? 3 : 1)
   return {
     chatId: id,
     name: String(raw.name || raw.i18nNames?.zhCn || raw.i18nNames?.enUs || ''),
     chatType: isP2p ? 'p2p' : String(chatTypeRaw || 'group').toLowerCase(),
+    chatMode,
     isP2p: isP2p ? 1 : 0,
     chatterCount: Number(raw.chatterCount || raw.userCount || 0) || 0,
     lastMessageTime: raw.lastMessageTime ? normalizeTimestampMs(raw.lastMessageTime) : null,
@@ -967,6 +978,26 @@ export function parseIngestPayload(payload) {
       }
     }
 
+    // 兼容 PUSH_THREADS (5028) 中 threads 字典内附带的消息对象
+    if (entity.threads && typeof entity.threads === 'object') {
+      for (const th of Object.values(entity.threads)) {
+        if (!th || typeof th !== 'object') continue
+        for (const candidate of [th.message, th.latestReplyMessage, th.lastMessage]) {
+          if (candidate && typeof candidate === 'object' && (candidate.id || candidate.messageId)) {
+            for (const ch of extractEmbeddedChattersFromMessage(candidate)) {
+              if (!chattersMap.has(ch.chatterId)) {
+                chattersMap.set(ch.chatterId, ch)
+              }
+            }
+            const m = normalizeMessage(candidate.id || candidate.messageId, candidate, chatsMap, chattersMap)
+            if (m && !messagesMap.has(m.messageId)) {
+              messagesMap.set(m.messageId, m)
+            }
+          }
+        }
+      }
+    }
+
     // 预先从消息体内采集内嵌联系人（@提及、合并转发中的 chatters），便于同批消息补全 senderName
     if (entity.messages && typeof entity.messages === 'object') {
       for (const v of Object.values(entity.messages)) {
@@ -989,5 +1020,304 @@ export function parseIngestPayload(payload) {
     chats: [...chatsMap.values()],
     chatters: [...chattersMap.values()],
     messages: [...messagesMap.values()],
+  }
+}
+
+function collectMarkdownLinesFromCardElements(elements, out) {
+  if (!Array.isArray(elements)) return
+  for (const el of elements) {
+    if (!el || typeof el !== 'object') continue
+    const tag = String(el.tag || '').toLowerCase()
+    if (tag === 'markdown') {
+      const content = typeof el.content === 'string' ? el.content : ''
+      if (content.trim()) out.push(content)
+    } else if (tag === 'div') {
+      const textObj = el.text
+      if (typeof textObj === 'string' && textObj.trim()) {
+        out.push(textObj)
+      } else if (
+        textObj &&
+        typeof textObj === 'object' &&
+        typeof textObj.content === 'string' &&
+        textObj.content.trim()
+      ) {
+        out.push(textObj.content)
+      }
+      if (Array.isArray(el.fields)) {
+        for (const f of el.fields) {
+          const fc =
+            typeof f?.text?.content === 'string' ? f.text.content : typeof f?.content === 'string' ? f.content : ''
+          if (fc.trim()) out.push(fc)
+        }
+      }
+    } else if (tag === 'plain_text' || tag === 'lark_md' || tag === 'text') {
+      if (typeof el.content === 'string' && el.content.trim()) {
+        out.push(el.content)
+      }
+    } else if (tag === 'note' && Array.isArray(el.elements)) {
+      const noteParts = []
+      collectMarkdownLinesFromCardElements(el.elements, noteParts)
+      if (noteParts.length > 0) out.push(noteParts.join(' '))
+    } else if (tag === 'column_set' && Array.isArray(el.columns)) {
+      for (const col of el.columns) {
+        collectMarkdownLinesFromCardElements(col?.elements, out)
+      }
+    } else if (Array.isArray(el.elements)) {
+      collectMarkdownLinesFromCardElements(el.elements, out)
+    }
+  }
+}
+
+function parseInlineMarkdownTokens(line) {
+  const tokens = []
+  // 匹配 <at id=...>name</at>、<at user_id="...">name</at>、[label](url)、**bold**
+  const pattern =
+    /<at\s+(?:id|user_id)=["']?([^"'\s>]+)["']?\s*>([\s\S]*?)<\/at>|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|\*\*([^*]+)\*\*/gi
+  let lastIndex = 0
+  let match
+  while ((match = pattern.exec(line)) !== null) {
+    if (match.index > lastIndex) {
+      tokens.push({ kind: 'text', text: line.slice(lastIndex, match.index) })
+    }
+    if (match[1] !== undefined) {
+      tokens.push({ kind: 'at', userId: match[1].trim(), label: String(match[2] || '').trim() })
+    } else if (match[3] !== undefined && match[4] !== undefined) {
+      tokens.push({ kind: 'link', label: match[3], href: match[4] })
+    } else if (match[5] !== undefined) {
+      tokens.push({ kind: 'bold', text: match[5] })
+    }
+    lastIndex = pattern.lastIndex
+  }
+  if (lastIndex < line.length) {
+    tokens.push({ kind: 'text', text: line.slice(lastIndex) })
+  }
+  return tokens
+}
+
+/**
+ * 将素净卡片 JSON 或纯文本/Markdown 编译为飞书 PC 原生 POST (type=2) richText 结构。
+ * 不生成彩色标题栏、不附加分割线与智能体脚标，也绝不自动输出卡片标题。
+ */
+export function buildPostRichText({ card, text, markdown, mentions = [], resolveUserName = null } = {}) {
+  const blocks = []
+
+  if (card !== undefined && card !== null && card !== '') {
+    let parsed = card
+    if (typeof card === 'string') {
+      const trimmed = card.trim()
+      if (!trimmed) {
+        const err = new Error('card JSON string cannot be empty')
+        err.status = 400
+        throw err
+      }
+      try {
+        parsed = JSON.parse(trimmed)
+      } catch (parseErr) {
+        const err = new Error(`Invalid card JSON: ${String(parseErr?.message || parseErr)}`)
+        err.status = 400
+        throw err
+      }
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      const err = new Error('card must be a JSON object or JSON string')
+      err.status = 400
+      throw err
+    }
+    // 兼容 { msg_type: 'interactive', card: {...} } 信封、Card 2.0 { body: { elements } } 与 Card 1.0 { elements }
+    const inner = parsed.card && typeof parsed.card === 'object' ? parsed.card : parsed
+    const elems = Array.isArray(inner.body?.elements)
+      ? inner.body.elements
+      : Array.isArray(inner.elements)
+        ? inner.elements
+        : []
+    collectMarkdownLinesFromCardElements(elems, blocks)
+  }
+
+  const rawText = typeof text === 'string' ? text : typeof markdown === 'string' ? markdown : ''
+  if (rawText.trim()) {
+    blocks.push(rawText)
+  }
+
+  const normalizedLines = blocks
+    .join('\n')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+$/g, ''))
+
+  while (normalizedLines.length > 0 && normalizedLines[0] === '') normalizedLines.shift()
+  while (normalizedLines.length > 0 && normalizedLines[normalizedLines.length - 1] === '') normalizedLines.pop()
+
+  const extraMentions = Array.isArray(mentions)
+    ? mentions
+        .map((m) =>
+          typeof m === 'string'
+            ? { userId: m.trim(), name: '' }
+            : m && typeof m === 'object'
+              ? { userId: String(m.userId || m.id || '').trim(), name: String(m.name || '').trim() }
+              : null
+        )
+        .filter((m) => m && m.userId)
+    : []
+
+  if (normalizedLines.length === 0 && extraMentions.length === 0) {
+    const err = new Error('消息正文不能为空：请传入 text 或包含正文元素的 card')
+    err.status = 400
+    throw err
+  }
+
+  let seqId = 1
+  const nextId = () => String(seqId++)
+  const elements = {}
+  const atIds = []
+  const anchorIds = []
+  const docsId = nextId()
+  const paragraphIds = []
+  const previewLines = []
+  const mentionedIds = new Set()
+
+  const makeAtElement = (rawUserId, rawLabel) => {
+    const uid = String(rawUserId || '').trim()
+    if (!uid) return null
+    if (uid.toLowerCase() !== 'all' && !/^\d+$/.test(uid)) {
+      const err = new Error(
+        `原生 SEND_MESSAGE 的 @ 提及仅支持 64 位数字 userId 或 all（收到 "${uid}"）。请直接传入 FMS 返回的 senderId / chatterId / mentions[].userId，无需转换为 open_id`
+      )
+      err.status = 400
+      throw err
+    }
+    const isAll = uid.toLowerCase() === 'all'
+    const lookedUp =
+      !isAll && !rawLabel && typeof resolveUserName === 'function' ? String(resolveUserName(uid) || '') : ''
+    const displayName = isAll ? rawLabel || '所有人' : rawLabel || lookedUp || uid
+    const elId = nextId()
+    elements[elId] = {
+      tag: 5,
+      style: {},
+      property: {
+        at: {
+          userId: isAll ? 'all' : uid,
+          content: displayName,
+          isOuter: false,
+          isAnonymous: false,
+          isHighlight: false,
+          hideReadStatus: false,
+        },
+      },
+      childIds: [],
+    }
+    atIds.push(elId)
+    mentionedIds.add(isAll ? 'all' : uid)
+    return { elId, preview: `@${displayName}` }
+  }
+
+  const linesToBuild = normalizedLines.length > 0 ? normalizedLines : ['']
+  for (let lineIdx = 0; lineIdx < linesToBuild.length; lineIdx++) {
+    const line = linesToBuild[lineIdx]
+    const pId = nextId()
+    const childIds = []
+    const previewParts = []
+
+    const tokens = parseInlineMarkdownTokens(line)
+    for (const tok of tokens) {
+      if (tok.kind === 'text' || tok.kind === 'bold') {
+        if (!tok.text) continue
+        const elId = nextId()
+        elements[elId] = {
+          tag: 1,
+          style: tok.kind === 'bold' ? { fontWeight: 'bold' } : {},
+          property: { text: { content: tok.text } },
+          childIds: [],
+        }
+        childIds.push(elId)
+        previewParts.push(tok.text)
+      } else if (tok.kind === 'link') {
+        const elId = nextId()
+        elements[elId] = {
+          tag: 6,
+          style: {},
+          property: { anchor: { href: tok.href, content: tok.label } },
+          childIds: [],
+        }
+        anchorIds.push(elId)
+        childIds.push(elId)
+        previewParts.push(tok.label)
+      } else if (tok.kind === 'at') {
+        const atRes = makeAtElement(tok.userId, tok.label)
+        if (atRes) {
+          childIds.push(atRes.elId)
+          previewParts.push(atRes.preview)
+        }
+      }
+    }
+
+    // 首段开头补齐尚未在行内出现的显式 mentions
+    if (lineIdx === 0 && extraMentions.length > 0) {
+      const prefixIds = []
+      const prefixPreview = []
+      for (const m of extraMentions) {
+        const key = m.userId.toLowerCase() === 'all' ? 'all' : m.userId
+        if (mentionedIds.has(key)) continue
+        const atRes = makeAtElement(m.userId, m.name)
+        if (atRes) {
+          prefixIds.push(atRes.elId)
+          prefixPreview.push(atRes.preview)
+          const spaceId = nextId()
+          elements[spaceId] = {
+            tag: 1,
+            style: {},
+            property: { text: { content: ' ' } },
+            childIds: [],
+          }
+          prefixIds.push(spaceId)
+          prefixPreview.push(' ')
+        }
+      }
+      if (prefixIds.length > 0) {
+        childIds.unshift(...prefixIds)
+        previewParts.unshift(...prefixPreview)
+      }
+    }
+
+    if (childIds.length === 0) {
+      const emptyId = nextId()
+      elements[emptyId] = {
+        tag: 1,
+        style: {},
+        property: { text: { content: '' } },
+        childIds: [],
+      }
+      childIds.push(emptyId)
+    }
+
+    elements[pId] = {
+      tag: 3,
+      style: {},
+      property: { paragraph: {} },
+      childIds,
+    }
+    paragraphIds.push(pId)
+    previewLines.push(previewParts.join(''))
+  }
+
+  elements[docsId] = {
+    tag: 22,
+    style: {},
+    property: { docs: {} },
+    childIds: paragraphIds,
+  }
+
+  const previewText = previewLines.join('\n').trim()
+  return {
+    richText: {
+      elementIds: [docsId],
+      innerText: previewText,
+      elements,
+      imageIds: [],
+      atIds,
+      anchorIds,
+      richTextVersion: 1,
+    },
+    previewText,
+    mentionsCount: atIds.length,
   }
 }

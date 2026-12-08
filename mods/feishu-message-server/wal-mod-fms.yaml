@@ -1,6 +1,6 @@
 id: feishu-message-server
 name: Feishu Message Server (FMS)
-description: 实时采集飞书消息（含话题群）至本地 SQLite，支持按群回填历史、用户身份邀请应用机器人进群与原生富文本发信，对外提供带鉴权的 REST 与 MCP 接口
+description: 实时采集飞书消息（含话题群）至本地 SQLite，支持按群回填历史、用户身份邀请应用机器人进群与发送消息卡片，对外提供带鉴权的 REST 与 MCP 接口
 author: wal
 service:
   command: node
@@ -31,14 +31,13 @@ asarPatches:
           const TOKEN = '{{WAL_SERVICE_TOKEN}}'
           const BASE_URL = `http://127.0.0.1:${PORT}`
           const ENDPOINT = `${BASE_URL}/ingest`
-          const BRIDGE_VERSION = '0.7.1'
+          const BRIDGE_VERSION = '0.8.0'
           const BRIDGE_CAPABILITIES = [
             'backfill_chat',
             'sync_chatters',
             'list_bots',
             'invite_bot',
             'send_card',
-            'send_message',
           ]
           const CMD_GET_CHAT_MESSAGES = '1020|im.v1.GetChatMessagesRequest|im.v1.GetChatMessagesResponse|1|GET_CHAT_MESSAGES'
           const CMD_MGET_CHATS = '2|im.v1.MGetChatsRequest|im.v1.MGetChatsResponse|1|MGET_CHATS'
@@ -46,8 +45,8 @@ asarPatches:
           const CMD_CHECK_CHATTERS_IN_CHAT = '1107|im.v1.CheckChattersInChatRequest|im.v1.CheckChattersInChatResponse|1|CHECK_CHATTERS_IN_CHAT'
           const CMD_GET_BOTS = '2038|contact.v1.GetBotsRequest|contact.v1.GetBotsResponse|1|GET_BOTS'
           const CMD_ADD_CHAT_CHATTERS = '2013|im.v1.AddChatChattersRequest|im.v1.AddChatChattersResponse|1|ADD_CHAT_CHATTERS'
-          const CMD_CREATE_QUASI_MESSAGE = '1001|im.v1.CreateQuasiMessageRequest|im.v1.CreateQuasiMessageResponse|1|CREATE_QUASI_MESSAGE'
-          const CMD_SEND_MESSAGE = '2003|im.v1.SendMessageRequest|im.v1.SendMessageResponse|1|SEND_MESSAGE'
+          const CMD_CARD_JSON_TO_PB = '7004|openplatform.v1.CardJsonToPBRequest|openplatform.v1.CardJsonToPBResponse|1|CARD_JSON_TO_PB'
+          const CMD_SEND_PREVIEW_CARD = '7005|openplatform.v1.SendPreviewCardRequest|openplatform.v1.SendPreviewCardResponse|1|SEND_PREVIEW_CARD'
           const DB_NAME = 'wal_fms_offline_queue'
           const STORE_NAME = 'pending'
           const MAX_QUEUE = 3000
@@ -550,62 +549,88 @@ asarPatches:
             })
           }
 
-          const runSendMessageTask = async (task) => {
+          function findSendCardEntry(sendCardInfos, chatId) {
+            if (!sendCardInfos) return null
+            if (Array.isArray(sendCardInfos)) {
+              return (
+                sendCardInfos.find((x) => String(x?.chatId || '') === chatId) ||
+                (sendCardInfos.length === 1 ? sendCardInfos[0] : null)
+              )
+            }
+            if (typeof sendCardInfos === 'object') {
+              if (sendCardInfos[chatId]) return sendCardInfos[chatId]
+              const vals = Object.values(sendCardInfos)
+              return vals.length === 1 ? vals[0] : null
+            }
+            return null
+          }
+
+          const runSendCardTask = async (task) => {
             const chatId = String(task.params?.chatId || '')
-            const richText = task.params?.richText
-            const rootId = String(task.params?.rootId || '')
-            const parentId = String(task.params?.parentId || '')
-            const threadId = String(task.params?.threadId || '')
-            const isReplyInThread = Boolean(task.params?.isReplyInThread)
-            const previewText = String(task.params?.previewText || '')
+            const appId = String(task.params?.appId || '')
+            const jsonStr = String(task.params?.cardJson || '')
+            const dryRun = Boolean(task.params?.dryRun)
             await reportTask(task.id, { status: 'running' })
 
-            if (!richText || typeof richText !== 'object') {
-              throw new Error('[step=1001 CREATE_QUASI_MESSAGE] missing richText payload')
-            }
-
-            const createPayload = {
-              channel: { id: chatId, type: 1 },
-              type: 2, // POST 原生富文本，无彩色标题栏、无分割线、无智能体脚标
-              content: {
-                title: '',
-                richText,
-              },
-              shouldNotify: true,
-            }
-            if (rootId) createPayload.rootId = rootId
-            if (parentId) createPayload.parentId = parentId
-            if (threadId) createPayload.threadId = threadId
-            // 注意：话题群（chatMode=3）内跟发回复不可设 isReplyInThread=true（服务端会报 5072 replyInThread not support chat）
-            if (isReplyInThread) createPayload.isReplyInThread = true
-
-            let quasiRes
+            let pbRes
             try {
-              quasiRes = await callSdk(CMD_CREATE_QUASI_MESSAGE, createPayload)
+              pbRes = await callSdk(CMD_CARD_JSON_TO_PB, {
+                jsonStr,
+                appId,
+                chatId,
+              })
             } catch (err) {
-              throw new Error(`[step=1001 CREATE_QUASI_MESSAGE] ${formatSdkError(err)}`)
+              throw new Error(`[step=7004 CARD_JSON_TO_PB] ${formatSdkError(err)}`)
             }
 
-            const quasiMap = quasiRes?.entity?.quasiMessages || {}
-            const cid = String(quasiRes?.cid || Object.keys(quasiMap)[0] || '')
-            if (!cid) {
-              throw new Error('[step=1001 CREATE_QUASI_MESSAGE] 飞书客户端未返回有效 cid')
+            if (Number(pbRes?.status) !== 0 || !pbRes?.cardKey) {
+              const detail = pbRes?.msg || pbRes?.message || '卡片 JSON 转换失败，请检查卡片结构和 appId 权限'
+              throw new Error(`[step=7004 CARD_JSON_TO_PB] status=${pbRes?.status ?? 'unknown'}: ${detail}`)
+            }
+
+            if (dryRun) {
+              await reportTask(task.id, {
+                status: 'done',
+                result: {
+                  dryRun: true,
+                  chatId,
+                  appId,
+                  cardKey: pbRes.cardKey,
+                  cardVersion: pbRes?.cardContent?.cardVersion ?? null,
+                },
+              })
+              return
             }
 
             let sendRes
             try {
-              sendRes = await callSdk(CMD_SEND_MESSAGE, { cid })
+              sendRes = await callSdk(CMD_SEND_PREVIEW_CARD, {
+                cardKey: pbRes.cardKey,
+                chatIds: [chatId],
+                version: 2,
+              })
             } catch (err) {
-              throw new Error(`[step=2003 SEND_MESSAGE] ${formatSdkError(err)}`)
+              throw new Error(`[step=7005 SEND_PREVIEW_CARD] ${formatSdkError(err)}`)
             }
 
-            const msgObj = sendRes?.message || Object.values(sendRes?.entity?.messages || {})[0] || null
-            const messageId = String(sendRes?.messageId || sendRes?.id || msgObj?.id || '')
-            const resolvedThreadId = String(sendRes?.threadId || msgObj?.threadId || threadId || '')
+            const sendCardInfos = sendRes?.sendCardInfos ?? null
+            const entry = findSendCardEntry(sendCardInfos, chatId)
+            const openChatId = String(entry?.openChatId || '')
+            const openMessageId = String(entry?.openMessageId || '')
+            const messageId = String(entry?.messageId || '')
+            const entryStatus = entry?.status
 
-            if (sendRes?.entity?.messages && Object.keys(sendRes.entity.messages).length > 0) {
-              await postEvents([{ cmdValue: 2003, entity: sendRes.entity }]).catch(() => {})
-            } else if (knownTopicChatIds.has(chatId)) {
+            if (!entry || Number(entryStatus) !== 0) {
+              const reason = entry?.message || entry?.msg || entry?.errorMsg || '飞书服务端拒绝投递该卡片'
+              await reportTask(task.id, {
+                status: 'error',
+                result: { chatId, openChatId: openChatId || undefined, sendCardInfos },
+                error: `[step=7005 SEND_PREVIEW_CARD] chatId=${chatId} status=${entryStatus ?? 'missing'}: ${reason}`,
+              })
+              return
+            }
+
+            if (knownTopicChatIds.has(chatId)) {
               scheduleTopicLocalSync(chatId, 0)
             }
 
@@ -613,13 +638,14 @@ asarPatches:
               status: 'done',
               result: {
                 dryRun: false,
-                channel: 'send_message',
-                msgType: 'POST',
                 chatId,
-                cid,
+                openChatId: openChatId || undefined,
+                openMessageId: openMessageId || undefined,
                 messageId: messageId || undefined,
-                threadId: resolvedThreadId || undefined,
-                previewText,
+                appId,
+                cardKey: pbRes.cardKey,
+                status: 0,
+                sendCardInfos,
               },
             })
           }
@@ -773,8 +799,8 @@ asarPatches:
                     await runListBotsTask(task)
                   } else if (task.type === 'invite_bot') {
                     await runInviteBotTask(task)
-                  } else if (task.type === 'send_message' || task.type === 'send_card') {
-                    await runSendMessageTask(task)
+                  } else if (task.type === 'send_card') {
+                    await runSendCardTask(task)
                   } else {
                     await reportTask(task.id, { status: 'error', error: `Unsupported task: ${task.type}` })
                   }

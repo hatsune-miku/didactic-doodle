@@ -822,7 +822,7 @@ describe('Feishu Message Server (FMS)', () => {
         'X-FMS-Ingest-Token': 'act-ingest',
         Origin: 'file://',
       }
-      const newBridgePollUrl = `${actBase}/bridge/tasks?bridgeVersion=0.7.0&capabilities=backfill_chat,sync_chatters,list_bots,invite_bot,send_card,send_message`
+      const newBridgePollUrl = `${actBase}/bridge/tasks?bridgeVersion=0.8.0&capabilities=backfill_chat,sync_chatters,list_bots,invite_bot,send_card`
 
       // 1. Offline bridge returns 503
       const offRes = await fetch(`${actBase}/api/bots`, { headers: roHeaders })
@@ -844,7 +844,7 @@ describe('Feishu Message Server (FMS)', () => {
       assert.equal(hb.status, 200)
       const freshHealth = await (await fetch(`${actBase}/health`)).json()
       assert.equal(freshHealth.bridgeOutdated, false)
-      assert.equal(freshHealth.bridgeVersion, '0.7.0')
+      assert.equal(freshHealth.bridgeVersion, '0.8.0')
 
       // 4. Read-only token is blocked with 403 on write endpoints & MCP write tools
       const roInvite = await fetch(`${actBase}/api/chats/71001/bots`, {
@@ -868,26 +868,22 @@ describe('Feishu Message Server (FMS)', () => {
       assert.equal(roMcpJson.result.isError, true)
       assert.match(roMcpJson.result.content[0].text, /只读令牌/)
 
-      // 5. Empty body returns 400; invalid open_id in <at> returns 400 with clear guidance
+      // 5. Missing card & text returns 400; default appId falls back to Miku (cli_a7451669221f100d)
       const emptyRes = await fetch(`${actBase}/api/chats/71001/card`, {
         method: 'POST',
         headers: rwHeaders,
-        body: JSON.stringify({
-          card: { header: { title: { tag: 'plain_text', content: '不会自动出现的标题' } }, elements: [] },
-        }),
+        body: JSON.stringify({}),
       })
       assert.equal(emptyRes.status, 400)
-      assert.match((await emptyRes.json()).error, /正文不能为空/)
 
-      const openIdAtRes = await fetch(`${actBase}/api/chats/71001/card`, {
-        method: 'POST',
-        headers: rwHeaders,
-        body: JSON.stringify({ text: '你好 <at id=ou_123456></at>' }),
-      })
-      assert.equal(openIdAtRes.status, 400)
-      assert.match((await openIdAtRes.json()).error, /64 位数字 userId/)
+      const cfgBefore = await (
+        await fetch(`${actBase}/api/config`, {
+          headers: { 'X-FMS-Admin-Token': 'act-admin' },
+        })
+      ).json()
+      assert.equal(cfgBefore.defaultCardAppId, 'cli_a7451669221f100d')
 
-      // 6. Admin PUT /api/config still works cleanly
+      // 6. Admin PUT /api/config overrides defaultCardAppId dynamically
       const setCfgRes = await fetch(`${actBase}/api/config`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json', 'X-FMS-Admin-Token': 'act-admin' },
@@ -966,73 +962,70 @@ describe('Feishu Message Server (FMS)', () => {
       assert.deepEqual(inviteData.newlyAdded, ['7001'])
       assert.equal(inviteData.chatterCount, 15)
 
-      // 9. POST /api/chats/:chatId/card compiles clean POST richText without appId, header title, or bot footer
+      // 9. POST /api/chats/:chatId/card auto-wraps bare card JSON into { msg_type: "interactive", card } envelope without adding header
       const cardObj = {
-        header: { title: { tag: 'plain_text', content: '绝不应自动出现的标题' } },
-        elements: [
-          {
-            tag: 'div',
-            text: {
-              tag: 'lark_md',
-              content: '上线确认 <at id=7369048451516825603>关镇</at> **已完成** [详情](https://example.com)',
-            },
-          },
-        ],
+        elements: [{ tag: 'div', text: { tag: 'lark_md', content: '素净测试卡片正文' } }],
       }
       const cardPromise = fetch(`${actBase}/api/chats/71001/card`, {
         method: 'POST',
         headers: rwHeaders,
-        body: JSON.stringify({ card: cardObj, threadId: '7700999' }),
+        body: JSON.stringify({ card: cardObj }),
       })
       await fulfillNextTask((t) => {
-        assert.equal(t.type, 'send_message')
-        assert.equal(t.params.threadId, '7700999')
-        assert.equal(t.params.previewText, '上线确认 @关镇 已完成 详情')
-        assert.ok(!t.params.previewText.includes('绝不应自动出现的标题'))
-        assert.equal(t.params.richText.atIds.length, 1)
-        assert.equal(t.params.richText.anchorIds.length, 1)
+        assert.equal(t.type, 'send_card')
+        assert.equal(t.params.appId, 'cli_default_app')
+        const sentEnvelope = JSON.parse(t.params.cardJson)
+        assert.equal(sentEnvelope.msg_type, 'interactive')
+        assert.equal(sentEnvelope.card.header, undefined)
+        assert.equal(sentEnvelope.card.elements[0].text.content, '素净测试卡片正文')
         return {
           status: 'done',
           result: {
             dryRun: false,
-            channel: 'send_message',
-            msgType: 'POST',
             chatId: '71001',
-            cid: 'cid_123',
+            openChatId: 'oc_abc123def456',
+            openMessageId: 'om_msg999',
             messageId: 'm_sent_1',
-            threadId: '7700999',
-            previewText: t.params.previewText,
+            appId: 'cli_default_app',
+            cardKey: 'ck_123',
+            status: 0,
           },
         }
       })
       const cardRes = await cardPromise
       assert.equal(cardRes.status, 200)
       const cardData = await cardRes.json()
-      assert.equal(cardData.channel, 'send_message')
-      assert.equal(cardData.messageId, 'm_sent_1')
-      assert.equal(cardData.threadId, '7700999')
+      assert.equal(cardData.openChatId, 'oc_abc123def456')
+      assert.equal(cardData.openMessageId, 'om_msg999')
 
-      // Verify openChatId search still works on /api/chats
-      actInstance.db.setChatOpenId('71001', 'oc_abc123def456')
+      // Verify openChatId persisted into /api/chats and searchable by oc_ ID
       const chatsRes = await fetch(`${actBase}/api/chats?q=oc_abc123def456`, { headers: roHeaders })
       const chatsData = await chatsRes.json()
       assert.equal(chatsData.chats.length, 1)
       assert.equal(chatsData.chats[0].chatId, '71001')
       assert.equal(chatsData.chats[0].openChatId, 'oc_abc123def456')
 
-      // 10. Bridge error on send_message returns 502 AND writes audit log
-      const failCardPromise = fetch(`${actBase}/api/chats/71002/messages`, {
+      // 10. Non-zero sendCardInfos status returns 502 (never ok: true) AND writes audit log
+      const failCardPromise = fetch(`${actBase}/api/chats/71002/card`, {
         method: 'POST',
         headers: rwHeaders,
-        body: JSON.stringify({ text: '测试失败上报' }),
+        body: JSON.stringify({ text: '快捷文本素净卡片', appId: 'cli_explicit' }),
       })
-      await fulfillNextTask(() => ({
-        status: 'error',
-        error: '[step=2003 SEND_MESSAGE] chatId=71002 failed',
-      }))
+      await fulfillNextTask((t) => {
+        assert.equal(t.params.appId, 'cli_explicit')
+        const env = JSON.parse(t.params.cardJson)
+        assert.equal(env.msg_type, 'interactive')
+        assert.equal(env.card.header, undefined)
+        assert.equal(env.card.elements[0].text.content, '快捷文本素净卡片')
+        return {
+          status: 'error',
+          result: { chatId: '71002', openChatId: 'oc_fail_chat' },
+          error: '[step=7005 SEND_PREVIEW_CARD] chatId=71002 status=230002: Bot not in chat',
+        }
+      })
       const failCardRes = await failCardPromise
       assert.equal(failCardRes.status, 502)
-      assert.match((await failCardRes.json()).error, /2003 SEND_MESSAGE/)
+      assert.match((await failCardRes.json()).error, /7005 SEND_PREVIEW_CARD/)
 
       // Verify audit logs recorded both success and error with token identity
       const auditRes = await fetch(`${actBase}/api/audit-logs?limit=10`, { headers: roHeaders })
@@ -1041,7 +1034,7 @@ describe('Feishu Message Server (FMS)', () => {
       assert.equal(auditData.logs.length, 3)
       assert.equal(auditData.logs[0].tokenName, 'agent-writer')
       assert.equal(auditData.logs[0].status, 'error')
-      assert.equal(auditData.logs[1].action, 'send_message')
+      assert.equal(auditData.logs[1].action, 'send_card')
       assert.equal(auditData.logs[1].status, 'ok')
     } finally {
       await actInstance.stop()
@@ -1283,8 +1276,8 @@ describe('Feishu Message Server (FMS)', () => {
       assert.equal(mcpSearchData.messages[0].senderType, 'bot')
       assert.equal(mcpSearchData.messages[0].isAtAll, true)
 
-      // 3. send_card (via native SEND_MESSAGE) idempotencyKey + topic group PUSH_THREADS (5028) + chatMode/isTopicGroup + card @name hydration
-      const pollUrl = `${v6Base}/bridge/tasks?bridgeVersion=0.7.0&capabilities=backfill_chat,sync_chatters,list_bots,invite_bot,send_card,send_message`
+      // 3. send_card (7004/7005 with Miku default appId + auto-envelope) idempotencyKey + topic group PUSH_THREADS (5028) + chatMode/isTopicGroup + card @name hydration
+      const pollUrl = `${v6Base}/bridge/tasks?bridgeVersion=0.8.0&capabilities=backfill_chat,sync_chatters,list_bots,invite_bot,send_card`
       await fetch(pollUrl, { headers: bridgeHeaders })
 
       // Ingest a PUSH_THREADS (5028) payload for a topic group (chatMode: 3) + card with atUsers-only @ name
@@ -1355,19 +1348,6 @@ describe('Feishu Message Server (FMS)', () => {
       assert.equal(thMsg.message.textContent, '你好 @关镇（cake） 请查收')
       assert.deepEqual(thMsg.message.mentions, [{ userId: '7369048451516825603', name: '关镇（cake）' }])
 
-      // dryRun returns compiled richText with auto-resolved chatter name (no bridge call)
-      const dryRes = await (
-        await fetch(`${v6Base}/api/chats/topic_chat_1/card`, {
-          method: 'POST',
-          headers: authHeaders,
-          body: JSON.stringify({ text: '请 <at id=7369048451516825603></at> 确认', dryRun: true }),
-        })
-      ).json()
-      assert.equal(dryRes.dryRun, true)
-      assert.equal(dryRes.channel, 'send_message')
-      assert.equal(dryRes.previewText, '请 @关镇（cake） 确认')
-      assert.equal(dryRes.mentionsCount, 1)
-
       let bridgeDispatches = 0
       const fulfillOne = async () => {
         for (let i = 0; i < 30; i++) {
@@ -1375,6 +1355,7 @@ describe('Feishu Message Server (FMS)', () => {
           if (poll.tasks.length > 0) {
             bridgeDispatches++
             const t = poll.tasks[0]
+            assert.equal(t.params.appId, 'cli_a7451669221f100d')
             await fetch(`${v6Base}/bridge/tasks/${t.id}/report`, {
               method: 'POST',
               headers: bridgeHeaders,
@@ -1382,12 +1363,13 @@ describe('Feishu Message Server (FMS)', () => {
                 status: 'done',
                 result: {
                   dryRun: false,
-                  channel: 'send_message',
-                  msgType: 'POST',
                   chatId: 'chat_a',
-                  cid: 'cid_idem_1',
+                  openChatId: 'oc_chat_a',
+                  openMessageId: 'om_idem_1',
                   messageId: 'm_idem_1',
-                  previewText: t.params.previewText,
+                  appId: t.params.appId,
+                  cardKey: 'ck_idem',
+                  status: 0,
                 },
               }),
             })
@@ -1398,7 +1380,7 @@ describe('Feishu Message Server (FMS)', () => {
         throw new Error('Bridge did not receive task')
       }
 
-      const cardBody = { elements: [{ tag: 'markdown', content: '巡检提醒内容' }] }
+      const cardBody = { elements: [{ tag: 'div', text: { tag: 'lark_md', content: '巡检提醒内容' } }] }
       const send1Promise = fetch(`${v6Base}/api/chats/chat_a/card`, {
         method: 'POST',
         headers: { ...authHeaders, 'Idempotency-Key': 'patrol-alert-001' },
@@ -1408,7 +1390,7 @@ describe('Feishu Message Server (FMS)', () => {
       const send1 = await send1Promise
       assert.equal(send1.status, 200)
       const send1Data = await send1.json()
-      assert.equal(send1Data.messageId, 'm_idem_1')
+      assert.equal(send1Data.openMessageId, 'om_idem_1')
       assert.equal(send1Data.idempotentReplay, undefined)
       assert.equal(bridgeDispatches, 1)
 
@@ -1421,7 +1403,7 @@ describe('Feishu Message Server (FMS)', () => {
       assert.equal(send2.status, 200)
       const send2Data = await send2.json()
       assert.equal(send2Data.idempotentReplay, true)
-      assert.equal(send2Data.messageId, 'm_idem_1')
+      assert.equal(send2Data.openMessageId, 'om_idem_1')
       assert.equal(bridgeDispatches, 1)
 
       // Same idempotencyKey with different content returns 409 Conflict
@@ -1429,7 +1411,7 @@ describe('Feishu Message Server (FMS)', () => {
         method: 'POST',
         headers: authHeaders,
         body: JSON.stringify({
-          card: { elements: [{ tag: 'markdown', content: '不同内容' }] },
+          card: { elements: [{ tag: 'div', text: { tag: 'lark_md', content: '不同内容' } }] },
           idempotencyKey: 'patrol-alert-001',
         }),
       })

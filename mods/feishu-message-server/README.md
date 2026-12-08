@@ -35,7 +35,7 @@
 - `GET /api/sync/tasks`：查看飞书桥接在线状态与最近同步任务
 - `GET /api/bots?q=&offset=0&count=20`：通过在线飞书客户端列出当前用户可见的应用机器人（`2038 GET_BOTS`，支持关键词 `q` 自动翻页筛选，返回 `botId`、文本 `description` 与关联 `appId`）
 - `POST /api/chats/:chatId/bots`（需 `scope=write` 令牌，写操作独立限流 10 次/60s）：以当前用户身份邀请应用机器人进群（`1107` 检查在群 + `2013 ADD_CHAT_CHATTERS` + `2 MGET_CHATS`，返回 `alreadyInChat`、`newlyAdded`、`verifiedInChat`、`chatterCount`）
-- `POST /api/chats/:chatId/card`（别名 `POST /api/chats/:chatId/messages`，需 `scope=write` 令牌，写操作独立限流 10 次/60s）：以当前用户身份发送素净富文本消息（统一走飞书原生 `1001 CREATE_QUASI_MESSAGE` → `2003 SEND_MESSAGE`，无彩色标题栏、无分割线、无智能体脚标、无需 `appId`）；支持直接传 `text`（支持 `**加粗**`、`[文案](url)`、`<at id=64位userId>姓名</at>`、`<at id=all></at>`）或素净 `card` JSON，支持话题群新建话题与传 `threadId`/`parentId`/`rootId` 回复，支持 `idempotencyKey`（请求体或 `Idempotency-Key` / `X-Idempotency-Key` 请求头）与 `dryRun` 预检
+- `POST /api/chats/:chatId/card`（需 `scope=write` 令牌，写操作独立限流 10 次/60s）：以当前用户身份发送飞书消息卡片（`7004 CARD_JSON_TO_PB` → `7005 SEND_PREVIEW_CARD`）；默认使用 Miku 应用 `appId`（`cli_a7451669221f100d`，也可显式传入或在 WAL 面板覆盖默认 Card App ID），自动将裸卡片或快捷 `text` 包裹为 `{ msg_type: "interactive", card }` 信封且绝不自行添加 `header` 标题，支持 `idempotencyKey`（请求体或 `Idempotency-Key` / `X-Idempotency-Key` 请求头）与 `dryRun`，顶层返回并自动持久化 `openChatId` 与 `openMessageId`
 
 ## MCP 接入
 

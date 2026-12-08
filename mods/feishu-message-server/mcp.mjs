@@ -1,6 +1,6 @@
 const SERVER_INFO = {
   name: 'feishu-message-server',
-  version: '0.7.0',
+  version: '0.8.0',
 }
 
 const PROTOCOL_VERSION = '2025-03-26'
@@ -166,40 +166,27 @@ const TOOLS = [
   {
     name: 'fms_send_card',
     description:
-      '以当前登录飞书用户身份向目标会话发送素净富文本消息（需可写 Access Token，scope=write；统一走飞书原生 1001 CREATE_QUASI_MESSAGE -> 2003 SEND_MESSAGE 通道，无彩色标题栏、无分割线、无智能体脚标，无需 appId）。支持直接传 text（支持 **加粗**、[链接](url)、<at id=64位userId>姓名</at>、<at id=all>所有人</at>）或素净 card JSON（自动提取正文元素且绝不自行输出标题），支持在话题群新建话题或传 threadId/parentId/rootId 进行回复，支持 idempotencyKey 幂等防重发与 dryRun 预检。',
+      '以当前登录飞书用户身份向目标会话发送飞书消息卡片（需可写 Access Token，scope=write；底层经 7004 CARD_JSON_TO_PB -> 7005 SEND_PREVIEW_CARD）。默认使用 Miku 应用 appId（cli_a7451669221f100d，也可在请求中指定其他 appId 或在 WAL 面板配置默认 Card App ID）。支持直接传素净 card（如 { elements: [{ tag: "div", text: { tag: "lark_md", content: "..." } }] }）或直接传 text，服务端自动补齐 { msg_type: "interactive", card } 信封且绝不自行添加 header 标题；成功时返回顶层 openChatId 与 openMessageId 并自动持久化，支持 dryRun 与 idempotencyKey。',
     inputSchema: {
       type: 'object',
       properties: {
-        chatId: { type: 'string', description: '目标会话的 64 位数字 chatId（普通群、私聊与话题群通用）' },
-        text: {
-          type: 'string',
-          description:
-            '可选正文文本/轻量 Markdown（支持 **加粗**、[文案](https://...)、<at id=64位userId>姓名</at> 与 <at id=all></at>）',
-        },
+        chatId: { type: 'string', description: '目标会话的 64 位数字 chatId' },
         card: {
           description:
-            '可选素净卡片 JSON 对象或字符串（提取 elements/body.elements 正文，不输出标题栏、分割线与智能体脚标）',
+            '飞书卡片 JSON 对象或 JSON 字符串（可传裸 { elements } 或完整 { msg_type: "interactive", card } 信封）',
         },
-        mentions: {
-          type: 'array',
-          items: {
-            type: 'object',
-            properties: {
-              userId: { type: 'string', description: '64 位数字 userId 或 all' },
-              name: { type: 'string', description: '可选显示姓名，省略时自动从本地 chatters 表查找' },
-            },
-            required: ['userId'],
-          },
-          description: '可选显式 @ 列表（若未在正文中写 <at> 标签，会自动加在首段开头）',
+        text: {
+          type: 'string',
+          description: '可选快捷正文（lark_md 格式），省略 card 时自动包装为无标题素净卡片',
         },
-        threadId: { type: 'string', description: '可选话题 ID（在话题群中回复指定话题时传入）' },
-        parentId: { type: 'string', description: '可选父消息 ID（引用回复时传入）' },
-        rootId: { type: 'string', description: '可选根消息 ID' },
-        appId: { type: 'string', description: '已废弃兼容参数（原生 SEND_MESSAGE 通道无需 appId，传入会被忽略）' },
+        appId: {
+          type: 'string',
+          description: '开放平台应用 appId（cli_xxx）；省略时使用 WAL 配置或默认 Miku appId（cli_a7451669221f100d）',
+        },
         dryRun: {
           type: 'boolean',
           default: false,
-          description: '设为 true 时仅编译校验 richText 并返回预览，不实际发送消息',
+          description: '设为 true 时仅执行 7004 转换校验并返回 cardKey，不实际发送卡片',
         },
         idempotencyKey: {
           type: 'string',
@@ -474,10 +461,7 @@ async function callTool(db, name, args = {}, syncController = null, verifiedToke
         chatId: args.chatId,
         card: args.card,
         text: args.text,
-        mentions: args.mentions,
-        threadId: args.threadId || '',
-        parentId: args.parentId || '',
-        rootId: args.rootId || '',
+        appId: args.appId,
         dryRun: Boolean(args.dryRun),
         idempotencyKey: args.idempotencyKey || '',
         verifiedToken,

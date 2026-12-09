@@ -814,6 +814,301 @@ export function extractMentions(raw) {
   return { mentions, isAtAll }
 }
 
+function buildImageDescriptor(imgObj, messageId = '') {
+  if (!imgObj || typeof imgObj !== 'object') {
+    return null
+  }
+  const defaultFsUnit = String(
+    imgObj.origin?.fsUnit ||
+      imgObj.fsUnit ||
+      imgObj.middle?.fsUnit ||
+      imgObj.middleWebp?.fsUnit ||
+      imgObj.thumbnail?.fsUnit ||
+      imgObj.thumbnailWebp?.fsUnit ||
+      ''
+  )
+  const defaultCrypto = String(
+    imgObj.origin?.crypto ||
+      imgObj.crypto ||
+      imgObj.middle?.crypto ||
+      imgObj.middleWebp?.crypto ||
+      imgObj.thumbnail?.crypto ||
+      imgObj.thumbnailWebp?.crypto ||
+      ''
+  )
+
+  const rawCandidates = [
+    {
+      key: imgObj.origin?.key || imgObj.originKey || imgObj.key || imgObj.token || '',
+      fsUnit: imgObj.origin?.fsUnit || defaultFsUnit,
+      crypto: imgObj.origin?.crypto || defaultCrypto,
+    },
+    {
+      key: imgObj.middle?.key || imgObj.middleKey || '',
+      fsUnit: imgObj.middle?.fsUnit || defaultFsUnit,
+      crypto: imgObj.middle?.crypto || defaultCrypto,
+    },
+    {
+      key: imgObj.middleWebp?.key || '',
+      fsUnit: imgObj.middleWebp?.fsUnit || defaultFsUnit,
+      crypto: imgObj.middleWebp?.crypto || defaultCrypto,
+    },
+    {
+      key: imgObj.thumbnail?.key || imgObj.thumbKey || '',
+      fsUnit: imgObj.thumbnail?.fsUnit || defaultFsUnit,
+      crypto: imgObj.thumbnail?.crypto || defaultCrypto,
+    },
+    {
+      key: imgObj.thumbnailWebp?.key || '',
+      fsUnit: imgObj.thumbnailWebp?.fsUnit || defaultFsUnit,
+      crypto: imgObj.thumbnailWebp?.crypto || defaultCrypto,
+    },
+  ]
+
+  const candidates = []
+  const seen = new Set()
+  for (const c of rawCandidates) {
+    const key = String(c.key || '').trim()
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    candidates.push({
+      key,
+      fsUnit: String(c.fsUnit || ''),
+      crypto: String(c.crypto || ''),
+    })
+  }
+  if (candidates.length === 0) {
+    return null
+  }
+  const width = Number(imgObj.origin?.width || imgObj.originWidth || imgObj.width || imgObj.middle?.width || 0) || 0
+  const height = Number(imgObj.origin?.height || imgObj.originHeight || imgObj.height || imgObj.middle?.height || 0) || 0
+  const alt = typeof imgObj.alt === 'string' ? imgObj.alt.trim() : ''
+  return {
+    key: candidates[0].key,
+    candidates,
+    width,
+    height,
+    alt,
+    messageId: String(messageId || ''),
+  }
+}
+
+function collectImagesFromRichText(richText, messageId, out) {
+  if (!richText || typeof richText !== 'object') return
+  const elements = richText.elements
+  if (!elements || typeof elements !== 'object') return
+  const orderedIds =
+    Array.isArray(richText.elementIds) && richText.elementIds.length > 0 ? richText.elementIds : Object.keys(elements)
+  const visited = new Set()
+
+  function walk(id) {
+    const key = String(id)
+    if (!key || visited.has(key)) return
+    const el = elements[key]
+    if (!el || typeof el !== 'object') return
+    visited.add(key)
+    if (Array.isArray(el.childIds) && el.childIds.length > 0) {
+      for (const childId of el.childIds) {
+        walk(childId)
+      }
+      return
+    }
+    const prop = el.property && typeof el.property === 'object' ? el.property : {}
+    const imgObj =
+      prop.image && typeof prop.image === 'object'
+        ? prop.image
+        : prop.img && typeof prop.img === 'object'
+          ? prop.img
+          : null
+    if (imgObj) {
+      const desc = buildImageDescriptor(imgObj, messageId)
+      if (desc) out.push(desc)
+    }
+  }
+
+  for (const id of orderedIds) {
+    walk(id)
+  }
+}
+
+function resolveCardImageNode(prop, imagesMap, messageId) {
+  const imageId = String(prop.imageID || prop.imageId || '').trim()
+  if (imageId && imagesMap && typeof imagesMap === 'object' && imagesMap[imageId]) {
+    const desc = buildImageDescriptor(imagesMap[imageId], messageId)
+    if (desc) return desc
+  }
+  const directKey = String(prop.imgKey || prop.imageKey || prop.key || prop.token || '').trim()
+  if (directKey) {
+    return buildImageDescriptor({ key: directKey, fsUnit: prop.fsUnit || '', crypto: prop.crypto || '' }, messageId)
+  }
+  return null
+}
+
+function collectImagesFromCardInline(nodes, imagesMap, messageId, out) {
+  if (!Array.isArray(nodes)) return
+  for (const node of nodes) {
+    if (!node || typeof node !== 'object') continue
+    const tag = String(node.tag || '').toLowerCase()
+    const prop = node.property && typeof node.property === 'object' ? node.property : {}
+    if (tag === 'img' || tag === 'image') {
+      const desc = resolveCardImageNode(prop, imagesMap, messageId)
+      if (desc) out.push(desc)
+    } else if (tag === 'markdown' && Array.isArray(prop.elements)) {
+      collectImagesFromCardInline(prop.elements, imagesMap, messageId, out)
+    } else if (tag === 'list') {
+      collectImagesFromCardBlock(node, imagesMap, messageId, out)
+    } else if (Array.isArray(prop.elements)) {
+      collectImagesFromCardInline(prop.elements, imagesMap, messageId, out)
+    }
+  }
+}
+
+function collectImagesFromCardBlock(node, imagesMap, messageId, out) {
+  if (!node) return
+  if (Array.isArray(node)) {
+    for (const item of node) collectImagesFromCardBlock(item, imagesMap, messageId, out)
+    return
+  }
+  if (typeof node !== 'object') return
+  const tag = String(node.tag || '').toLowerCase()
+  const prop = node.property && typeof node.property === 'object' ? node.property : {}
+
+  if (tag === 'img' || tag === 'image') {
+    const desc = resolveCardImageNode(prop, imagesMap, messageId)
+    if (desc) out.push(desc)
+    return
+  }
+  if (tag === 'markdown') {
+    if (Array.isArray(prop.elements)) collectImagesFromCardInline(prop.elements, imagesMap, messageId, out)
+    return
+  }
+  if (tag === 'div') {
+    if (prop.text) collectImagesFromCardBlock(prop.text, imagesMap, messageId, out)
+    if (Array.isArray(prop.fields)) {
+      for (const f of prop.fields) collectImagesFromCardBlock(f?.text || f, imagesMap, messageId, out)
+    }
+    if (Array.isArray(prop.elements)) collectImagesFromCardBlock(prop.elements, imagesMap, messageId, out)
+    return
+  }
+  if (tag === 'list') {
+    const items = Array.isArray(prop.items) ? prop.items : []
+    for (const item of items) {
+      if (Array.isArray(item?.elements)) {
+        collectImagesFromCardInline(item.elements, imagesMap, messageId, out)
+      } else {
+        collectImagesFromCardBlock(item, imagesMap, messageId, out)
+      }
+    }
+    return
+  }
+  if (tag === 'column_set') {
+    const cols = Array.isArray(prop.columns) ? prop.columns : []
+    for (const col of cols) collectImagesFromCardBlock(col, imagesMap, messageId, out)
+    return
+  }
+  if (tag === 'column' || tag === 'body' || tag === 'form') {
+    const elems = Array.isArray(prop.elements) ? prop.elements : Array.isArray(node.elements) ? node.elements : []
+    collectImagesFromCardBlock(elems, imagesMap, messageId, out)
+    return
+  }
+  if (tag === 'collapsible_panel') {
+    if (prop.header) collectImagesFromCardBlock(prop.header?.title || prop.header, imagesMap, messageId, out)
+    if (Array.isArray(prop.elements)) collectImagesFromCardBlock(prop.elements, imagesMap, messageId, out)
+    return
+  }
+  if (tag === 'note') {
+    if (Array.isArray(prop.elements)) collectImagesFromCardInline(prop.elements, imagesMap, messageId, out)
+    return
+  }
+  if (Array.isArray(prop.elements)) {
+    collectImagesFromCardBlock(prop.elements, imagesMap, messageId, out)
+  } else if (Array.isArray(node.elements)) {
+    collectImagesFromCardBlock(node.elements, imagesMap, messageId, out)
+  }
+}
+
+/**
+ * 按与 extractReadableText 完全一致的顺序提取单条消息正文里的全部图片元数据。
+ * 索引 i 对应 textContent 中第 i 个 [图片] 占位符（从 0 开始）。
+ */
+export function extractMessageImages(raw) {
+  const out = []
+  if (!raw || typeof raw !== 'object' || raw.isRecalled) {
+    return out
+  }
+  const content = raw.content
+  if (!content || typeof content !== 'object') {
+    return out
+  }
+  const messageId = String(raw.id || raw.messageId || '')
+  const msgType = normalizeMsgType(raw.type)
+
+  if (msgType === 'IMAGE') {
+    const desc = buildImageDescriptor(content.image || content.imageSet || content, messageId)
+    if (desc) out.push(desc)
+    return out
+  }
+
+  if (msgType === 'TEXT' || msgType === 'POST') {
+    collectImagesFromRichText(content.richText, messageId, out)
+    return out
+  }
+
+  if (msgType === 'CARD') {
+    const cc = content.cardContent
+    if (cc && typeof cc === 'object') {
+      const imagesMap = cc.jsonAttachment?.images || null
+      let parsedBody = null
+      if (typeof cc.jsonBody === 'string' && cc.jsonBody.trim().startsWith('{')) {
+        try {
+          parsedBody = JSON.parse(cc.jsonBody)
+        } catch {}
+      } else if (cc.jsonBody && typeof cc.jsonBody === 'object') {
+        parsedBody = cc.jsonBody
+      }
+      if (parsedBody) {
+        const v2Text = extractCardV2Json(parsedBody, cc.jsonAttachment?.atUsers)
+        const summaryText = extractCardSummary(cc)
+        const usedSummaryFallback =
+          isOnlyFooterOrPlaceholder(v2Text, parsedBody) && summaryText && summaryText.length > v2Text.length
+        if (!usedSummaryFallback) {
+          const primaryBody = parsedBody.newBody || parsedBody.body
+          if (primaryBody) {
+            collectImagesFromCardBlock(primaryBody, imagesMap, messageId, out)
+          } else if (Array.isArray(parsedBody.elements)) {
+            collectImagesFromCardBlock(parsedBody.elements, imagesMap, messageId, out)
+          }
+        }
+      }
+      if (cc.richtext) {
+        collectImagesFromRichText(cc.richtext, messageId, out)
+      }
+    }
+    if (content.richText) {
+      collectImagesFromRichText(content.richText, messageId, out)
+    }
+    return out
+  }
+
+  if (msgType === 'MERGE_FORWARD') {
+    const subMessages = Array.isArray(content.mergeForwardContent?.messages)
+      ? content.mergeForwardContent.messages
+      : []
+    for (const sub of subMessages.slice(0, 6)) {
+      const subImgs = extractMessageImages(sub)
+      for (const img of subImgs) {
+        out.push(img)
+      }
+    }
+    return out
+  }
+
+  if (content.richText) {
+    collectImagesFromRichText(content.richText, messageId, out)
+  }
+  return out
+}
+
 /**
  * 从单条消息体中提取内嵌联系人信息（如 @ 提及的 userId/content、合并转发内的 chatters 等）。
  */

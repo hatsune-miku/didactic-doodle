@@ -1565,10 +1565,9 @@ export class FmsDatabase {
   }
 
   getMessageById(messageId, includeRaw = true) {
-    const row =
-      this.db
-        .prepare(
-          `SELECT
+    const id = String(messageId || '').trim()
+    if (!id) return null
+    const baseSql = `SELECT
              m.message_id AS messageId,
              m.seq AS seq,
              m.open_message_id AS openMessageId,
@@ -1595,10 +1594,11 @@ export class FmsDatabase {
            LEFT JOIN chats c ON c.chat_id = m.chat_id
            LEFT JOIN chatters ch ON ch.chatter_id = m.sender_id
            LEFT JOIN messages pm ON pm.message_id = m.parent_id
-           LEFT JOIN chatters pch ON pch.chatter_id = pm.sender_id
-           WHERE m.message_id = ?`
-        )
-        .get(String(messageId)) || null
+           LEFT JOIN chatters pch ON pch.chatter_id = pm.sender_id`
+    let row = this.db.prepare(`${baseSql} WHERE m.message_id = ?`).get(id) || null
+    if (!row && id.startsWith('om_')) {
+      row = this.db.prepare(`${baseSql} WHERE m.open_message_id = ?`).get(id) || null
+    }
 
     if (!row) return null
     const hydrated = this.hydrateMessageRow(row)

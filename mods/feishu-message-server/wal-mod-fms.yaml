@@ -31,13 +31,14 @@ asarPatches:
           const TOKEN = '{{WAL_SERVICE_TOKEN}}'
           const BASE_URL = `http://127.0.0.1:${PORT}`
           const ENDPOINT = `${BASE_URL}/ingest`
-          const BRIDGE_VERSION = '0.8.1'
+          const BRIDGE_VERSION = '0.9.0'
           const BRIDGE_CAPABILITIES = [
             'backfill_chat',
             'sync_chatters',
             'list_bots',
             'invite_bot',
             'send_card',
+            'fetch_image',
           ]
           const CMD_GET_CHAT_MESSAGES = '1020|im.v1.GetChatMessagesRequest|im.v1.GetChatMessagesResponse|1|GET_CHAT_MESSAGES'
           const CMD_MGET_CHATS = '2|im.v1.MGetChatsRequest|im.v1.MGetChatsResponse|1|MGET_CHATS'
@@ -47,6 +48,7 @@ asarPatches:
           const CMD_ADD_CHAT_CHATTERS = '2013|im.v1.AddChatChattersRequest|im.v1.AddChatChattersResponse|1|ADD_CHAT_CHATTERS'
           const CMD_CARD_JSON_TO_PB = '7004|openplatform.v1.CardJsonToPBRequest|openplatform.v1.CardJsonToPBResponse|1|CARD_JSON_TO_PB'
           const CMD_SEND_PREVIEW_CARD = '7005|openplatform.v1.SendPreviewCardRequest|openplatform.v1.SendPreviewCardResponse|1|SEND_PREVIEW_CARD'
+          const CMD_GET_RESOURCE_WITH_FS_UNIT = '1153|media.v1.GetResourceWithFsUnitRequest|media.v1.GetResourceWithFsUnitResponse|1|GET_RESOURCE_WITH_FS_UNIT'
           const DB_NAME = 'wal_fms_offline_queue'
           const STORE_NAME = 'pending'
           const MAX_QUEUE = 3000
@@ -930,6 +932,224 @@ asarPatches:
             })
           }
 
+          const detectImageMime = (bytes) => {
+            if (!bytes || bytes.length < 4) return ''
+            if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png'
+            if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg'
+            if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) return 'image/gif'
+            if (
+              bytes.length >= 12 &&
+              bytes[0] === 0x52 &&
+              bytes[1] === 0x49 &&
+              bytes[2] === 0x46 &&
+              bytes[3] === 0x46 &&
+              bytes[8] === 0x57 &&
+              bytes[9] === 0x45 &&
+              bytes[10] === 0x42 &&
+              bytes[11] === 0x50
+            ) {
+              return 'image/webp'
+            }
+            return ''
+          }
+
+          const bytesToBase64 = (bytes) => {
+            let binary = ''
+            const chunk = 0x8000
+            for (let i = 0; i < bytes.length; i += chunk) {
+              binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk))
+            }
+            return btoa(binary)
+          }
+
+          const transcodeToPngOrJpeg = async (source, maxBytes = 8 * 1024 * 1024) => {
+            let bitmap = null
+            let width = 0
+            let height = 0
+            try {
+              if (typeof Blob !== 'undefined' && source instanceof Blob && typeof createImageBitmap === 'function') {
+                bitmap = await createImageBitmap(source)
+                width = bitmap.width
+                height = bitmap.height
+              } else if (source && source.naturalWidth && source.naturalHeight) {
+                width = source.naturalWidth
+                height = source.naturalHeight
+              } else {
+                throw new Error('Unsupported image source for transcode')
+              }
+              const canvas = document.createElement('canvas')
+              canvas.width = width
+              canvas.height = height
+              const ctx = canvas.getContext('2d')
+              ctx.drawImage(bitmap || source, 0, 0)
+              const toBlobAsync = (mime, quality) =>
+                new Promise((resolve) => {
+                  try {
+                    canvas.toBlob((b) => resolve(b), mime, quality)
+                  } catch {
+                    resolve(null)
+                  }
+                })
+              let outBlob = await toBlobAsync('image/png')
+              let outMime = 'image/png'
+              if (!outBlob || outBlob.size > 4 * 1024 * 1024) {
+                const jpgBlob = await toBlobAsync('image/jpeg', 0.92)
+                if (jpgBlob && (!outBlob || jpgBlob.size < outBlob.size)) {
+                  outBlob = jpgBlob
+                  outMime = 'image/jpeg'
+                }
+              }
+              if (!outBlob || outBlob.size === 0) {
+                throw new Error('Canvas failed to encode image')
+              }
+              if (outBlob.size > maxBytes) {
+                const jpgSmall = await toBlobAsync('image/jpeg', 0.82)
+                if (jpgSmall && jpgSmall.size > 0) {
+                  outBlob = jpgSmall
+                  outMime = 'image/jpeg'
+                }
+              }
+              const outBytes = new Uint8Array(await outBlob.arrayBuffer())
+              return { bytes: outBytes, contentType: outMime, width, height }
+            } finally {
+              if (bitmap && typeof bitmap.close === 'function') bitmap.close()
+            }
+          }
+
+          const loadImageElement = (url, timeoutMs = 15000) =>
+            new Promise((resolve, reject) => {
+              const img = new Image()
+              let done = false
+              const timer = setTimeout(() => {
+                if (done) return
+                done = true
+                reject(new Error('Image element load timed out'))
+              }, timeoutMs)
+              img.onload = () => {
+                if (done) return
+                done = true
+                clearTimeout(timer)
+                resolve(img)
+              }
+              img.onerror = () => {
+                if (done) return
+                done = true
+                clearTimeout(timer)
+                reject(new Error('Image element failed to load'))
+              }
+              img.src = url
+            })
+
+          const buildNativeImageUrl = (candidate, messageId) => {
+            const params = new URLSearchParams()
+            params.set('key', candidate.key)
+            params.set('resource_type', 'image')
+            if (candidate.fsUnit) params.set('fs_unit', candidate.fsUnit)
+            if (candidate.crypto) params.set('crypto', candidate.crypto)
+            if (messageId) params.set('message_id', messageId)
+            return `native-resource://sdk/image?${params.toString()}`
+          }
+
+          const runFetchImageTask = async (task) => {
+            const messageId = String(task.params?.messageId || '')
+            const candidates = Array.isArray(task.params?.candidates) ? task.params.candidates : []
+            if (candidates.length === 0) {
+              throw new Error('No image candidates provided')
+            }
+            await reportTask(task.id, { status: 'running' })
+            let lastErr = 'Failed to fetch image from Feishu'
+
+            for (const cand of candidates) {
+              const key = String(cand?.key || '').trim()
+              if (!key) continue
+              const fsUnit = String(cand?.fsUnit || '').trim()
+              const cryptoStr = String(cand?.crypto || '').trim()
+              const nativeUrl = buildNativeImageUrl({ key, fsUnit, crypto: cryptoStr }, messageId)
+
+              // 路径 1：直接通过飞书 Electron native-resource://sdk/image 拉取并解密原始字节
+              try {
+                const res = await fetch(nativeUrl)
+                if (res.ok) {
+                  const bytes = new Uint8Array(await res.arrayBuffer())
+                  if (bytes.length > 0) {
+                    const mime = detectImageMime(bytes)
+                    if ((mime === 'image/png' || mime === 'image/jpeg') && bytes.length <= 8 * 1024 * 1024) {
+                      await reportTask(task.id, {
+                        status: 'done',
+                        result: {
+                          key,
+                          contentType: mime,
+                          base64: bytesToBase64(bytes),
+                        },
+                      })
+                      return
+                    }
+                    // WebP / GIF / 超大图自动转为 PNG 或 JPEG
+                    const converted = await transcodeToPngOrJpeg(
+                      new Blob([bytes], { type: mime || 'application/octet-stream' })
+                    )
+                    await reportTask(task.id, {
+                      status: 'done',
+                      result: {
+                        key,
+                        contentType: converted.contentType,
+                        width: converted.width,
+                        height: converted.height,
+                        base64: bytesToBase64(converted.bytes),
+                      },
+                    })
+                    return
+                  }
+                } else {
+                  lastErr = `native-resource fetch HTTP ${res.status} (${key})`
+                }
+              } catch (err) {
+                lastErr = `native-resource fetch error (${key}): ${formatSdkError(err)}`
+              }
+
+              // 路径 2：回退用 <img> + <canvas> 渲染并导出 PNG/JPEG
+              if (typeof Image === 'function' && typeof document !== 'undefined') {
+                try {
+                  const imgEl = await loadImageElement(nativeUrl)
+                  const converted = await transcodeToPngOrJpeg(imgEl)
+                  await reportTask(task.id, {
+                    status: 'done',
+                    result: {
+                      key,
+                      contentType: converted.contentType,
+                      width: converted.width,
+                      height: converted.height,
+                      base64: bytesToBase64(converted.bytes),
+                    },
+                  })
+                  return
+                } catch (err) {
+                  lastErr = `img/canvas fallback error (${key}): ${formatSdkError(err)}`
+                }
+              }
+
+              // 路径 3：回退调用 1153 GET_RESOURCE_WITH_FS_UNIT 获取本地缓存路径
+              try {
+                const res1153 = await callSdk(CMD_GET_RESOURCE_WITH_FS_UNIT, {
+                  key,
+                  resource: fsUnit ? { fsUnit } : {},
+                })
+                const filePath = String(res1153?.resource?.path || '')
+                if (filePath) {
+                  await reportTask(task.id, {
+                    status: 'done',
+                    result: { key, filePath },
+                  })
+                  return
+                }
+              } catch (err) {
+                lastErr = `[step=1153 GET_RESOURCE_WITH_FS_UNIT] ${formatSdkError(err)}`
+              }
+            }
+
+            throw new Error(lastErr)
+          }
+
           const syncChattersBatch = async (chatterIds) => {
             const unique = [...new Set((chatterIds || []).map((x) => String(x)).filter(Boolean))]
             let fetched = 0
@@ -1087,6 +1307,8 @@ asarPatches:
                     await runInviteBotTask(task)
                   } else if (task.type === 'send_card') {
                     await runSendCardTask(task)
+                  } else if (task.type === 'fetch_image') {
+                    await runFetchImageTask(task)
                   } else {
                     await reportTask(task.id, { status: 'error', error: `Unsupported task: ${task.type}` })
                   }

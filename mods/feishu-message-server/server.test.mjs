@@ -822,7 +822,7 @@ describe('Feishu Message Server (FMS)', () => {
         'X-FMS-Ingest-Token': 'act-ingest',
         Origin: 'file://',
       }
-      const newBridgePollUrl = `${actBase}/bridge/tasks?bridgeVersion=0.8.1&capabilities=backfill_chat,sync_chatters,list_bots,invite_bot,send_card`
+      const newBridgePollUrl = `${actBase}/bridge/tasks?bridgeVersion=0.9.0&capabilities=backfill_chat,sync_chatters,list_bots,invite_bot,send_card,fetch_image`
 
       // 1. Offline bridge returns 503
       const offRes = await fetch(`${actBase}/api/bots`, { headers: roHeaders })
@@ -844,7 +844,7 @@ describe('Feishu Message Server (FMS)', () => {
       assert.equal(hb.status, 200)
       const freshHealth = await (await fetch(`${actBase}/health`)).json()
       assert.equal(freshHealth.bridgeOutdated, false)
-      assert.equal(freshHealth.bridgeVersion, '0.8.1')
+      assert.equal(freshHealth.bridgeVersion, '0.9.0')
 
       // 4. Read-only token is blocked with 403 on write endpoints & MCP write tools
       const roInvite = await fetch(`${actBase}/api/chats/71001/bots`, {
@@ -1743,6 +1743,180 @@ describe('Feishu Message Server (FMS)', () => {
       )
     } finally {
       for (const id of activeTimers) clearTimeout(id)
+    }
+  })
+
+  it('serves GET /api/messages/:messageId/images/:index with read-only token, exact 0-based ordering, and 404 on missing index', async () => {
+    const imgInstance = createFmsServer({
+      port: 0,
+      dbPath: ':memory:',
+      ingestToken: 'img-ingest',
+      adminToken: 'img-admin',
+    })
+    const { host, port } = await imgInstance.start()
+    const imgBase = `http://${host}:${port}`
+    try {
+      const roTok = await (
+        await fetch(`${imgBase}/api/tokens`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-FMS-Admin-Token': 'img-admin' },
+          body: JSON.stringify({ name: 'desu-ro', scope: 'read' }),
+        })
+      ).json()
+      assert.equal(roTok.scope, 'read')
+      const roHeaders = { Authorization: `Bearer ${roTok.token}` }
+      const bridgeHeaders = {
+        'Content-Type': 'application/json',
+        'X-FMS-Ingest-Token': 'img-ingest',
+        Origin: 'file://',
+      }
+      const pollUrl = `${imgBase}/bridge/tasks?bridgeVersion=0.9.0&capabilities=backfill_chat,sync_chatters,list_bots,invite_bot,send_card,fetch_image`
+
+      // Ingest a POST message with 2 embedded images and a standalone IMAGE message
+      const ingRes = await fetch(`${imgBase}/ingest`, {
+        method: 'POST',
+        headers: bridgeHeaders,
+        body: JSON.stringify({
+          events: [
+            {
+              cmdValue: 5065,
+              entity: {
+                chats: { c_img: { id: 'c_img', name: '图片测试群', type: 2 } },
+                messages: {
+                  m_post_2img: {
+                    id: 'm_post_2img',
+                    chatId: 'c_img',
+                    fromId: 'u1',
+                    type: 2,
+                    createTime: '1765001000',
+                    content: {
+                      richText: {
+                        elementIds: ['1'],
+                        elements: {
+                          1: { tag: 22, property: { docs: {} }, childIds: ['2', '4', '5'] },
+                          2: { tag: 4, property: { figure: {} }, childIds: ['3'] },
+                          3: {
+                            tag: 2,
+                            property: {
+                              image: {
+                                originKey: 'img_v3_first_key',
+                                middleKey: 'img_v3_first_key_MIDDLE',
+                                fsUnit: '',
+                                middleWebp: {
+                                  key: 'img_v3_first_key_MIDDLE_WEBP',
+                                  fsUnit: 'eu_nc-cdn',
+                                  crypto: 'CRYPTO_FIRST==',
+                                },
+                              },
+                            },
+                            childIds: [],
+                          },
+                          4: {
+                            tag: 3,
+                            property: { paragraph: {} },
+                            childIds: ['4a'],
+                          },
+                          '4a': { tag: 1, property: { text: { content: '中间文字' } }, childIds: [] },
+                          5: { tag: 4, property: { figure: {} }, childIds: ['6'] },
+                          6: {
+                            tag: 2,
+                            property: {
+                              image: {
+                                originKey: 'img_v3_second_key',
+                                origin: { key: 'img_v3_second_key', fsUnit: 'eu_nc-cdn', crypto: 'CRYPTO_SECOND==' },
+                              },
+                            },
+                            childIds: [],
+                          },
+                        },
+                      },
+                    },
+                  },
+                  m_text_only: {
+                    id: 'm_text_only',
+                    chatId: 'c_img',
+                    fromId: 'u1',
+                    type: 4,
+                    createTime: '1765001010',
+                    content: { text: '纯文字消息' },
+                  },
+                },
+              },
+            },
+          ],
+        }),
+      })
+      assert.equal(ingRes.status, 200)
+
+      // Unauthorized request is rejected with 401
+      const unauth = await fetch(`${imgBase}/api/messages/m_post_2img/images/0`)
+      assert.equal(unauth.status, 401)
+
+      // Missing message, text-only message, out-of-range index, invalid index all return 404
+      assert.equal((await fetch(`${imgBase}/api/messages/no_such_msg/images/0`, { headers: roHeaders })).status, 404)
+      assert.equal((await fetch(`${imgBase}/api/messages/m_text_only/images/0`, { headers: roHeaders })).status, 404)
+      assert.equal((await fetch(`${imgBase}/api/messages/m_post_2img/images/2`, { headers: roHeaders })).status, 404)
+      assert.equal((await fetch(`${imgBase}/api/messages/m_post_2img/images/-1`, { headers: roHeaders })).status, 404)
+      assert.equal((await fetch(`${imgBase}/api/messages/m_post_2img/images/abc`, { headers: roHeaders })).status, 404)
+
+      // Register online bridge
+      await fetch(pollUrl, { headers: bridgeHeaders })
+
+      const fulfillFetchImage = async (handler) => {
+        for (let i = 0; i < 30; i++) {
+          const poll = await (await fetch(pollUrl, { headers: bridgeHeaders })).json()
+          if (poll.tasks.length > 0) {
+            const t = poll.tasks[0]
+            const report = handler(t)
+            await fetch(`${imgBase}/bridge/tasks/${t.id}/report`, {
+              method: 'POST',
+              headers: bridgeHeaders,
+              body: JSON.stringify(report),
+            })
+            return t
+          }
+          await new Promise((r) => setTimeout(r, 15))
+        }
+        throw new Error('Bridge did not observe fetch_image task')
+      }
+
+      // Fetch index 0 (PNG) with read-only token
+      const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d])
+      const p0 = fetch(`${imgBase}/api/messages/m_post_2img/images/0`, { headers: roHeaders })
+      await fulfillFetchImage((t) => {
+        assert.equal(t.type, 'fetch_image')
+        assert.equal(t.params.messageId, 'm_post_2img')
+        assert.equal(t.params.candidates[0].key, 'img_v3_first_key')
+        assert.equal(t.params.candidates[0].fsUnit, 'eu_nc-cdn')
+        assert.equal(t.params.candidates[0].crypto, 'CRYPTO_FIRST==')
+        return {
+          status: 'done',
+          result: { key: 'img_v3_first_key', contentType: 'image/png', base64: fakePng.toString('base64') },
+        }
+      })
+      const r0 = await p0
+      assert.equal(r0.status, 200)
+      assert.equal(r0.headers.get('content-type'), 'image/png')
+      assert.deepEqual(Buffer.from(await r0.arrayBuffer()), fakePng)
+
+      // Fetch index 1 (JPEG) with read-only token
+      const fakeJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46])
+      const p1 = fetch(`${imgBase}/api/messages/m_post_2img/images/1`, { headers: roHeaders })
+      await fulfillFetchImage((t) => {
+        assert.equal(t.type, 'fetch_image')
+        assert.equal(t.params.candidates[0].key, 'img_v3_second_key')
+        assert.equal(t.params.candidates[0].crypto, 'CRYPTO_SECOND==')
+        return {
+          status: 'done',
+          result: { key: 'img_v3_second_key', contentType: 'image/jpeg', base64: fakeJpg.toString('base64') },
+        }
+      })
+      const r1 = await p1
+      assert.equal(r1.status, 200)
+      assert.equal(r1.headers.get('content-type'), 'image/jpeg')
+      assert.deepEqual(Buffer.from(await r1.arrayBuffer()), fakeJpg)
+    } finally {
+      await imgInstance.stop()
     }
   })
 

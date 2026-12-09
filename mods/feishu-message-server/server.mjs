@@ -6,11 +6,11 @@ import { fileURLToPath } from 'node:url'
 
 import { FmsDatabase } from './db.mjs'
 import { handleMcpRequest } from './mcp.mjs'
-import { parseIngestPayload } from './parser.mjs'
+import { extractMessageImages, parseIngestPayload } from './parser.mjs'
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url))
 const UI_HTML_PATH = path.join(MODULE_DIR, 'ui.html')
-const MAX_BODY_BYTES = 10 * 1024 * 1024
+const MAX_BODY_BYTES = 16 * 1024 * 1024
 const MAX_CARD_JSON_BYTES = 256 * 1024
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 30 * 1000
 const DEFAULT_RATE_LIMIT_MAX = 60
@@ -18,10 +18,40 @@ const DEFAULT_WRITE_RATE_LIMIT_WINDOW_MS = 60 * 1000
 const DEFAULT_WRITE_RATE_LIMIT_MAX = 10
 const SYNC_TASK_STALE_MS = 60 * 1000
 const BRIDGE_ACTION_TIMEOUT_MS = 15 * 1000
-const SERVER_VERSION = '0.8.1'
+const IMAGE_FETCH_TIMEOUT_MS = 30 * 1000
+const MAX_IMAGE_CACHE_FILES = 200
+const SERVER_VERSION = '0.9.0'
 const BUILTIN_DEFAULT_CARD_APP_ID = 'cli_a7451669221f100d' // Miku 机器人 App ID
-const EXPECTED_BRIDGE_CAPABILITIES = ['backfill_chat', 'sync_chatters', 'list_bots', 'invite_bot', 'send_card']
+const EXPECTED_BRIDGE_CAPABILITIES = [
+  'backfill_chat',
+  'sync_chatters',
+  'list_bots',
+  'invite_bot',
+  'send_card',
+  'fetch_image',
+]
 const LEGACY_BRIDGE_CAPABILITIES = ['backfill_chat', 'sync_chatters']
+
+function detectImageContentType(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return ''
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png'
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg'
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) return 'image/gif'
+  if (
+    buf.length >= 12 &&
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return 'image/webp'
+  }
+  return ''
+}
 
 function createSlidingWindowLimiter(windowMs, maxRequests) {
   const buckets = new Map()
@@ -630,6 +660,100 @@ export function createFmsServer({
         if (cleanIdemKey) inFlightIdempotencyKeys.delete(cleanIdemKey)
       }
     },
+    async fetchImage({ messageId = '', candidates = [], cacheKey = '', timeoutMs = IMAGE_FETCH_TIMEOUT_MS } = {}) {
+      const cleanCandidates = Array.isArray(candidates)
+        ? candidates
+            .map((c) => ({
+              key: String(c?.key || '').trim(),
+              fsUnit: String(c?.fsUnit || '').trim(),
+              crypto: String(c?.crypto || '').trim(),
+            }))
+            .filter((c) => c.key)
+        : []
+      if (cleanCandidates.length === 0) {
+        const err = new Error('Image has no downloadable key')
+        err.status = 404
+        throw err
+      }
+
+      const effectiveCacheKey = String(cacheKey || cleanCandidates[0].key)
+      const cacheDir = db.dbPath !== ':memory:' ? path.join(path.dirname(db.dbPath), 'image-cache') : null
+      const hashName = crypto.createHash('sha256').update(effectiveCacheKey, 'utf8').digest('hex')
+
+      if (cacheDir) {
+        for (const [ext, mime] of [
+          ['png', 'image/png'],
+          ['jpg', 'image/jpeg'],
+        ]) {
+          const p = path.join(cacheDir, `${hashName}.${ext}`)
+          try {
+            if (fs.existsSync(p)) {
+              const buf = fs.readFileSync(p)
+              if (buf.length > 0) {
+                return { buffer: buf, contentType: detectImageContentType(buf) || mime, cached: true }
+              }
+            }
+          } catch {}
+        }
+      }
+
+      const result = await executeBridgeAction(
+        'fetch_image',
+        { messageId: String(messageId || ''), candidates: cleanCandidates },
+        timeoutMs
+      )
+
+      let buf = null
+      if (typeof result.base64 === 'string' && result.base64.length > 0) {
+        buf = Buffer.from(result.base64, 'base64')
+      } else if (typeof result.filePath === 'string' && result.filePath.trim()) {
+        try {
+          buf = fs.readFileSync(result.filePath.trim())
+        } catch (readErr) {
+          const err = new Error(`Failed to read fetched image file: ${String(readErr?.message || readErr)}`)
+          err.status = 502
+          throw err
+        }
+      }
+      if (!buf || buf.length === 0) {
+        const err = new Error('Feishu bridge returned empty image data')
+        err.status = 502
+        throw err
+      }
+      const detected = detectImageContentType(buf)
+      const contentType = detected || String(result.contentType || 'image/png')
+
+      if (cacheDir && (contentType === 'image/png' || contentType === 'image/jpeg')) {
+        try {
+          fs.mkdirSync(cacheDir, { recursive: true })
+          const ext = contentType === 'image/jpeg' ? 'jpg' : 'png'
+          fs.writeFileSync(path.join(cacheDir, `${hashName}.${ext}`), buf)
+          // 超过上限时按修改时间清理最旧缓存
+          const entries = fs.readdirSync(cacheDir)
+          if (entries.length > MAX_IMAGE_CACHE_FILES) {
+            const withStat = entries
+              .map((name) => {
+                const full = path.join(cacheDir, name)
+                try {
+                  return { full, mtimeMs: fs.statSync(full).mtimeMs }
+                } catch {
+                  return null
+                }
+              })
+              .filter(Boolean)
+              .sort((a, b) => a.mtimeMs - b.mtimeMs)
+            const excess = withStat.length - MAX_IMAGE_CACHE_FILES
+            for (let i = 0; i < excess; i++) {
+              try {
+                fs.unlinkSync(withStat[i].full)
+              } catch {}
+            }
+          }
+        } catch {}
+      }
+
+      return { buffer: buf, contentType, cached: false }
+    },
     waitForTask,
   }
 
@@ -1190,6 +1314,53 @@ export function createFmsServer({
 
       if (req.method === 'GET' && pathname.startsWith('/api/messages/')) {
         const rest = pathname.slice('/api/messages/'.length)
+        const imageMatch = /^([^/]+)\/images\/([^/]+)$/.exec(rest)
+        if (imageMatch) {
+          const messageId = decodeURIComponent(imageMatch[1])
+          const indexRaw = decodeURIComponent(imageMatch[2])
+          if (!/^\d+$/.test(indexRaw)) {
+            sendJson(res, 404, { error: 'Image not found' }, rateHeaders)
+            return
+          }
+          const imageIndex = Number(indexRaw)
+          const message = db.getMessageById(messageId, true)
+          if (!message || !message.rawJson) {
+            sendJson(res, 404, { error: 'Message not found' }, rateHeaders)
+            return
+          }
+          let rawObj = null
+          try {
+            rawObj = JSON.parse(message.rawJson)
+          } catch {}
+          if (!rawObj) {
+            sendJson(res, 404, { error: 'Image metadata unavailable' }, rateHeaders)
+            return
+          }
+          const images = extractMessageImages(rawObj)
+          const descriptor = images[imageIndex]
+          if (!descriptor) {
+            sendJson(res, 404, { error: `Image not found at index ${imageIndex}` }, rateHeaders)
+            return
+          }
+          try {
+            const fetched = await syncController.fetchImage({
+              messageId: descriptor.messageId || message.messageId,
+              candidates: descriptor.candidates,
+              cacheKey: descriptor.key,
+            })
+            res.writeHead(200, {
+              'Content-Type': fetched.contentType,
+              'Content-Length': String(fetched.buffer.length),
+              'Cache-Control': 'private, max-age=3600',
+              'X-FMS-Image-Cache': fetched.cached ? 'hit' : 'miss',
+              ...rateHeaders,
+            })
+            res.end(fetched.buffer)
+          } catch (err) {
+            sendJson(res, err?.status || 502, { error: String(err?.message || err) }, rateHeaders)
+          }
+          return
+        }
         if (rest.endsWith('/context')) {
           const messageId = decodeURIComponent(rest.slice(0, -'/context'.length))
           const ctx = db.getMessageContext(

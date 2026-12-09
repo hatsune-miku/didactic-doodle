@@ -18,7 +18,7 @@ const DEFAULT_WRITE_RATE_LIMIT_WINDOW_MS = 60 * 1000
 const DEFAULT_WRITE_RATE_LIMIT_MAX = 10
 const SYNC_TASK_STALE_MS = 60 * 1000
 const BRIDGE_ACTION_TIMEOUT_MS = 15 * 1000
-const SERVER_VERSION = '0.8.0'
+const SERVER_VERSION = '0.8.1'
 const BUILTIN_DEFAULT_CARD_APP_ID = 'cli_a7451669221f100d' // Miku 机器人 App ID
 const EXPECTED_BRIDGE_CAPABILITIES = ['backfill_chat', 'sync_chatters', 'list_bots', 'invite_bot', 'send_card']
 const LEGACY_BRIDGE_CAPABILITIES = ['backfill_chat', 'sync_chatters']
@@ -737,12 +737,16 @@ export function createFmsServer({
             pending.push(tasks[i])
           }
         }
-        sendJson(
-          res,
-          200,
-          { tasks: pending, excludedChatIds: db.getExcludedChatIds(), topicChatIds: db.getTopicChatIds() },
-          cors
-        )
+        const includeWatermarks = url.searchParams.get('includeWatermarks') === '1'
+        const payload = {
+          tasks: pending,
+          excludedChatIds: db.getExcludedChatIds(),
+          topicChatIds: db.getTopicChatIds(),
+        }
+        if (includeWatermarks) {
+          payload.chatWatermarks = db.getChatWatermarks(1000)
+        }
+        sendJson(res, 200, payload, cors)
         return
       }
 

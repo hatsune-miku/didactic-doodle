@@ -31,7 +31,7 @@ asarPatches:
           const TOKEN = '{{WAL_SERVICE_TOKEN}}'
           const BASE_URL = `http://127.0.0.1:${PORT}`
           const ENDPOINT = `${BASE_URL}/ingest`
-          const BRIDGE_VERSION = '0.8.0'
+          const BRIDGE_VERSION = '0.8.1'
           const BRIDGE_CAPABILITIES = [
             'backfill_chat',
             'sync_chatters',
@@ -52,108 +52,386 @@ asarPatches:
           const MAX_QUEUE = 3000
           let excludedChatIds = new Set()
           let knownTopicChatIds = new Set()
-          const lastTopicSyncTimers = new Map()
-          const lastTopicSyncedAt = new Map()
-          const lastTopicPosByChat = new Map()
+          const BOOT_AT = Date.now()
+          const chatTrack = new Map()
+          const pendingCatchupTimers = new Map()
+          const pendingCatchupHints = new Map()
+          const catchupQueue = []
+          const catchupQueuedSet = new Set()
+          let catchupDraining = false
+          let lastWatermarksFetchedAt = 0
 
-          const scheduleTopicLocalSync = (chatId, hintPos = 0) => {
-            const cid = String(chatId || '')
+          const toSec = (val) => {
+            const n = Number(val || 0)
+            if (!Number.isFinite(n) || n <= 0) return 0
+            return n >= 1e12 ? Math.floor(n / 1000) : Math.floor(n)
+          }
+
+          const getTrack = (cid) => {
+            let st = chatTrack.get(cid)
+            if (!st) {
+              st = {
+                maxPos: 0,
+                lastMsgSec: 0,
+                lastDirectAt: 0,
+                lastUnread: -1,
+                lastMsgId: '',
+                lastSyncAt: 0,
+                seeded: false,
+              }
+              chatTrack.set(cid, st)
+            }
+            return st
+          }
+
+          const seedChatWatermarks = (watermarks) => {
+            if (!watermarks || typeof watermarks !== 'object') return
+            for (const [cid, wm] of Object.entries(watermarks)) {
+              if (!cid || !wm || typeof wm !== 'object') continue
+              const st = getTrack(String(cid))
+              const pos = Number(wm.maxPos || 0)
+              const sec = toSec(wm.lastTime)
+              if (pos > st.maxPos) st.maxPos = pos
+              if (sec > st.lastMsgSec) st.lastMsgSec = sec
+              st.seeded = true
+            }
+          }
+
+          const recordIngestedMessages = (messagesMap, isDirectPush) => {
+            if (!messagesMap || typeof messagesMap !== 'object') return
+            const now = Date.now()
+            const touchedChats = new Set()
+            for (const m of Object.values(messagesMap)) {
+              if (!m || typeof m !== 'object') continue
+              const cid = String(m.chatId || m.channel?.id || '')
+              if (!cid) continue
+              const st = getTrack(cid)
+              const pos = Number(m.position || 0)
+              const sec = toSec(m.createTime)
+              if (pos > st.maxPos) st.maxPos = pos
+              if (sec > st.lastMsgSec) st.lastMsgSec = sec
+              if (isDirectPush) st.lastDirectAt = now
+              st.seeded = true
+              touchedChats.add(cid)
+            }
+            if (isDirectPush) {
+              for (const cid of touchedChats) {
+                const st = getTrack(cid)
+                const hint = pendingCatchupHints.get(cid)
+                if (!hint) continue
+                const posCovered = !hint.hintPos || st.maxPos >= hint.hintPos
+                const secCovered = !hint.displaySec || st.lastMsgSec >= hint.displaySec
+                if (!hint.force && posCovered && secCovered) {
+                  const timer = pendingCatchupTimers.get(cid)
+                  if (timer) {
+                    clearTimeout(timer)
+                    pendingCatchupTimers.delete(cid)
+                  }
+                  pendingCatchupHints.delete(cid)
+                }
+              }
+            }
+          }
+
+          const runSingleChatCatchup = async (cid, hint) => {
             if (!cid || excludedChatIds.has(cid)) return
-            const prevPos = lastTopicPosByChat.get(cid) || 0
-            if (hintPos > 0 && hintPos <= prevPos) return
-            if (hintPos > prevPos) lastTopicPosByChat.set(cid, hintPos)
-            if (lastTopicSyncTimers.has(cid)) return
-            const elapsed = Date.now() - (lastTopicSyncedAt.get(cid) || 0)
-            const delay = elapsed < 2000 ? 2000 - elapsed : 800
-            const timer = setTimeout(async () => {
-              lastTopicSyncTimers.delete(cid)
-              lastTopicSyncedAt.set(cid, Date.now())
-              try {
-                // 优先读取本地 Rust SDK 缓存（strategy: 2 = RETURN_LOCAL_DATA），零远端轰炸；若无新数据再回退 strategy: 3
-                let data = await callSdk(CMD_GET_CHAT_MESSAGES, {
+            const st = getTrack(cid)
+            // 若在防抖/排队期间 5065 已直接推送了覆盖该提示的消息，直接跳过
+            if (!hint.force && st.lastDirectAt >= (hint.triggeredAt || 0)) {
+              const posCovered = !hint.hintPos || st.maxPos >= hint.hintPos
+              const secCovered = !hint.displaySec || st.lastMsgSec >= hint.displaySec
+              if (posCovered && secCovered) return
+            }
+            const beforeMaxPos = st.maxPos
+            const beforeLastSec = st.lastMsgSec
+            st.lastSyncAt = Date.now()
+            try {
+              // 优先读取本地 Rust SDK 缓存（strategy: 2 = RETURN_LOCAL_DATA），零远端轰炸
+              let data = await callSdk(CMD_GET_CHAT_MESSAGES, {
+                chatId: cid,
+                scene: 1, // FIRST_SCREEN
+                count: 15,
+                strategy: 2, // RETURN_LOCAL_DATA
+                redundancyCount: 0,
+                needResponse: true,
+                subscribChatEvent: false,
+              })
+              let entity = data?.entity || {}
+              let msgs = entity.messages && typeof entity.messages === 'object' ? entity.messages : {}
+              let msgVals = Object.values(msgs)
+              let fetchedMaxPos = 0
+              let fetchedMaxSec = 0
+              for (const m of msgVals) {
+                const p = Number(m?.position || 0)
+                const s = toSec(m?.createTime)
+                if (p > fetchedMaxPos) fetchedMaxPos = p
+                if (s > fetchedMaxSec) fetchedMaxSec = s
+              }
+              // 若本地缓存为空、或尚未包含红点/信号指示的新消息，则回退一次 strategy: 3（SYNC_SERVER_DATA）
+              const localMissesHintPos = hint.hintPos > 0 && fetchedMaxPos < hint.hintPos
+              const localMissesHintSec = hint.displaySec > 0 && fetchedMaxSec < hint.displaySec
+              const localHasNoAdvance =
+                (beforeMaxPos > 0 && fetchedMaxPos <= beforeMaxPos) ||
+                (beforeMaxPos === 0 && beforeLastSec > 0 && fetchedMaxSec <= beforeLastSec)
+              const needServerSync = msgVals.length === 0 || localMissesHintPos || localMissesHintSec || localHasNoAdvance
+              if (needServerSync) {
+                data = await callSdk(CMD_GET_CHAT_MESSAGES, {
                   chatId: cid,
-                  scene: 1, // FIRST_SCREEN
+                  scene: 1,
                   count: 15,
-                  strategy: 2, // RETURN_LOCAL_DATA
+                  strategy: 3, // SYNC_SERVER_DATA
                   redundancyCount: 0,
                   needResponse: true,
                   subscribChatEvent: false,
                 })
-                let entity = data?.entity || {}
-                if (!entity.messages || Object.keys(entity.messages).length === 0) {
-                  data = await callSdk(CMD_GET_CHAT_MESSAGES, {
-                    chatId: cid,
-                    scene: 1,
-                    count: 15,
-                    strategy: 3, // SYNC_SERVER_DATA
-                    redundancyCount: 0,
-                    needResponse: true,
-                    subscribChatEvent: false,
-                  })
-                  entity = data?.entity || {}
+                entity = data?.entity || {}
+                msgs = entity.messages && typeof entity.messages === 'object' ? entity.messages : {}
+                msgVals = Object.values(msgs)
+              }
+              if (msgVals.length > 0) {
+                recordIngestedMessages(msgs, false)
+                const payload = {
+                  cmdValue: 1020,
+                  entity: {
+                    messages: msgs,
+                    chats: entity.chats || {},
+                    chatters: entity.chatters || {},
+                    chatChatters: entity.chatChatters || {},
+                  },
                 }
-                if (entity.messages && Object.keys(entity.messages).length > 0) {
-                  const maxPos = Object.values(entity.messages).reduce(
-                    (acc, m) => Math.max(acc, Number(m?.position || 0)),
-                    0
-                  )
-                  if (maxPos > (lastTopicPosByChat.get(cid) || 0)) {
-                    lastTopicPosByChat.set(cid, maxPos)
-                  }
-                  await postEvents([
-                    {
-                      cmdValue: 1020,
-                      entity: {
-                        messages: entity.messages || {},
-                        chats: entity.chats || {},
-                        chatters: entity.chatters || {},
-                        chatChatters: entity.chatChatters || {},
-                      },
-                    },
-                  ])
-                }
-              } catch {}
-            }, delay)
-            lastTopicSyncTimers.set(cid, timer)
+                postEvents([payload])
+                  .then(() => flushOffline())
+                  .catch(() => enqueueOffline(payload))
+              }
+            } catch {}
           }
 
-          const handleTopicSignalPush = (evt) => {
-            const d = evt?.data
-            if (!d || typeof d !== 'object') return
-            // 1. 5003 PUSH_CHATS: 检查 entity.chats 中 chatMode === 3 的话题群位置推进
-            const chats = d.entity?.chats || d.content?.chats || d.chats || null
+          const drainCatchupQueue = async () => {
+            if (catchupDraining) return
+            catchupDraining = true
+            try {
+              while (catchupQueue.length > 0) {
+                const cid = catchupQueue.shift()
+                catchupQueuedSet.delete(cid)
+                const hint = pendingCatchupHints.get(cid) || { hintPos: 0, displaySec: 0, force: false, triggeredAt: 0 }
+                pendingCatchupHints.delete(cid)
+                await runSingleChatCatchup(cid, hint)
+                if (catchupQueue.length > 0) {
+                  await sleep(300)
+                }
+              }
+            } finally {
+              catchupDraining = false
+            }
+          }
+
+          const scheduleChatCatchup = (chatId, opts = {}) => {
+            const cid = String(chatId || '')
+            if (!cid || excludedChatIds.has(cid)) return
+            const st = getTrack(cid)
+            const hintPos = Number(opts.hintPos || 0)
+            const displaySec = toSec(opts.displaySec)
+            const force = Boolean(opts.force)
+            const prevHint = pendingCatchupHints.get(cid)
+            const mergedHint = {
+              hintPos: Math.max(prevHint?.hintPos || 0, hintPos),
+              displaySec: Math.max(prevHint?.displaySec || 0, displaySec),
+              force: Boolean(prevHint?.force || force),
+              triggeredAt: prevHint?.triggeredAt || Date.now(),
+            }
+            pendingCatchupHints.set(cid, mergedHint)
+            if (pendingCatchupTimers.has(cid) || catchupQueuedSet.has(cid)) return
+            const elapsed = Date.now() - (st.lastSyncAt || 0)
+            const delay = elapsed < 2500 ? 2500 - elapsed : 1200
+            const timer = setTimeout(() => {
+              pendingCatchupTimers.delete(cid)
+              if (excludedChatIds.has(cid)) {
+                pendingCatchupHints.delete(cid)
+                return
+              }
+              if (catchupQueue.length >= 40 && !catchupQueuedSet.has(cid)) {
+                pendingCatchupHints.delete(cid)
+                return
+              }
+              if (!catchupQueuedSet.has(cid)) {
+                catchupQueuedSet.add(cid)
+                catchupQueue.push(cid)
+              }
+              drainCatchupQueue()
+            }, delay)
+            pendingCatchupTimers.set(cid, timer)
+          }
+
+          const considerChatSignal = ({
+            chatId,
+            hintPos = 0,
+            displaySec = 0,
+            unreadCount = -1,
+            lastMsgId = '',
+            fromOffline = false,
+            force = false,
+          }) => {
+            const cid = String(chatId || '')
+            if (!cid || excludedChatIds.has(cid)) return
+            const st = getTrack(cid)
+            const cleanPos = Number(hintPos || 0)
+            const cleanSec = toSec(displaySec)
+            const hasUnread = Number.isFinite(Number(unreadCount)) && Number(unreadCount) >= 0
+            const cleanUnread = hasUnread ? Number(unreadCount) : -1
+            const cleanMsgId = String(lastMsgId || '')
+
+            const posAdvanced = cleanPos > 0 && st.maxPos > 0 && cleanPos > st.maxPos
+            const secAdvanced = cleanSec > 0 && st.lastMsgSec > 0 && cleanSec > st.lastMsgSec
+            const unreadIncreased = cleanUnread > 0 && st.lastUnread >= 0 && cleanUnread > st.lastUnread
+            const msgIdChanged = Boolean(cleanMsgId && st.lastMsgId && cleanMsgId !== st.lastMsgId)
+            const isRecent = cleanSec > 0 && Math.floor(Date.now() / 1000) - cleanSec < 86400
+            const pastBootGrace = Date.now() - BOOT_AT > 3000
+
+            // 首次见到该会话且有未读红点（或离线重连明确点名），若未落后于本地水位线则触发补拉
+            const freshUnreadSignal =
+              !st.seeded &&
+              cleanUnread > 0 &&
+              (isRecent || pastBootGrace)
+            const offlineSignal =
+              fromOffline &&
+              (posAdvanced || secAdvanced || cleanUnread > 0 || !st.seeded)
+
+            if (cleanUnread >= 0) st.lastUnread = cleanUnread
+            if (cleanMsgId) st.lastMsgId = cleanMsgId
+
+            if (force || posAdvanced || secAdvanced || unreadIncreased || msgIdChanged || freshUnreadSignal || offlineSignal) {
+              scheduleChatCatchup(cid, {
+                hintPos: cleanPos,
+                displaySec: cleanSec,
+                force: Boolean(force || fromOffline),
+              })
+            } else if (!st.seeded) {
+              // 仅记录基线，避免启动/已读切换误触发
+              if (cleanPos > st.maxPos) st.maxPos = cleanPos
+              if (cleanSec > st.lastMsgSec) st.lastMsgSec = cleanSec
+              st.seeded = true
+            }
+          }
+
+          const handleFeedPreviewItem = (rawPreview) => {
+            if (!rawPreview || typeof rawPreview !== 'object') return
+            const preview = rawPreview.preview && typeof rawPreview.preview === 'object' ? rawPreview.preview : rawPreview
+            if (!preview || typeof preview !== 'object') return
+            // 仅处理聊天会话（普通群 / 单聊 / 话题群均携带 chatData），跳过文档、应用、订阅、折叠盒等非聊天 Feed
+            const chatData = preview.chatData
+            if (!chatData || typeof chatData !== 'object') return
+            const cid = String(preview.feedId || preview.id || preview.chatId || chatData.chatId || '')
+            if (!cid || excludedChatIds.has(cid)) return
+            if (Number(chatData.chatMode || 0) === 3) {
+              knownTopicChatIds.add(cid)
+            }
+            const hintPos = Math.max(
+              Number(chatData.lastMessagePosition || 0),
+              Number(preview.lastMessagePosition || 0),
+              Number(preview.position || 0)
+            )
+            const displaySec = toSec(chatData.displayTime || chatData.lastMessageTime || 0)
+            const unreadCount =
+              chatData.unreadCount !== undefined && chatData.unreadCount !== null
+                ? Number(chatData.unreadCount)
+                : -1
+            const lastMsgId = String(chatData.lastMessageId || preview.lastMessageId || '')
+            considerChatSignal({
+              chatId: cid,
+              hintPos,
+              displaySec,
+              unreadCount,
+              lastMsgId,
+            })
+          }
+
+          const handleChatActivitySignal = (evt, cmdNum = 0) => {
+            const raw = evt?.data
+            if (!raw || typeof raw !== 'object') return
+            const d = raw.content && typeof raw.content === 'object' ? raw.content : raw
+            const fromOffline = cmdNum === 5066
+
+            // 1. 2542 PUSH_FEED_ENTITY: entity.previews (Array<FeedEntityPreview> 或 Record)
+            const entityPreviewsRaw = d.entity?.previews || d.previews
+            if (entityPreviewsRaw && typeof entityPreviewsRaw === 'object') {
+              const list = Array.isArray(entityPreviewsRaw) ? entityPreviewsRaw : Object.values(entityPreviewsRaw)
+              for (const p of list) {
+                handleFeedPreviewItem(p)
+              }
+            }
+
+            // 2. 5130 PUSH_FEED_ENTITY_PREVIEWS: updatedFeeds (Record<feedId, { preview, removeInfo }>)
+            const updatedFeeds = d.updatedFeeds || d.entityPreviews || d.feedEntityPreviews || d.previewEntities
+            if (updatedFeeds && typeof updatedFeeds === 'object') {
+              const items = Array.isArray(updatedFeeds) ? updatedFeeds : Object.values(updatedFeeds)
+              for (const item of items) {
+                if (item && typeof item === 'object' && !item.preview && item.removeInfo) continue
+                handleFeedPreviewItem(item)
+              }
+            }
+
+            // 3. 5003 PUSH_CHATS / 5002 PUSH_FEED_CARDS / 5066 PUSH_OFFLINE_UPDATED_CHATS: entity.chats / chats
+            const chats = d.entity?.chats || d.chats || null
+            const handledFromChats = new Set()
             if (chats && typeof chats === 'object') {
               for (const [k, c] of Object.entries(chats)) {
                 if (!c || typeof c !== 'object') continue
                 const cid = String(c.id || c.chatId || k || '')
                 if (!cid || excludedChatIds.has(cid)) continue
-                const mode = Number(c.chatMode || 0)
-                if (mode === 3) {
+                handledFromChats.add(cid)
+                if (Number(c.chatMode || 0) === 3) {
                   knownTopicChatIds.add(cid)
                 }
-                if (knownTopicChatIds.has(cid)) {
-                  const pos = Math.max(
-                    Number(c.lastMessagePosition || 0),
-                    Number(c.messagePosition || 0),
-                    Number(c.lastThreadPosition || 0)
-                  )
-                  scheduleTopicLocalSync(cid, pos)
+                const hintPos = Math.max(
+                  Number(c.lastMessagePosition || 0),
+                  Number(c.messagePosition || 0),
+                  Number(c.lastThreadPosition || 0)
+                )
+                const displaySec = toSec(c.lastMessageTime || c.displayTime || 0)
+                const unreadCount =
+                  c.unreadCount !== undefined && c.unreadCount !== null
+                    ? Number(c.unreadCount)
+                    : c.badge !== undefined && c.badge !== null
+                      ? Number(c.badge)
+                      : -1
+                const lastMsgId = String(c.lastMessageId || '')
+                considerChatSignal({
+                  chatId: cid,
+                  hintPos,
+                  displaySec,
+                  unreadCount,
+                  lastMsgId,
+                  fromOffline,
+                })
+              }
+            }
+
+            // 4. 5066 PUSH_OFFLINE_UPDATED_CHATS: updatedItems ([{ itemType, itemId }])
+            if (Array.isArray(d.updatedItems)) {
+              for (const item of d.updatedItems) {
+                const cid = String(item?.itemId || item?.chatId || '')
+                if (!cid || handledFromChats.has(cid) || excludedChatIds.has(cid)) continue
+                const itemType = item?.itemType
+                // CHAT = 1 / 'CHAT'（跳过非会话条目）
+                if (itemType === 1 || itemType === 'CHAT' || itemType === undefined) {
+                  considerChatSignal({ chatId: cid, fromOffline: true })
                 }
               }
             }
-            // 2. 5130 PUSH_FEED_ENTITY_PREVIEWS: 检查 feed 卡片更新中的话题群
-            const previews = d.previewEntities || d.entityPreviews || d.feedEntityPreviews || d.previews || null
-            const previewList = Array.isArray(previews)
-              ? previews
-              : previews && typeof previews === 'object'
-                ? Object.values(previews)
-                : []
-            for (const p of previewList) {
-              if (!p || typeof p !== 'object') continue
-              const cid = String(p.feedId || p.id || p.chatId || p.basicMetaData?.feedId || '')
-              if (!cid || !knownTopicChatIds.has(cid) || excludedChatIds.has(cid)) continue
-              const pos = Number(p.lastMessagePosition || p.position || 0)
-              scheduleTopicLocalSync(cid, pos)
+
+            // 5. 5085 PUSH_PRELOAD_UPDATED_CHATS / 32603 PUSH_CHAT_MESSAGE_CHANGED
+            if (cmdNum === 5085 || cmdNum === 32603) {
+              const ids = []
+              if (d.chatId) ids.push(String(d.chatId))
+              if (Array.isArray(d.chatIds)) {
+                for (const id of d.chatIds) {
+                  if (id) ids.push(String(id))
+                }
+              }
+              for (const cid of ids) {
+                if (!cid || handledFromChats.has(cid) || excludedChatIds.has(cid)) continue
+                considerChatSignal({ chatId: cid, force: cmdNum === 32603, fromOffline: cmdNum === 5085 })
+              }
             }
           }
 
@@ -330,6 +608,9 @@ asarPatches:
               Object.keys(entity.chatChatters || {}).length === 0
             ) {
               return
+            }
+            if (Object.keys(filteredMsgs).length > 0) {
+              recordIngestedMessages(filteredMsgs, true)
             }
             const payload = {
               contextId: evt?.contextId || '',
@@ -630,9 +911,8 @@ asarPatches:
               return
             }
 
-            if (knownTopicChatIds.has(chatId)) {
-              scheduleTopicLocalSync(chatId, 0)
-            }
+            // 无论普通群还是话题群，发完卡片后安排兜底补拉（若 5065 已推送会自动取消）
+            scheduleChatCatchup(chatId, { force: true })
 
             await reportTask(task.id, {
               status: 'done',
@@ -716,6 +996,7 @@ asarPatches:
                 break
               }
 
+              recordIngestedMessages(messages, false)
               await postEvents([
                 {
                   cmdValue: 1020,
@@ -771,13 +1052,18 @@ asarPatches:
             if (bridgeBusy) return
             bridgeBusy = true
             try {
-              const pollUrl = `${BASE_URL}/bridge/tasks?bridgeVersion=${encodeURIComponent(BRIDGE_VERSION)}&capabilities=${encodeURIComponent(BRIDGE_CAPABILITIES.join(','))}`
+              const needWatermarks = Date.now() - lastWatermarksFetchedAt > 5 * 60 * 1000
+              const pollUrl = `${BASE_URL}/bridge/tasks?bridgeVersion=${encodeURIComponent(BRIDGE_VERSION)}&capabilities=${encodeURIComponent(BRIDGE_CAPABILITIES.join(','))}${needWatermarks ? '&includeWatermarks=1' : ''}`
               const res = await fetch(pollUrl, {
                 method: 'GET',
                 headers: { 'X-FMS-Ingest-Token': TOKEN },
               })
               if (!res.ok) return
               const data = await res.json().catch(() => ({}))
+              if (data?.chatWatermarks && typeof data.chatWatermarks === 'object') {
+                seedChatWatermarks(data.chatWatermarks)
+                lastWatermarksFetchedAt = Date.now()
+              }
               if (Array.isArray(data?.excludedChatIds)) {
                 excludedChatIds = new Set(data.excludedChatIds.map((x) => String(x)))
               }
@@ -876,12 +1162,18 @@ asarPatches:
                 globalThis.LarkAPI.transport.onSdkPush(cmdInfo, (evt) => handlePushEvent(evt, cmdNum))
               } catch {}
             }
-            for (const topicSignalCmd of [
-              '5003||basic.v1.Entity||PUSH_CHATS',
-              '5130||feed.v1.PushFeedEntityPreviews||PUSH_FEED_ENTITY_PREVIEWS',
-            ]) {
+            const signalSubs = [
+              ['2542||feed.v1.PushFeedEntity||PUSH_FEED_ENTITY', 2542],
+              ['5130||feed.v1.PushFeedEntityPreviews||PUSH_FEED_ENTITY_PREVIEWS', 5130],
+              ['5003||basic.v1.Entity||PUSH_CHATS', 5003],
+              ['5066||im.v1.PushOfflineUpdatedChats||PUSH_OFFLINE_UPDATED_CHATS', 5066],
+              ['5002||basic.v1.Entity||PUSH_FEED_CARDS', 5002],
+              ['5085||im.v1.PushPreloadUpdatedChats||PUSH_PRELOAD_UPDATED_CHATS', 5085],
+              ['32603||im.v1.PushChatMessageChanged||PUSH_CHAT_MESSAGE_CHANGED', 32603],
+            ]
+            for (const [signalCmd, signalNum] of signalSubs) {
               try {
-                globalThis.LarkAPI.transport.onSdkPush(topicSignalCmd, handleTopicSignalPush)
+                globalThis.LarkAPI.transport.onSdkPush(signalCmd, (evt) => handleChatActivitySignal(evt, signalNum))
               } catch {}
             }
             setInterval(flushOffline, 10000)

@@ -1314,6 +1314,31 @@ export class FmsDatabase {
       .map((r) => String(r.chatId))
   }
 
+  getChatWatermarks(limit = 1000) {
+    const safeLimit = Math.min(Math.max(Number(limit) || 1000, 1), 2000)
+    const rows = this.db
+      .prepare(
+        `SELECT
+           chat_id AS chatId,
+           MAX(position) AS maxPos,
+           MAX(create_time) AS lastCreateTime
+         FROM messages
+         GROUP BY chat_id
+         ORDER BY lastCreateTime DESC
+         LIMIT ?`
+      )
+      .all(safeLimit)
+    const out = {}
+    for (const r of rows) {
+      if (!r.chatId) continue
+      out[String(r.chatId)] = {
+        maxPos: Number(r.maxPos || 0),
+        lastTime: Number(r.lastCreateTime || 0),
+      }
+    }
+    return out
+  }
+
   listChatters({ q = '', limit = 50, offset = 0 } = {}) {
     const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 200)
     const safeOffset = Math.max(Number(offset) || 0, 0)

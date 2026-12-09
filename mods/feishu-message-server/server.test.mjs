@@ -822,7 +822,7 @@ describe('Feishu Message Server (FMS)', () => {
         'X-FMS-Ingest-Token': 'act-ingest',
         Origin: 'file://',
       }
-      const newBridgePollUrl = `${actBase}/bridge/tasks?bridgeVersion=0.8.0&capabilities=backfill_chat,sync_chatters,list_bots,invite_bot,send_card`
+      const newBridgePollUrl = `${actBase}/bridge/tasks?bridgeVersion=0.8.1&capabilities=backfill_chat,sync_chatters,list_bots,invite_bot,send_card`
 
       // 1. Offline bridge returns 503
       const offRes = await fetch(`${actBase}/api/bots`, { headers: roHeaders })
@@ -844,7 +844,7 @@ describe('Feishu Message Server (FMS)', () => {
       assert.equal(hb.status, 200)
       const freshHealth = await (await fetch(`${actBase}/health`)).json()
       assert.equal(freshHealth.bridgeOutdated, false)
-      assert.equal(freshHealth.bridgeVersion, '0.8.0')
+      assert.equal(freshHealth.bridgeVersion, '0.8.1')
 
       // 4. Read-only token is blocked with 403 on write endpoints & MCP write tools
       const roInvite = await fetch(`${actBase}/api/chats/71001/bots`, {
@@ -1510,6 +1510,239 @@ describe('Feishu Message Server (FMS)', () => {
       }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('returns chatWatermarks on /bridge/tasks?includeWatermarks=1 and runs universal regular-group red-dot catchup in wal-mod-fms.yaml', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const vm = await import('node:vm')
+    const { fileURLToPath } = await import('node:url')
+
+    const bridgeHeaders = {
+      'Content-Type': 'application/json',
+      'X-FMS-Ingest-Token': 'test-ingest-secret',
+      Origin: 'file://',
+    }
+    const plainPoll = await (await fetch(`${baseUrl}/bridge/tasks`, { headers: bridgeHeaders })).json()
+    assert.equal(plainPoll.chatWatermarks, undefined)
+
+    const wmPoll = await (
+      await fetch(`${baseUrl}/bridge/tasks?includeWatermarks=1`, { headers: bridgeHeaders })
+    ).json()
+    assert.equal(typeof wmPoll.chatWatermarks, 'object')
+    assert.ok(wmPoll.chatWatermarks.c1, 'expected watermark for ingested chat c1')
+    assert.ok(wmPoll.chatWatermarks.c1.lastTime > 0)
+
+    // Extract actual customScript from wal-mod-fms.yaml and verify red-dot catch-up behavior in vm
+    const yamlPath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'wal-mod-fms.yaml')
+    const yamlRaw = fs.readFileSync(yamlPath, 'utf8')
+    const scriptMarker = '      customScript: |\n'
+    const idx = yamlRaw.indexOf(scriptMarker)
+    assert.ok(idx > 0, 'customScript block should exist in wal-mod-fms.yaml')
+    const scriptBody = yamlRaw
+      .slice(idx + scriptMarker.length)
+      .split('\n')
+      .map((line) => (line.startsWith('        ') ? line.slice(8) : line))
+      .join('\n')
+      .replace('{{WAL_SERVICE_PORT}}', '19533')
+      .replace('{{WAL_SERVICE_TOKEN}}', 'sim-token')
+
+    const listeners = new Map()
+    const sdkCalls = []
+    const postedEvents = []
+    const activeTimers = []
+
+    const sandbox = {
+      window: {},
+      console,
+      Date,
+      Math,
+      Number,
+      String,
+      Boolean,
+      Object,
+      Array,
+      Set,
+      Map,
+      Promise,
+      JSON,
+      encodeURIComponent,
+      setTimeout: (fn, ms) => {
+        const id = setTimeout(fn, Math.min(ms, 40))
+        activeTimers.push(id)
+        return id
+      },
+      clearTimeout: (id) => clearTimeout(id),
+      setInterval: () => 0,
+      fetch: async (url, opts) => {
+        const u = String(url)
+        if (u.includes('/bridge/tasks')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              tasks: [],
+              excludedChatIds: ['excluded_grp'],
+              topicChatIds: [],
+              chatWatermarks: {
+                normal_grp_1: { maxPos: 10, lastTime: 1796790000000 },
+                normal_grp_2: { maxPos: 20, lastTime: 1796790000000 },
+                read_only_grp: { maxPos: 5, lastTime: 1796790000000 },
+              },
+            }),
+          }
+        }
+        if (u.includes('/ingest')) {
+          const parsed = JSON.parse(opts.body)
+          postedEvents.push(...(parsed.events || []))
+          return { ok: true, status: 200, json: async () => ({ ok: true }) }
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) }
+      },
+    }
+    sandbox.globalThis = sandbox
+    sandbox.LarkAPI = {
+      transport: {
+        onSdkPush: (cmd, cb) => {
+          const num = Number(String(cmd).split('|')[0])
+          listeners.set(num, cb)
+        },
+        callSdkApi: async (cmd, payload) => {
+          const num = Number(String(cmd).split('|')[0])
+          sdkCalls.push({ num, payload })
+          if (num === 1020 && payload.chatId === 'normal_grp_1') {
+            if (payload.strategy === 2) {
+              // Simulate stale local cache still stuck at pos 10
+              return {
+                data: {
+                  entity: {
+                    messages: {
+                      m_old: { id: 'm_old', chatId: 'normal_grp_1', position: 10, createTime: '1796790000' },
+                    },
+                  },
+                },
+              }
+            }
+            // strategy 3 returns fresh server message pos 11
+            return {
+              data: {
+                entity: {
+                  messages: {
+                    m_new: { id: 'm_new', chatId: 'normal_grp_1', position: 11, createTime: '1796790120' },
+                  },
+                },
+              },
+            }
+          }
+          return { data: { entity: {} } }
+        },
+      },
+    }
+
+    try {
+      vm.runInNewContext(scriptBody, sandbox)
+      // Wait for initial pollBridgeTasks watermark seeding
+      await new Promise((r) => setTimeout(r, 30))
+
+      assert.ok(listeners.has(2542), 'should subscribe to 2542 PUSH_FEED_ENTITY')
+      assert.ok(listeners.has(5130), 'should subscribe to 5130 PUSH_FEED_ENTITY_PREVIEWS')
+      assert.ok(listeners.has(5066), 'should subscribe to 5066 PUSH_OFFLINE_UPDATED_CHATS')
+
+      // 1. Regular group red dot via 2542 (NO 5065 push!) -> triggers strategy 2 then strategy 3 fallback
+      listeners.get(2542)({
+        data: {
+          content: {
+            entity: {
+              previews: [
+                {
+                  feedId: 'normal_grp_1',
+                  updateTime: '1796790120',
+                  chatData: { chatMode: 1, displayTime: '1796790120', unreadCount: 1 },
+                },
+                {
+                  // Non-chat doc feed item -> must be ignored
+                  feedId: 'doc_123',
+                  updateTime: '1796790125',
+                  docData: { displayTime: '1796790125', unreadCount: 2 },
+                },
+                {
+                  // Excluded chat -> must be ignored
+                  feedId: 'excluded_grp',
+                  updateTime: '1796790125',
+                  chatData: { chatMode: 1, displayTime: '1796790125', unreadCount: 3 },
+                },
+                {
+                  // Marking read (unreadCount: 0, displayTime unchanged) -> must be ignored
+                  feedId: 'read_only_grp',
+                  updateTime: '1796790125',
+                  chatData: { chatMode: 1, displayTime: '1796790000', unreadCount: 0 },
+                },
+              ],
+            },
+          },
+        },
+      })
+
+      // 2. Regular group red dot via 5130 updatedFeeds, followed IMMEDIATELY by 5065 -> 1020 must be skipped
+      listeners.get(5130)({
+        data: {
+          updatedFeeds: {
+            normal_grp_2: {
+              preview: {
+                feedId: 'normal_grp_2',
+                updateTime: '1796790130',
+                chatData: { chatMode: 1, displayTime: '1796790130', unreadCount: 1 },
+              },
+            },
+          },
+        },
+      })
+      listeners.get(5065)({
+        cmdValue: 5065,
+        data: {
+          entity: {
+            messages: {
+              m_direct: { id: 'm_direct', chatId: 'normal_grp_2', position: 21, createTime: '1796790130' },
+            },
+          },
+        },
+      })
+
+      await new Promise((r) => setTimeout(r, 150))
+
+      const grp1Calls = sdkCalls.filter((c) => c.num === 1020 && c.payload.chatId === 'normal_grp_1')
+      assert.deepEqual(
+        grp1Calls.map((c) => c.payload.strategy),
+        [2, 3],
+        'stale strategy 2 local cache should fall back once to strategy 3'
+      )
+      assert.equal(
+        sdkCalls.filter((c) => c.payload.chatId === 'normal_grp_2').length,
+        0,
+        '5065 direct push should cancel pending 1020 catchup'
+      )
+      assert.equal(
+        sdkCalls.filter((c) => c.payload.chatId === 'doc_123').length,
+        0,
+        'non-chat docData feed items must not trigger 1020'
+      )
+      assert.equal(
+        sdkCalls.filter((c) => c.payload.chatId === 'excluded_grp').length,
+        0,
+        'excluded chats must not trigger 1020'
+      )
+      assert.equal(
+        sdkCalls.filter((c) => c.payload.chatId === 'read_only_grp').length,
+        0,
+        'marking a chat read must not trigger 1020'
+      )
+      assert.ok(
+        postedEvents.some((e) => e.cmdValue === 1020 && e.entity?.messages?.m_new),
+        'caught-up regular group message m_new should be posted to /ingest'
+      )
+    } finally {
+      for (const id of activeTimers) clearTimeout(id)
     }
   })
 

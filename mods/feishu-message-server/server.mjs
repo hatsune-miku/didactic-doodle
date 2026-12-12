@@ -18,9 +18,13 @@ const DEFAULT_WRITE_RATE_LIMIT_WINDOW_MS = 60 * 1000
 const DEFAULT_WRITE_RATE_LIMIT_MAX = 10
 const SYNC_TASK_STALE_MS = 60 * 1000
 const BRIDGE_ACTION_TIMEOUT_MS = 15 * 1000
+// 飞书侧取任务的请求最多挂起这么久：期间有任务立即返回，没有则到时返回空列表
+const BRIDGE_POLL_MAX_WAIT_MS = 25 * 1000
+// 最近一次见到桥接后，这么久内仍算在线
+const BRIDGE_ONLINE_WINDOW_MS = 15 * 1000
 const IMAGE_FETCH_TIMEOUT_MS = 30 * 1000
 const MAX_IMAGE_CACHE_FILES = 200
-const SERVER_VERSION = '0.9.0'
+const SERVER_VERSION = '0.9.1'
 const BUILTIN_DEFAULT_CARD_APP_ID = 'cli_a7451669221f100d' // Miku 机器人 App ID
 const EXPECTED_BRIDGE_CAPABILITIES = [
   'backfill_chat',
@@ -205,9 +209,19 @@ export function createFmsServer({
   const taskWaiters = new Map()
   const inFlightIdempotencyKeys = new Set()
   const MAX_TASKS = 30
+  // 正挂起等待任务的取任务请求（长轮询）。挂着的请求说明飞书侧此刻在线：
+  // 飞书窗口在后台时计时器会被限流到每分钟一次，长轮询不靠计时器，所以不受影响
+  const heldPolls = new Set()
+  let stopping = false
 
   function isBridgeOnline() {
-    return bridgeLastSeenAt > 0 && Date.now() - bridgeLastSeenAt < 15000
+    return heldPolls.size > 0 || (bridgeLastSeenAt > 0 && Date.now() - bridgeLastSeenAt < BRIDGE_ONLINE_WINDOW_MS)
+  }
+
+  function wakeHeldPolls() {
+    for (const poll of [...heldPolls]) {
+      poll.wake()
+    }
   }
 
   function isBridgeOutdated() {
@@ -270,6 +284,7 @@ export function createFmsServer({
     if (tasks.length > MAX_TASKS) {
       tasks.length = MAX_TASKS
     }
+    wakeHeldPolls()
     return task
   }
 
@@ -392,6 +407,7 @@ export function createFmsServer({
     getBridgeInfo: () => ({
       online: isBridgeOnline(),
       lastSeenAt: bridgeLastSeenAt || null,
+      heldPolls: heldPolls.size,
       version: bridgeVersion,
       capabilities: bridgeCapabilities,
       outdated: isBridgeOutdated(),
@@ -853,6 +869,31 @@ export function createFmsServer({
               .map((s) => s.trim())
               .filter(Boolean)
           : [...LEGACY_BRIDGE_CAPABILITIES]
+        // wait>0：长轮询，没有排队任务时挂起，直到有任务、到时或飞书侧断开。
+        // 要水位的请求（飞书侧启动时和每 5 分钟一次）立即返回，好让红点补收尽快用上
+        const includeWatermarks = url.searchParams.get('includeWatermarks') === '1'
+        const waitMs = Math.min(
+          Math.max(Math.floor(Number(url.searchParams.get('wait')) || 0), 0),
+          BRIDGE_POLL_MAX_WAIT_MS
+        )
+        if (waitMs > 0 && !includeWatermarks && !tasks.some((t) => t.status === 'queued')) {
+          await new Promise((resolve) => {
+            const poll = { wake: finish }
+            const timer = setTimeout(finish, waitMs)
+            function finish() {
+              clearTimeout(timer)
+              heldPolls.delete(poll)
+              res.off('close', finish)
+              resolve()
+            }
+            heldPolls.add(poll)
+            res.on('close', finish)
+          })
+          if (res.destroyed || res.writableEnded || req.socket?.destroyed) {
+            return
+          }
+          bridgeLastSeenAt = Date.now()
+        }
         const pending = []
         for (let i = tasks.length - 1; i >= 0; i--) {
           if (tasks[i].status === 'queued') {
@@ -861,16 +902,17 @@ export function createFmsServer({
             pending.push(tasks[i])
           }
         }
-        const includeWatermarks = url.searchParams.get('includeWatermarks') === '1'
         const payload = {
           tasks: pending,
+          wait: waitMs,
           excludedChatIds: db.getExcludedChatIds(),
           topicChatIds: db.getTopicChatIds(),
         }
         if (includeWatermarks) {
           payload.chatWatermarks = db.getChatWatermarks(1000)
         }
-        sendJson(res, 200, payload, cors)
+        // 停服时放回的请求顺带断开连接，免得 close 等这条连接超时
+        sendJson(res, 200, payload, stopping ? { ...cors, Connection: 'close' } : cors)
         return
       }
 
@@ -1104,6 +1146,7 @@ export function createFmsServer({
           {
             bridgeOnline: isBridgeOnline(),
             bridgeLastSeenAt: bridgeLastSeenAt || null,
+            bridgeHeldPolls: heldPolls.size,
             unnamedSenderCount: db.listUnnamedSenderIds(300).length,
             tasks: syncController.listTasks(),
           },
@@ -1407,6 +1450,9 @@ export function createFmsServer({
     },
     stop() {
       return new Promise((resolve) => {
+        // 先放掉挂起的取任务请求，否则 close 要等它们到时
+        stopping = true
+        wakeHeldPolls()
         server.close(() => {
           db.close()
           resolve()

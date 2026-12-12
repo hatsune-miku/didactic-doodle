@@ -1552,6 +1552,7 @@ describe('Feishu Message Server (FMS)', () => {
     const sdkCalls = []
     const postedEvents = []
     const activeTimers = []
+    const bridgePolls = []
 
     const sandbox = {
       window: {},
@@ -1578,11 +1579,17 @@ describe('Feishu Message Server (FMS)', () => {
       fetch: async (url, opts) => {
         const u = String(url)
         if (u.includes('/bridge/tasks')) {
+          bridgePolls.push(u)
+          // Like FMS: a poll asking for watermarks is answered at once; a later poll with nothing queued is held
+          if (!u.includes('includeWatermarks=1')) {
+            return new Promise(() => {})
+          }
           return {
             ok: true,
             status: 200,
             json: async () => ({
               tasks: [],
+              wait: 20000,
               excludedChatIds: ['excluded_grp'],
               topicChatIds: [],
               chatWatermarks: {
@@ -1741,6 +1748,11 @@ describe('Feishu Message Server (FMS)', () => {
         postedEvents.some((e) => e.cmdValue === 1020 && e.entity?.messages?.m_new),
         'caught-up regular group message m_new should be posted to /ingest'
       )
+      // The bridge polls in a loop rather than on a timer: the first poll (with watermarks) came back,
+      // the next one asks to be held, and nothing spins while it is held
+      assert.equal(bridgePolls.length, 2)
+      assert.match(bridgePolls[0], /&wait=20000&includeWatermarks=1$/)
+      assert.match(bridgePolls[1], /&wait=20000$/)
     } finally {
       for (const id of activeTimers) clearTimeout(id)
     }
@@ -1917,6 +1929,128 @@ describe('Feishu Message Server (FMS)', () => {
       assert.deepEqual(Buffer.from(await r1.arrayBuffer()), fakeJpg)
     } finally {
       await imgInstance.stop()
+    }
+  })
+
+  it('holds a bridge poll until a task arrives, counts a held poll as online, and lets it go on stop', async () => {
+    const lpInstance = createFmsServer({
+      port: 0,
+      dbPath: ':memory:',
+      ingestToken: 'lp-ingest',
+      adminToken: 'lp-admin',
+    })
+    const { host, port } = await lpInstance.start()
+    const lpBase = `http://${host}:${port}`
+    let stopped = false
+    try {
+      const tokRes = await fetch(`${lpBase}/api/tokens`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-FMS-Admin-Token': 'lp-admin' },
+        body: JSON.stringify({ name: 'lp-reader' }),
+      })
+      const readerHeaders = { Authorization: `Bearer ${(await tokRes.json()).token}` }
+      const bridgeHeaders = {
+        'Content-Type': 'application/json',
+        'X-FMS-Ingest-Token': 'lp-ingest',
+        Origin: 'file://',
+      }
+      const pollUrl = (wait, extra = '') =>
+        `${lpBase}/bridge/tasks?bridgeVersion=0.9.1&capabilities=backfill_chat,sync_chatters,list_bots,invite_bot,send_card,fetch_image&wait=${wait}${extra}`
+      async function heldPolls() {
+        const res = await fetch(`${lpBase}/api/sync/tasks`, { headers: readerHeaders })
+        return (await res.json()).bridgeHeldPolls
+      }
+      async function waitForHeldPolls(count) {
+        for (let i = 0; i < 100; i++) {
+          if ((await heldPolls()) === count) return
+          await new Promise((r) => setTimeout(r, 10))
+        }
+        throw new Error(`expected ${count} held polls`)
+      }
+
+      // 1. With nothing queued, a poll is held for the wait it asked for and comes back empty
+      let startedAt = Date.now()
+      const empty = await (await fetch(pollUrl(300), { headers: bridgeHeaders })).json()
+      assert.deepEqual(empty.tasks, [])
+      assert.equal(empty.wait, 300)
+      assert.ok(Date.now() - startedAt >= 250, 'an empty poll should be held')
+
+      // 2. A poll asking for watermarks is answered at once, as is one without a wait (older bridges)
+      startedAt = Date.now()
+      const withMarks = await (await fetch(pollUrl(5000, '&includeWatermarks=1'), { headers: bridgeHeaders })).json()
+      assert.equal(typeof withMarks.chatWatermarks, 'object')
+      const legacy = await (
+        await fetch(`${lpBase}/bridge/tasks?bridgeVersion=0.9.0`, { headers: bridgeHeaders })
+      ).json()
+      assert.equal(legacy.wait, 0)
+      assert.ok(Date.now() - startedAt < 2000, 'watermark and legacy polls should not be held')
+
+      // 3. A held poll counts as online and is woken at once by a new task
+      const held = fetch(pollUrl(10000), { headers: bridgeHeaders })
+      await waitForHeldPolls(1)
+      const health = await (await fetch(`${lpBase}/health`)).json()
+      assert.equal(health.bridgeOnline, true)
+      startedAt = Date.now()
+      const botsPromise = fetch(`${lpBase}/api/bots?q=Miku`, { headers: readerHeaders })
+      const woke = await (await held).json()
+      assert.ok(Date.now() - startedAt < 2000, 'a new task should wake the held poll')
+      assert.equal(woke.tasks.length, 1)
+      assert.equal(woke.tasks[0].type, 'list_bots')
+      assert.equal(await heldPolls(), 0)
+      const report = await fetch(`${lpBase}/bridge/tasks/${woke.tasks[0].id}/report`, {
+        method: 'POST',
+        headers: bridgeHeaders,
+        body: JSON.stringify({
+          status: 'done',
+          result: { bots: [], q: 'Miku', offset: 0, count: 20, hasMore: false },
+        }),
+      })
+      assert.equal(report.status, 200)
+      assert.equal((await botsPromise).status, 200)
+
+      // 4. A task queued before the poll arrives is handed over without holding
+      const queuedBots = fetch(`${lpBase}/api/bots?q=Kook`, { headers: readerHeaders })
+      for (let i = 0; i < 100; i++) {
+        const listed = await (await fetch(`${lpBase}/api/sync/tasks`, { headers: readerHeaders })).json()
+        if (listed.tasks.some((t) => t.type === 'list_bots' && t.status === 'queued')) break
+        await new Promise((r) => setTimeout(r, 10))
+      }
+      startedAt = Date.now()
+      const handed = await (await fetch(pollUrl(10000), { headers: bridgeHeaders })).json()
+      assert.ok(Date.now() - startedAt < 2000, 'a queued task should be handed over without holding')
+      assert.equal(handed.tasks.length, 1)
+      assert.deepEqual(handed.tasks[0].params, { q: 'Kook', offset: 0, count: 20 })
+      await fetch(`${lpBase}/bridge/tasks/${handed.tasks[0].id}/report`, {
+        method: 'POST',
+        headers: bridgeHeaders,
+        body: JSON.stringify({
+          status: 'done',
+          result: { bots: [], q: 'Kook', offset: 0, count: 20, hasMore: false },
+        }),
+      })
+      assert.equal((await queuedBots).status, 200)
+
+      // 5. A poll whose Feishu side goes away stops counting
+      const abort = new AbortController()
+      const gone = fetch(pollUrl(10000), { headers: bridgeHeaders, signal: abort.signal }).catch(() => null)
+      await waitForHeldPolls(1)
+      abort.abort()
+      await gone
+      await waitForHeldPolls(0)
+
+      // 6. Stopping lets a held poll go instead of waiting it out
+      const last = fetch(pollUrl(20000), { headers: bridgeHeaders })
+        .then((res) => res.json())
+        .catch(() => null)
+      await waitForHeldPolls(1)
+      startedAt = Date.now()
+      await lpInstance.stop()
+      stopped = true
+      assert.ok(Date.now() - startedAt < 3000, 'stop should not wait for a held poll')
+      const lastBody = await last
+      assert.deepEqual(lastBody?.tasks ?? [], [])
+    } finally {
+      if (!stopped) await lpInstance.stop()
     }
   })
 

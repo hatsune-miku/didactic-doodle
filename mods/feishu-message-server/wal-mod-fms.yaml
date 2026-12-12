@@ -31,7 +31,10 @@ asarPatches:
           const TOKEN = '{{WAL_SERVICE_TOKEN}}'
           const BASE_URL = `http://127.0.0.1:${PORT}`
           const ENDPOINT = `${BASE_URL}/ingest`
-          const BRIDGE_VERSION = '0.9.0'
+          const BRIDGE_VERSION = '0.9.1'
+          // 取任务的请求让 FMS 最多挂起这么久（长轮询）：有任务立即返回，返回后马上发下一次。
+          // 飞书窗口在后台时计时器会被限流到每分钟一次，网络请求的回调不会，所以取任务和在线状态都不受影响
+          const BRIDGE_POLL_WAIT_MS = 20000
           const BRIDGE_CAPABILITIES = [
             'backfill_chat',
             'sync_chatters',
@@ -1268,21 +1271,24 @@ asarPatches:
           }
 
           let bridgeBusy = false
+          // 返回 FMS 是否支持长轮询、取到了几个任务、这次是否拿到了水位；请求失败时返回 null
           const pollBridgeTasks = async () => {
-            if (bridgeBusy) return
+            if (bridgeBusy) return null
             bridgeBusy = true
             try {
               const needWatermarks = Date.now() - lastWatermarksFetchedAt > 5 * 60 * 1000
-              const pollUrl = `${BASE_URL}/bridge/tasks?bridgeVersion=${encodeURIComponent(BRIDGE_VERSION)}&capabilities=${encodeURIComponent(BRIDGE_CAPABILITIES.join(','))}${needWatermarks ? '&includeWatermarks=1' : ''}`
+              const pollUrl = `${BASE_URL}/bridge/tasks?bridgeVersion=${encodeURIComponent(BRIDGE_VERSION)}&capabilities=${encodeURIComponent(BRIDGE_CAPABILITIES.join(','))}&wait=${BRIDGE_POLL_WAIT_MS}${needWatermarks ? '&includeWatermarks=1' : ''}`
               const res = await fetch(pollUrl, {
                 method: 'GET',
                 headers: { 'X-FMS-Ingest-Token': TOKEN },
               })
-              if (!res.ok) return
+              if (!res.ok) return null
               const data = await res.json().catch(() => ({}))
+              let seeded = false
               if (data?.chatWatermarks && typeof data.chatWatermarks === 'object') {
                 seedChatWatermarks(data.chatWatermarks)
                 lastWatermarksFetchedAt = Date.now()
+                seeded = true
               }
               if (Array.isArray(data?.excludedChatIds)) {
                 excludedChatIds = new Set(data.excludedChatIds.map((x) => String(x)))
@@ -1316,10 +1322,25 @@ asarPatches:
                   await reportTask(task.id, { status: 'error', error: formatSdkError(err) })
                 }
               }
+              return { held: Number(data?.wait) > 0, tasks: list.length, seeded }
             } catch {
               // 本地服务未启动时静默跳过
+              return null
             } finally {
               bridgeBusy = false
+            }
+          }
+
+          // 一个接一个地取任务。FMS 支持长轮询时，上一次返回后立即发下一次：挂起到时、取到任务、
+          // 或刚拿到水位（要水位的请求不挂起，下一次就不要水位了）。其余情况按原来的间隔重试，不会空转，
+          // 包括 FMS 未启动、出错或是旧版（不挂起）
+          async function runBridgeLoop() {
+            for (;;) {
+              const startedAt = Date.now()
+              const outcome = await pollBridgeTasks()
+              const quick = Date.now() - startedAt < 1000
+              if (outcome?.held && (outcome.tasks > 0 || outcome.seeded || !quick)) continue
+              await sleep(outcome ? 1500 : 3000)
             }
           }
 
@@ -1399,10 +1420,9 @@ asarPatches:
               } catch {}
             }
             setInterval(flushOffline, 10000)
-            setInterval(pollBridgeTasks, 1500)
             setInterval(reportCurrentUser, 300000)
             flushOffline()
-            pollBridgeTasks()
+            runBridgeLoop()
             reportCurrentUser()
           }
 

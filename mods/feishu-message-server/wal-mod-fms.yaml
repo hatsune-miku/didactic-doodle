@@ -31,10 +31,11 @@ asarPatches:
           const TOKEN = '{{WAL_SERVICE_TOKEN}}'
           const BASE_URL = `http://127.0.0.1:${PORT}`
           const ENDPOINT = `${BASE_URL}/ingest`
-          const BRIDGE_VERSION = '0.9.1'
+          const BRIDGE_VERSION = '0.9.2'
           // 取任务的请求让 FMS 最多挂起这么久（长轮询）：有任务立即返回，返回后马上发下一次。
           // 飞书窗口在后台时计时器会被限流到每分钟一次，网络请求的回调不会，所以取任务和在线状态都不受影响
           const BRIDGE_POLL_WAIT_MS = 20000
+          const TOPIC_CHECK_INTERVAL_MS = 2 * 60 * 1000
           const BRIDGE_CAPABILITIES = [
             'backfill_chat',
             'sync_chatters',
@@ -44,6 +45,7 @@ asarPatches:
             'fetch_image',
           ]
           const CMD_GET_CHAT_MESSAGES = '1020|im.v1.GetChatMessagesRequest|im.v1.GetChatMessagesResponse|1|GET_CHAT_MESSAGES'
+          const CMD_GET_CHANNEL_THREADS = '2226|im.v1.GetChannelThreadsRequest|im.v1.GetChannelThreadsResponse|1|GET_CHANNEL_THREADS'
           const CMD_MGET_CHATS = '2|im.v1.MGetChatsRequest|im.v1.MGetChatsResponse|1|MGET_CHATS'
           const CMD_MGET_CHATTERS = '3|contact.v1.MGetChattersRequest|contact.v1.MGetChattersResponse|1|MGET_CHATTERS'
           const CMD_CHECK_CHATTERS_IN_CHAT = '1107|im.v1.CheckChattersInChatRequest|im.v1.CheckChattersInChatResponse|1|CHECK_CHATTERS_IN_CHAT'
@@ -63,7 +65,7 @@ asarPatches:
           const pendingCatchupHints = new Map()
           const catchupQueue = []
           const catchupQueuedSet = new Set()
-          let catchupDraining = false
+          let activeCatchupChatId = ''
           let lastWatermarksFetchedAt = 0
 
           const toSec = (val) => {
@@ -77,6 +79,7 @@ asarPatches:
             if (!st) {
               st = {
                 maxPos: 0,
+                lastThreadPos: 0,
                 lastMsgSec: 0,
                 lastDirectAt: 0,
                 lastUnread: -1,
@@ -138,6 +141,83 @@ asarPatches:
             }
           }
 
+          async function readRecentMessages(chatId, strategy, count) {
+            const data = await callSdk(CMD_GET_CHAT_MESSAGES, {
+              chatId,
+              scene: 1, // FIRST_SCREEN
+              count,
+              strategy,
+              redundancyCount: 0,
+              needResponse: true,
+              subscribChatEvent: false,
+            })
+            return data?.entity || {}
+          }
+
+          // 不以最大 position 截断，晚到的回复可能排在已收到的新话题之前。
+          function topicPageKey(entity) {
+            const messages = entity.messages || {}
+            const threads = entity.threads || {}
+            const revisions = []
+            for (const [id, msg] of Object.entries(messages)) {
+              revisions.push([id, msg?.updateTime, msg?.isRecalled])
+            }
+            for (const [id, thread] of Object.entries(threads)) {
+              for (const msg of [thread?.message, thread?.latestReplyMessage, thread?.lastMessage]) {
+                if (msg) revisions.push([id, msg.id || msg.messageId, msg.updateTime, msg.isRecalled])
+              }
+            }
+            return revisions.length ? JSON.stringify(revisions) : ''
+          }
+
+          // 普通消息列表在部分话题群会返回空页。优先读取飞书话题列表及其回复预览。
+          async function syncTopicPage(cid, st) {
+            let cmdValue = 2226
+            let entity = {}
+            try {
+              const data = await callSdk(CMD_GET_CHANNEL_THREADS, {
+                channel: { id: cid, type: 1 }, // CHAT
+                scene: 1, // FIRST_SCREEN
+                count: 30,
+                strategy: 3, // SYNC_SERVER_DATA
+                redundancyCount: 0,
+                needResponse: true,
+                needReplyPrompt: false,
+              })
+              entity = data?.entity || {}
+            } catch (err) {
+              console.warn('[FMS] 话题列表读取失败，尝试普通消息列表', formatSdkError(err))
+            }
+            if (excludedChatIds.has(cid)) return
+            let page = topicPageKey(entity)
+            if (!page) {
+              cmdValue = 1020
+              entity = await readRecentMessages(cid, 3, 30)
+              if (excludedChatIds.has(cid)) return
+              page = topicPageKey(entity)
+            }
+            if (!page || st.lastTopicPage === page) return
+            const { messages = {}, threads = {} } = entity
+            const payload = {
+              cmdValue,
+              entity: {
+                messages,
+                threads,
+                chats: entity.chats || {},
+                chatters: entity.chatters || {},
+                chatChatters: entity.chatChatters || {},
+              },
+            }
+            try {
+              await postEvents([payload])
+              st.lastTopicPage = page
+              recordIngestedMessages(messages, false)
+              flushOffline()
+            } catch {
+              await enqueueOffline(payload)
+            }
+          }
+
           const runSingleChatCatchup = async (cid, hint) => {
             if (!cid || excludedChatIds.has(cid)) return
             const st = getTrack(cid)
@@ -151,17 +231,12 @@ asarPatches:
             const beforeLastSec = st.lastMsgSec
             st.lastSyncAt = Date.now()
             try {
+              if (knownTopicChatIds.has(cid)) {
+                await syncTopicPage(cid, st)
+                return
+              }
               // 优先读取本地 Rust SDK 缓存（strategy: 2 = RETURN_LOCAL_DATA），零远端轰炸
-              let data = await callSdk(CMD_GET_CHAT_MESSAGES, {
-                chatId: cid,
-                scene: 1, // FIRST_SCREEN
-                count: 15,
-                strategy: 2, // RETURN_LOCAL_DATA
-                redundancyCount: 0,
-                needResponse: true,
-                subscribChatEvent: false,
-              })
-              let entity = data?.entity || {}
+              let entity = await readRecentMessages(cid, 2, 15)
               let msgs = entity.messages && typeof entity.messages === 'object' ? entity.messages : {}
               let msgVals = Object.values(msgs)
               let fetchedMaxPos = 0
@@ -180,16 +255,7 @@ asarPatches:
                 (beforeMaxPos === 0 && beforeLastSec > 0 && fetchedMaxSec <= beforeLastSec)
               const needServerSync = msgVals.length === 0 || localMissesHintPos || localMissesHintSec || localHasNoAdvance
               if (needServerSync) {
-                data = await callSdk(CMD_GET_CHAT_MESSAGES, {
-                  chatId: cid,
-                  scene: 1,
-                  count: 15,
-                  strategy: 3, // SYNC_SERVER_DATA
-                  redundancyCount: 0,
-                  needResponse: true,
-                  subscribChatEvent: false,
-                })
-                entity = data?.entity || {}
+                entity = await readRecentMessages(cid, 3, 15)
                 msgs = entity.messages && typeof entity.messages === 'object' ? entity.messages : {}
                 msgVals = Object.values(msgs)
               }
@@ -208,26 +274,50 @@ asarPatches:
                   .then(() => flushOffline())
                   .catch(() => enqueueOffline(payload))
               }
-            } catch {}
+            } catch (err) {
+              console.warn('[FMS] 消息补拉失败', formatSdkError(err))
+            }
           }
 
           const drainCatchupQueue = async () => {
-            if (catchupDraining) return
-            catchupDraining = true
+            if (activeCatchupChatId) return
             try {
               while (catchupQueue.length > 0) {
                 const cid = catchupQueue.shift()
                 catchupQueuedSet.delete(cid)
-                const hint = pendingCatchupHints.get(cid) || { hintPos: 0, displaySec: 0, force: false, triggeredAt: 0 }
+                const hint = pendingCatchupHints.get(cid)
                 pendingCatchupHints.delete(cid)
+                if (!hint) continue
+                activeCatchupChatId = cid
                 await runSingleChatCatchup(cid, hint)
                 if (catchupQueue.length > 0) {
                   await sleep(300)
                 }
               }
             } finally {
-              catchupDraining = false
+              activeCatchupChatId = ''
             }
+          }
+
+          // 借用长轮询返回的时机，避开后台计时器限流。每次只补查最久未同步的一个群，
+          // 已有红点补拉或用户任务时让路，避免轮询阻塞下一次取任务。
+          function checkNextTopicChat() {
+            if (activeCatchupChatId) return
+            let dueBefore = Date.now() - TOPIC_CHECK_INTERVAL_MS
+            let next = ''
+            for (const cid of knownTopicChatIds) {
+              if (excludedChatIds.has(cid) || pendingCatchupHints.has(cid)) continue
+              const { lastSyncAt } = getTrack(cid)
+              if (lastSyncAt <= dueBefore) {
+                next = cid
+                dueBefore = lastSyncAt
+              }
+            }
+            if (!next) return
+            pendingCatchupHints.set(next, { force: true })
+            catchupQueuedSet.add(next)
+            catchupQueue.push(next)
+            drainCatchupQueue()
           }
 
           const scheduleChatCatchup = (chatId, opts = {}) => {
@@ -270,6 +360,7 @@ asarPatches:
           const considerChatSignal = ({
             chatId,
             hintPos = 0,
+            threadPos = 0,
             displaySec = 0,
             unreadCount = -1,
             lastMsgId = '',
@@ -286,6 +377,9 @@ asarPatches:
             const cleanMsgId = String(lastMsgId || '')
 
             const posAdvanced = cleanPos > 0 && st.maxPos > 0 && cleanPos > st.maxPos
+            // 话题和消息各自编号。回复会推进消息位置，但不一定创建新话题。
+            const threadAdvanced = knownTopicChatIds.has(cid) && threadPos > st.lastThreadPos
+            if (threadAdvanced) st.lastThreadPos = threadPos
             const secAdvanced = cleanSec > 0 && st.lastMsgSec > 0 && cleanSec > st.lastMsgSec
             const unreadIncreased = cleanUnread > 0 && st.lastUnread >= 0 && cleanUnread > st.lastUnread
             const msgIdChanged = Boolean(cleanMsgId && st.lastMsgId && cleanMsgId !== st.lastMsgId)
@@ -304,11 +398,12 @@ asarPatches:
             if (cleanUnread >= 0) st.lastUnread = cleanUnread
             if (cleanMsgId) st.lastMsgId = cleanMsgId
 
-            if (force || posAdvanced || secAdvanced || unreadIncreased || msgIdChanged || freshUnreadSignal || offlineSignal) {
+            const advanced = threadAdvanced || posAdvanced || secAdvanced || unreadIncreased || msgIdChanged
+            if (force || advanced || freshUnreadSignal || offlineSignal) {
               scheduleChatCatchup(cid, {
                 hintPos: cleanPos,
                 displaySec: cleanSec,
-                force: Boolean(force || fromOffline),
+                force: Boolean(force || fromOffline || knownTopicChatIds.has(cid)),
               })
             } else if (!st.seeded) {
               // 仅记录基线，避免启动/已读切换误触发
@@ -344,6 +439,7 @@ asarPatches:
             considerChatSignal({
               chatId: cid,
               hintPos,
+              threadPos: Number(chatData.lastThreadPosition || preview.lastThreadPosition || 0),
               displaySec,
               unreadCount,
               lastMsgId,
@@ -387,11 +483,7 @@ asarPatches:
                 if (Number(c.chatMode || 0) === 3) {
                   knownTopicChatIds.add(cid)
                 }
-                const hintPos = Math.max(
-                  Number(c.lastMessagePosition || 0),
-                  Number(c.messagePosition || 0),
-                  Number(c.lastThreadPosition || 0)
-                )
+                const hintPos = Math.max(Number(c.lastMessagePosition || 0), Number(c.messagePosition || 0))
                 const displaySec = toSec(c.lastMessageTime || c.displayTime || 0)
                 const unreadCount =
                   c.unreadCount !== undefined && c.unreadCount !== null
@@ -403,6 +495,7 @@ asarPatches:
                 considerChatSignal({
                   chatId: cid,
                   hintPos,
+                  threadPos: Number(c.lastThreadPosition || 0),
                   displaySec,
                   unreadCount,
                   lastMsgId,
@@ -577,6 +670,13 @@ asarPatches:
           }
 
           const handlePushEvent = (evt, fallbackCmd = 5065) => {
+            const isThreadPush = fallbackCmd === 5028 || fallbackCmd === 5069
+            const data = evt?.data?.content || evt?.data
+            // 部分话题推送只有会话 ID 或 threads 摘要，缺少可直接入库的消息。
+            // 同步过程中 SDK 也可能回推同一群的摘要，避免一次补查又触发下一次。
+            if (isThreadPush && data?.chatId && String(data.chatId) !== activeCatchupChatId) {
+              scheduleChatCatchup(data.chatId, { force: true })
+            }
             const entity = extractPushEntity(evt)
             if (!entity || (!entity.messages && !entity.chats && !entity.chatters && !entity.chatChatters && !entity.threads)) {
               return
@@ -598,11 +698,23 @@ asarPatches:
               if (cid && Number(c?.chatMode || 0) === 3) {
                 knownTopicChatIds.add(cid)
               }
+              if (knownTopicChatIds.has(cid)) {
+                considerChatSignal({
+                  chatId: cid,
+                  hintPos: Number(c?.lastMessagePosition || 0),
+                  threadPos: Number(c?.lastThreadPosition || 0),
+                  force: isThreadPush && cid !== activeCatchupChatId,
+                })
+              }
               filteredChats[k] = c
             }
             for (const [k, th] of Object.entries(rawThreads)) {
-              const cid = String(th?.channel?.id || th?.chatId || th?.message?.chatId || '')
+              const cid = String(
+                th?.channel?.id || th?.chatId || th?.message?.chatId ||
+                th?.latestReplyMessage?.chatId || th?.lastMessage?.chatId || ''
+              )
               if (cid && excludedChatIds.has(cid)) continue
+              if (isThreadPush && cid && cid !== activeCatchupChatId) scheduleChatCatchup(cid, { force: true })
               filteredThreads[k] = th
             }
             if (
@@ -1294,11 +1406,11 @@ asarPatches:
                 excludedChatIds = new Set(data.excludedChatIds.map((x) => String(x)))
               }
               if (Array.isArray(data?.topicChatIds)) {
-                for (const tid of data.topicChatIds) {
-                  if (tid) knownTopicChatIds.add(String(tid))
-                }
+                // 服务端返回全量名单，已清除的会话不再参与周期补查。
+                knownTopicChatIds = new Set(data.topicChatIds.filter(Boolean).map(String))
               }
               const list = Array.isArray(data?.tasks) ? data.tasks : []
+              if (!list.length) checkNextTopicChat()
               for (const task of list) {
                 try {
                   if (task.type === 'backfill_chat') {
@@ -1337,6 +1449,10 @@ asarPatches:
           async function runBridgeLoop() {
             for (;;) {
               const startedAt = Date.now()
+              if (!checkSubscriptions()) {
+                await sleep(startedAt - BOOT_AT < 20000 ? 250 : 3000)
+                continue
+              }
               const outcome = await pollBridgeTasks()
               const quick = Date.now() - startedAt < 1000
               if (outcome?.held && (outcome.tasks > 0 || outcome.seeded || !quick)) continue
@@ -1391,48 +1507,166 @@ asarPatches:
             } catch {}
           }
 
-          const boot = () => {
-            if (typeof globalThis.LarkAPI?.transport?.onSdkPush !== 'function') return
-            const pushSubs = [
-              ['5065||im.v1.PushMessageResponse||PUSH_MESSAGES_V2', 5065],
-              ['5000||basic.v1.Entity||PUSH_MESSAGES', 5000],
-              ['5028||basic.v1.Entity||PUSH_THREADS', 5028],
-              ['5069||im.v1.PushThreadsForTab||PUSH_THREADS_TO_INDIVIDUAL_TAB', 5069],
-              ['5070||im.v1.PushMessagesForTab||PUSH_MESSAGES_TO_INDIVIDUAL_TAB', 5070],
-            ]
-            for (const [cmdInfo, cmdNum] of pushSubs) {
-              try {
-                globalThis.LarkAPI.transport.onSdkPush(cmdInfo, (evt) => handlePushEvent(evt, cmdNum))
-              } catch {}
+          const subscriptions = [
+            ['5065||im.v1.PushMessageResponse||PUSH_MESSAGES_V2', handlePushEvent],
+            ['5000||basic.v1.Entity||PUSH_MESSAGES', handlePushEvent],
+            ['5028||basic.v1.Entity||PUSH_THREADS', handlePushEvent],
+            ['5069||im.v1.PushThreadsForTab||PUSH_THREADS_TO_INDIVIDUAL_TAB', handlePushEvent],
+            ['5070||im.v1.PushMessagesForTab||PUSH_MESSAGES_TO_INDIVIDUAL_TAB', handlePushEvent],
+            ['2542||feed.v1.PushFeedEntity||PUSH_FEED_ENTITY', handleChatActivitySignal],
+            ['5130||feed.v1.PushFeedEntityPreviews||PUSH_FEED_ENTITY_PREVIEWS', handleChatActivitySignal],
+            ['5003||basic.v1.Entity||PUSH_CHATS', handleChatActivitySignal],
+            ['5066||im.v1.PushOfflineUpdatedChats||PUSH_OFFLINE_UPDATED_CHATS', handleChatActivitySignal],
+            ['5002||basic.v1.Entity||PUSH_FEED_CARDS', handleChatActivitySignal],
+            ['5085||im.v1.PushPreloadUpdatedChats||PUSH_PRELOAD_UPDATED_CHATS', handleChatActivitySignal],
+            ['32603||im.v1.PushChatMessageChanged||PUSH_CHAT_MESSAGE_CHANGED', handleChatActivitySignal],
+          ].map(([cmd, handle]) => ({
+            cmd,
+            handle,
+            id: Number(cmd.split('|')[0]),
+            binding: null,
+            consecutiveFailures: 0,
+            stats: {
+              status: 'waiting', attempts: 0, failures: 0, lastAttemptAt: null, nextRetryAt: null,
+              lastFailure: null, lastFailureAt: null, received: 0, lastEventAt: null, handlerErrors: 0,
+            },
+          }))
+          let boundTransport
+          let boundRegister
+          let sdkReady = false
+          let lastReportAt = 0
+          let reportPending = false
+          let subscriptionsChanged = true
+
+          // 旧 SDK 或已超时的注册即使晚到也不能再分发事件。
+          function releaseBinding(binding) {
+            if (binding?.unsubscribe) {
+              Promise.resolve().then(() => binding.unsubscribe()).catch((err) => {
+                console.warn('[FMS] 释放订阅失败', formatSdkError(err))
+              })
             }
-            const signalSubs = [
-              ['2542||feed.v1.PushFeedEntity||PUSH_FEED_ENTITY', 2542],
-              ['5130||feed.v1.PushFeedEntityPreviews||PUSH_FEED_ENTITY_PREVIEWS', 5130],
-              ['5003||basic.v1.Entity||PUSH_CHATS', 5003],
-              ['5066||im.v1.PushOfflineUpdatedChats||PUSH_OFFLINE_UPDATED_CHATS', 5066],
-              ['5002||basic.v1.Entity||PUSH_FEED_CARDS', 5002],
-              ['5085||im.v1.PushPreloadUpdatedChats||PUSH_PRELOAD_UPDATED_CHATS', 5085],
-              ['32603||im.v1.PushChatMessageChanged||PUSH_CHAT_MESSAGE_CHANGED', 32603],
-            ]
-            for (const [signalCmd, signalNum] of signalSubs) {
-              try {
-                globalThis.LarkAPI.transport.onSdkPush(signalCmd, (evt) => handleChatActivitySignal(evt, signalNum))
-              } catch {}
-            }
-            setInterval(flushOffline, 10000)
-            setInterval(reportCurrentUser, 300000)
-            flushOffline()
-            runBridgeLoop()
-            reportCurrentUser()
           }
 
-          let tries = 0
-          const wait = () => {
-            if (globalThis.LarkAPI?.transport?.onSdkPush) {
-              boot()
-            } else if (tries++ < 80) {
-              setTimeout(wait, 250)
+          function registrationFailed(sub, reason) {
+            sub.binding = null
+            sub.consecutiveFailures++
+            const stats = sub.stats
+            stats.status = 'failed'
+            stats.failures++
+            stats.lastFailure = reason
+            stats.lastFailureAt = Date.now()
+            stats.nextRetryAt = stats.lastFailureAt + Math.min(60000, 5000 * 2 ** (sub.consecutiveFailures - 1))
+            subscriptionsChanged = true
+          }
+
+          function registerPush(sub, transport) {
+            const binding = {}
+            sub.binding = binding
+            const stats = sub.stats
+            stats.status = 'pending'
+            stats.attempts++
+            stats.lastAttemptAt = Date.now()
+            stats.nextRetryAt = null
+            subscriptionsChanged = true
+
+            function onEvent(evt) {
+              if (sub.binding !== binding) return
+              stats.received++
+              stats.lastEventAt = Date.now()
+              subscriptionsChanged = true
+              try {
+                sub.handle(evt, sub.id)
+              } catch (err) {
+                stats.handlerErrors++
+                console.warn('[FMS] 处理推送失败', sub.id, formatSdkError(err))
+              }
+            }
+
+            function registered(result) {
+              if (typeof result === 'function') binding.unsubscribe = result
+              if (sub.binding !== binding) return releaseBinding(binding)
+              if (result === false) return registrationFailed(sub, 'refused')
+              stats.status = 'registered'
+              sub.consecutiveFailures = 0
+              subscriptionsChanged = true
+            }
+            try {
+              const result = transport.onSdkPush(sub.cmd, onEvent)
+              if (typeof result?.then === 'function') {
+                Promise.resolve(result).then(registered, (err) => {
+                  if (sub.binding !== binding) return
+                  console.warn('[FMS] 订阅被拒绝', sub.id, formatSdkError(err))
+                  registrationFailed(sub, 'rejected')
+                })
+              } else {
+                registered(result)
+              }
+            } catch (err) {
+              console.warn('[FMS] 订阅失败', sub.id, formatSdkError(err))
+              registrationFailed(sub, 'exception')
             }
           }
-          wait()
+
+          async function reportSubscriptions() {
+            if (reportPending) return
+            const now = Date.now()
+            if (now - lastReportAt < (subscriptionsChanged ? 5000 : 20000)) return
+            reportPending = true
+            subscriptionsChanged = false
+            lastReportAt = now
+            try {
+              const events = Object.fromEntries(subscriptions.map((sub) => [sub.id, sub.stats]))
+              const res = await fetch(`${BASE_URL}/bridge/subscriptions`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'X-FMS-Ingest-Token': TOKEN },
+                body: JSON.stringify({ startedAt: BOOT_AT, events }),
+              })
+              if (!res.ok) subscriptionsChanged = true
+            } catch {
+              subscriptionsChanged = true
+            } finally {
+              reportPending = false
+            }
+          }
+
+          // 长轮询和本地定时器共用自检。安静的群也可以有健康订阅，不能按收包间隔反复注册。
+          function checkSubscriptions() {
+            const transport = globalThis.LarkAPI?.transport
+            const register = transport?.onSdkPush
+            const ready = typeof register === 'function'
+            // Electron 的 getter 可能每次都返回新代理。只有连续读取相同的引用才能用来判断 SDK 更换。
+            const probe = globalThis.LarkAPI?.transport
+            const stableTransport = transport === probe ? transport : null
+            const stableRegister = register === probe?.onSdkPush ? register : null
+            const changed = ready !== sdkReady || stableTransport !== boundTransport || stableRegister !== boundRegister
+            boundTransport = stableTransport
+            boundRegister = stableRegister
+            sdkReady = ready
+            const now = Date.now()
+            for (const sub of subscriptions) {
+              const stats = sub.stats
+              if (changed) {
+                releaseBinding(sub.binding)
+                sub.binding = null
+                sub.consecutiveFailures = 0
+                stats.status = 'waiting'
+                stats.nextRetryAt = null
+                subscriptionsChanged = true
+              }
+              if (!ready) continue
+              if (stats.status === 'pending' && now - stats.lastAttemptAt >= 15000) {
+                registrationFailed(sub, 'timeout')
+              }
+              if (!sub.binding && now >= (stats.nextRetryAt || 0)) registerPush(sub, transport)
+            }
+            if (changed && ready) reportCurrentUser()
+            reportSubscriptions()
+            return ready
+          }
+
+          setInterval(checkSubscriptions, 5000)
+          setInterval(flushOffline, 10000)
+          setInterval(reportCurrentUser, 300000)
+          flushOffline()
+          runBridgeLoop()
         })()

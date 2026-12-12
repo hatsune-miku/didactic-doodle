@@ -24,7 +24,22 @@ const BRIDGE_POLL_MAX_WAIT_MS = 25 * 1000
 const BRIDGE_ONLINE_WINDOW_MS = 15 * 1000
 const IMAGE_FETCH_TIMEOUT_MS = 30 * 1000
 const MAX_IMAGE_CACHE_FILES = 200
-const SERVER_VERSION = '0.9.1'
+const SERVER_VERSION = '0.9.2'
+const SUBSCRIPTION_STALE_MS = 60000
+const SUBSCRIPTION_EVENTS = {
+  5065: 'PUSH_MESSAGES_V2',
+  5000: 'PUSH_MESSAGES',
+  5028: 'PUSH_THREADS',
+  5069: 'PUSH_THREADS_TO_INDIVIDUAL_TAB',
+  5070: 'PUSH_MESSAGES_TO_INDIVIDUAL_TAB',
+  2542: 'PUSH_FEED_ENTITY',
+  5130: 'PUSH_FEED_ENTITY_PREVIEWS',
+  5003: 'PUSH_CHATS',
+  5066: 'PUSH_OFFLINE_UPDATED_CHATS',
+  5002: 'PUSH_FEED_CARDS',
+  5085: 'PUSH_PRELOAD_UPDATED_CHATS',
+  32603: 'PUSH_CHAT_MESSAGE_CHANGED',
+}
 const BUILTIN_DEFAULT_CARD_APP_ID = 'cli_a7451669221f100d' // Miku 机器人 App ID
 const EXPECTED_BRIDGE_CAPABILITIES = [
   'backfill_chat',
@@ -110,6 +125,38 @@ function safeEqual(a, b) {
     return false
   }
   return crypto.timingSafeEqual(ba, bb)
+}
+
+// /health 公开可读，只保留固定事件的状态、计数和时间，不透传 SDK 异常或推送内容。
+function parseSubscriptionReport(body) {
+  function counter(value) {
+    return Number.isSafeInteger(value) && value >= 0 ? value : 0
+  }
+  const startedAt = counter(body?.startedAt)
+  if (!startedAt || !body?.events || typeof body.events !== 'object' || Array.isArray(body.events)) {
+    throw new Error('Invalid subscription report')
+  }
+  const events = {}
+  let registered = 0
+  for (const [id, name] of Object.entries(SUBSCRIPTION_EVENTS)) {
+    const row = body.events[id] || {}
+    const status = ['waiting', 'pending', 'registered', 'failed'].includes(row.status) ? row.status : 'unknown'
+    if (status === 'registered') registered++
+    events[id] = {
+      name,
+      status,
+      attempts: counter(row.attempts),
+      failures: counter(row.failures),
+      lastAttemptAt: counter(row.lastAttemptAt) || null,
+      lastFailure: ['exception', 'rejected', 'refused', 'timeout'].includes(row.lastFailure) ? row.lastFailure : null,
+      lastFailureAt: counter(row.lastFailureAt) || null,
+      nextRetryAt: counter(row.nextRetryAt) || null,
+      received: counter(row.received),
+      lastEventAt: counter(row.lastEventAt) || null,
+      handlerErrors: counter(row.handlerErrors),
+    }
+  }
+  return { startedAt, reportedAt: Date.now(), registered, total: Object.keys(events).length, events }
 }
 
 function isAllowedIngestOrigin(origin) {
@@ -205,6 +252,7 @@ export function createFmsServer({
   let bridgeLastSeenAt = 0
   let bridgeVersion = null
   let bridgeCapabilities = null
+  let subscriptionReport = null
   const tasks = []
   const taskWaiters = new Map()
   const inFlightIdempotencyKeys = new Set()
@@ -216,6 +264,15 @@ export function createFmsServer({
 
   function isBridgeOnline() {
     return heldPolls.size > 0 || (bridgeLastSeenAt > 0 && Date.now() - bridgeLastSeenAt < BRIDGE_ONLINE_WINDOW_MS)
+  }
+
+  function getSubscriptionHealth() {
+    if (!subscriptionReport) return { status: 'unknown' }
+    const { reportedAt, registered, total } = subscriptionReport
+    let status = registered === total ? 'ok' : 'degraded'
+    if (Date.now() - reportedAt > SUBSCRIPTION_STALE_MS) status = 'stale'
+    if (!isBridgeOnline()) status = 'offline'
+    return { status, ...subscriptionReport }
   }
 
   function wakeHeldPolls() {
@@ -818,6 +875,7 @@ export function createFmsServer({
         bridgeVersion,
         bridgeCapabilities: bridgeCapabilities || [],
         bridgeOutdated: isBridgeOutdated(),
+        subscriptions: getSubscriptionHealth(),
         currentUserId: currentUser?.userId || null,
         latestSeq: stats.latestSeq,
         defaultCardAppIdConfigured: Boolean(getEffectiveDefaultCardAppId()),
@@ -840,6 +898,19 @@ export function createFmsServer({
       const token = String(req.headers['x-fms-ingest-token'] || '')
       if (!safeEqual(token, effectiveIngestToken)) {
         sendJson(res, 401, { error: 'Invalid ingest token' }, cors)
+        return
+      }
+      // 即便 SDK 尚未就绪也能报告注册情况，诊断报告本身不代表可以执行桥接任务。
+      if (req.method === 'POST' && pathname === '/bridge/subscriptions') {
+        try {
+          const report = parseSubscriptionReport(await readJsonBody(req))
+          if (!subscriptionReport || report.startedAt >= subscriptionReport.startedAt) {
+            subscriptionReport = report
+          }
+          sendJson(res, 200, { ok: true }, cors)
+        } catch (err) {
+          sendJson(res, 400, { error: String(err?.message || err) }, cors)
+        }
         return
       }
       bridgeLastSeenAt = Date.now()

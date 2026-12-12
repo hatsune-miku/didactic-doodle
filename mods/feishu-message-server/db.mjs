@@ -1026,8 +1026,7 @@ export class FmsDatabase {
         is_at_all = MAX(messages.is_at_all, excluded.is_at_all),
         position = CASE WHEN excluded.position > 0 THEN excluded.position ELSE messages.position END,
         is_recalled = excluded.is_recalled,
-        update_time = MAX(messages.update_time, excluded.update_time),
-        ingested_at = excluded.ingested_at
+        update_time = MAX(messages.update_time, excluded.update_time)
     `)
 
     const touchChatLastTime = this.db.prepare(`

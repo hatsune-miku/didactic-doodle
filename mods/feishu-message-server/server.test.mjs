@@ -1,8 +1,25 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { after, before, describe, it } from 'node:test'
+import { setImmediate as nextTurn } from 'node:timers/promises'
+import vm from 'node:vm'
 
+import { FmsDatabase } from './db.mjs'
+import { parseIngestPayload } from './parser.mjs'
 import { compileSearchRegex } from './regex-index.mjs'
 import { createFmsServer } from './server.mjs'
+
+function readBridgeScript() {
+  const yaml = readFileSync(new URL('./wal-mod-fms.yaml', import.meta.url), 'utf8').replaceAll('\r\n', '\n')
+  const marker = '      customScript: |\n'
+  const start = yaml.indexOf(marker)
+  assert.ok(start > 0, 'customScript block should exist in wal-mod-fms.yaml')
+  return yaml
+    .slice(start + marker.length)
+    .replace(/^ {8}/gm, '')
+    .replace('{{WAL_SERVICE_PORT}}', '19533')
+    .replace('{{WAL_SERVICE_TOKEN}}', 'sim-token')
+}
 
 describe('Feishu Message Server (FMS)', () => {
   let instance
@@ -1514,11 +1531,6 @@ describe('Feishu Message Server (FMS)', () => {
   })
 
   it('returns chatWatermarks on /bridge/tasks?includeWatermarks=1 and runs universal regular-group red-dot catchup in wal-mod-fms.yaml', async () => {
-    const fs = await import('node:fs')
-    const path = await import('node:path')
-    const vm = await import('node:vm')
-    const { fileURLToPath } = await import('node:url')
-
     const bridgeHeaders = {
       'Content-Type': 'application/json',
       'X-FMS-Ingest-Token': 'test-ingest-secret',
@@ -1533,20 +1545,6 @@ describe('Feishu Message Server (FMS)', () => {
     assert.equal(typeof wmPoll.chatWatermarks, 'object')
     assert.ok(wmPoll.chatWatermarks.c1, 'expected watermark for ingested chat c1')
     assert.ok(wmPoll.chatWatermarks.c1.lastTime > 0)
-
-    // Extract actual customScript from wal-mod-fms.yaml and verify red-dot catch-up behavior in vm
-    const yamlPath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'wal-mod-fms.yaml')
-    const yamlRaw = fs.readFileSync(yamlPath, 'utf8')
-    const scriptMarker = '      customScript: |\n'
-    const idx = yamlRaw.indexOf(scriptMarker)
-    assert.ok(idx > 0, 'customScript block should exist in wal-mod-fms.yaml')
-    const scriptBody = yamlRaw
-      .slice(idx + scriptMarker.length)
-      .split('\n')
-      .map((line) => (line.startsWith('        ') ? line.slice(8) : line))
-      .join('\n')
-      .replace('{{WAL_SERVICE_PORT}}', '19533')
-      .replace('{{WAL_SERVICE_TOKEN}}', 'sim-token')
 
     const listeners = new Map()
     const sdkCalls = []
@@ -1648,7 +1646,7 @@ describe('Feishu Message Server (FMS)', () => {
     }
 
     try {
-      vm.runInNewContext(scriptBody, sandbox)
+      vm.runInNewContext(readBridgeScript(), sandbox)
       // Wait for initial pollBridgeTasks watermark seeding
       await new Promise((r) => setTimeout(r, 30))
 
@@ -1756,6 +1754,243 @@ describe('Feishu Message Server (FMS)', () => {
     } finally {
       for (const id of activeTimers) clearTimeout(id)
     }
+  })
+
+  it('reports individual listener failures, retries only failed subscriptions and retires stale callbacks', async (t) => {
+    const app = createFmsServer({ port: 0, dbPath: ':memory:', ingestToken: 'sim-token' })
+    t.after(() => app.stop())
+    const { port } = await app.start()
+    const base = 'http://127.0.0.1:' + port
+    const headers = { Origin: 'file://', 'X-FMS-Ingest-Token': 'sim-token' }
+    async function health() {
+      return (await fetch(base + '/health')).json()
+    }
+    const endpoint = base + '/bridge/subscriptions'
+    assert.equal((await health()).subscriptions.status, 'unknown')
+    assert.equal((await fetch(endpoint, { method: 'POST', body: '{}' })).status, 401)
+    assert.equal((await fetch(endpoint, { method: 'POST', headers, body: '{}' })).status, 400)
+    const extra = { startedAt: 1, events: { 5028: { status: 'failed', lastFailure: 'private error', text: 'secret' } } }
+    await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(extra) })
+    const offline = await health()
+    assert.equal(offline.bridgeOnline, false, 'diagnostics must not create a heartbeat')
+    assert.doesNotMatch(JSON.stringify(offline), /private error|secret/)
+    await fetch(base + '/bridge/tasks?bridgeVersion=0.9.2', { headers })
+
+    let now = Date.now()
+    let check
+    let report
+    let resolveLate
+    let released = 0
+    const attempts = new Map()
+    const callbacks = new Map()
+    function onSdkPush(cmd, callback) {
+      const id = Number(cmd.split('|')[0])
+      const count = (attempts.get(id) || 0) + 1
+      attempts.set(id, count)
+      callbacks.set(id, callback)
+      if (count === 1) {
+        if (id === 5028) throw new Error('listener failed')
+        if (id === 5069) return Promise.reject(new Error('async failure'))
+        if (id === 5003) return new Promise((resolve) => { resolveLate = resolve })
+        if (id === 5085) return false
+      }
+      return () => { released++ }
+    }
+    const sandbox = {
+      window: {},
+      console: { warn: () => {} },
+      Date: { now: () => now },
+      setInterval: (fn, ms) => {
+        if (ms === 5000) check = fn
+      },
+      LarkAPI: { transport: { onSdkPush } },
+      fetch: (url, opts) => {
+        if (url.includes('/bridge/tasks')) return new Promise(() => {})
+        assert.ok(url.endsWith('/bridge/subscriptions'))
+        report = fetch(endpoint, { ...opts, headers: { ...opts.headers, Origin: 'file://' } })
+        return report
+      },
+    }
+    async function advance(seconds) {
+      now += seconds * 1000
+      check()
+      await report
+      await nextTurn()
+      return (await health()).subscriptions
+    }
+    vm.runInNewContext(readBridgeScript(), sandbox)
+    const initial = await advance(0)
+    assert.equal(initial.status, 'degraded')
+    assert.equal(initial.registered, 8)
+    assert.equal(initial.events[5028].lastFailure, 'exception')
+    assert.equal(initial.events[5085].lastFailure, 'refused')
+    assert.equal(initial.events[5003].status, 'pending')
+    const oldCallback = callbacks.get(5028)
+    await advance(4)
+    assert.equal(attempts.get(5028), 1)
+    const recovered = await advance(1)
+    assert.equal(recovered.registered, 11)
+    assert.equal(recovered.events[5069].lastFailure, 'rejected')
+    assert.equal(recovered.events[5028].attempts, 2)
+    assert.equal(recovered.events[5028].failures, 1)
+    assert.equal(recovered.events[5028].nextRetryAt, null)
+    oldCallback({})
+    callbacks.get(5028)({})
+    const eventTime = now
+    const timedOut = await advance(10)
+    assert.equal(timedOut.events[5003].lastFailure, 'timeout')
+    assert.equal(timedOut.events[5028].received, 1)
+    assert.equal(timedOut.events[5028].lastEventAt, eventTime)
+    const ready = await advance(5)
+    assert.equal(ready.status, 'ok')
+    assert.equal(ready.registered, 12)
+    assert.equal(attempts.get(5065), 1)
+    resolveLate(() => { released++ })
+    await nextTurn()
+    assert.equal(released, 1)
+
+    const previous = callbacks.get(5028)
+    sandbox.LarkAPI.transport = { onSdkPush }
+    await advance(5)
+    assert.equal(released, 13)
+    previous({})
+    callbacks.get(5028)({})
+    const rebound = await advance(5)
+    assert.equal(rebound.events[5028].received, 2)
+    assert.equal(rebound.events[5065].attempts, 2)
+    assert.equal(rebound.status, 'ok')
+    sandbox.LarkAPI.transport = null
+    assert.equal((await advance(5)).events[5028].status, 'waiting')
+    sandbox.LarkAPI.transport = { onSdkPush }
+    assert.equal((await advance(5)).status, 'ok')
+    // Electron may return a fresh transport proxy and a fresh method wrapper on every read.
+    sandbox.LarkAPI = { get transport() { return { onSdkPush: (cmd, cb) => onSdkPush(cmd, cb) } } }
+    const proxied = await advance(5)
+    const checked = await advance(20)
+    assert.equal(checked.events[5028].attempts, proxied.events[5028].attempts)
+    assert.equal(checked.status, 'ok')
+  })
+
+  it('catches silent topic chats, thread-only hints and out-of-order replies without refreshing first arrival', async (t) => {
+    const db = new FmsDatabase(':memory:', { seedDefaultExclusions: false })
+    t.after(() => db.close())
+    const root = { id: 'root', chatId: 'topic', type: 4, position: 3924, createTime: '1796790120' }
+    const reply = { ...root, id: 'reply', threadId: 'root', rootId: 'root', position: 3925 }
+    const latest = { ...root, id: 'latest', position: 3926 }
+    db.upsertIngest(parseIngestPayload({
+      entity: { chats: { topic: { chatMode: 3 }, blocked: { chatMode: 3 }, regular: { chatMode: 1 } } },
+    }))
+    const listeners = new Map()
+    const timers = new Set()
+    const calls = []
+    let now = Date.now()
+    let finishPoll
+    let page = { messages: { root } }
+    let pagesPosted = 0
+    const sandbox = {
+      window: {},
+      console,
+      Date: { now: () => now },
+      setInterval: () => 0,
+      setTimeout: (fn) => {
+        timers.add(fn)
+        return fn
+      },
+      clearTimeout: (fn) => timers.delete(fn),
+      LarkAPI: {
+        transport: {
+          onSdkPush: (cmd, cb) => listeners.set(Number(cmd.split('|')[0]), cb),
+          callSdkApi: async (cmd, args) => {
+            const cid = args.channel?.id || args.chatId
+            const cmdValue = Number(cmd.split('|')[0])
+            calls.push([cmdValue, cid, args.strategy, args.channel?.type])
+            listeners.get(5028)({ data: { threads: { echo: { channel: { id: cid } } } } })
+            if (cid === 'a' || cid === 'b') {
+              if (cmdValue === 2226) return { data: { entity: { threads: { empty: { position: 1 } } } } }
+              return { data: { entity: { messages: { [cid]: { ...root, id: cid, chatId: cid } } } } }
+            }
+            if (cmdValue === 1020) return { data: { entity: {} } }
+            return { data: { entity: page } }
+          },
+        },
+      },
+      fetch: async (url, options) => {
+        if (url.includes('/bridge/tasks')) {
+          return new Promise((resolve) => {
+            finishPoll = resolve
+          })
+        }
+        if (url.endsWith('/ingest')) {
+          const body = JSON.parse(options.body)
+          if (body.events[0].cmdValue === 2226) pagesPosted++
+          db.upsertIngest(parseIngestPayload(body))
+        }
+        return { ok: true, json: async () => ({}) }
+      },
+    }
+    async function pollAfter(seconds) {
+      now += seconds * 1000
+      const response = { wait: 20000, tasks: [], excludedChatIds: ['blocked'], topicChatIds: db.getTopicChatIds() }
+      finishPoll({ ok: true, json: async () => response })
+      await nextTurn()
+    }
+    async function flushDebounce() {
+      assert.equal(timers.size, 1)
+      now += 3000
+      const [run] = timers
+      timers.clear()
+      run()
+      await nextTurn()
+    }
+
+    vm.runInNewContext(readBridgeScript(), sandbox)
+    await pollAfter(20)
+    assert.deepEqual(calls, [[2226, 'topic', 3, 1]])
+    assert.equal(timers.size, 0, 'an SDK echo during sync must not schedule itself')
+    assert.equal(db.getLatestSeq(), 1)
+    await pollAfter(20)
+    assert.equal(calls.length, 1)
+    await pollAfter(100)
+    assert.equal(calls.length, 2)
+    assert.equal(pagesPosted, 1, 'unchanged page should not be sent twice')
+
+    // A newer direct push cannot prove that earlier thread replies have arrived.
+    db.db.prepare('UPDATE messages SET ingested_at = 123 WHERE message_id = ?').run('root')
+    page = { messages: { root }, threads: { root: { latestReplyMessage: reply } } }
+    listeners.get(5003)({ data: { chats: { topic: { lastThreadPosition: 437, lastMessagePosition: 3924 } } } })
+    listeners.get(5065)({ data: { entity: { messages: { latest } } } })
+    await flushDebounce()
+    assert.equal(db.getLatestSeq(), 3)
+    assert.equal(db.db.prepare('SELECT ingested_at FROM messages WHERE message_id = ?').get('root').ingested_at, 123)
+    assert.equal(db.queryMessages({ sinceSeq: 2 })[0].messageId, 'reply')
+    listeners.get(2542)({ data: { previews: [{ feedId: 'topic', chatData: { lastThreadPosition: 437 } }] } })
+    assert.equal(timers.size, 0)
+    listeners.get(2542)({ data: { previews: [{ feedId: 'topic', chatData: { lastThreadPosition: 438 } }] } })
+    await flushDebounce()
+    assert.equal(calls.length, 4)
+
+    listeners.get(5028)({ data: { threads: { root: { channel: { id: 'topic' } } } } })
+    listeners.get(5069)({ data: { content: { chatId: 'topic' } } })
+    listeners.get(5028)({ data: { threads: { ignored: { chatId: 'blocked' } } } })
+    await flushDebounce()
+    assert.equal(calls.length, 5)
+    assert.ok(calls.every(([cmd, id, strategy]) => cmd === 2226 && id === 'topic' && strategy === 3))
+
+    // No push, no unread badge and no renderer timer: a completed poll must still pick up a reply.
+    page = { messages: { silent: { ...reply, id: 'silent', position: 3927 } } }
+    await pollAfter(120)
+    assert.equal(db.queryMessages({ sinceSeq: 3 })[0].messageId, 'silent')
+    db.purgeChat('topic')
+    await pollAfter(120)
+    assert.equal(calls.length, 6, 'purged and excluded chats should not be queried')
+
+    db.upsertIngest(parseIngestPayload({ entity: { chats: { a: { chatMode: 3 }, b: { chatMode: 3 } } } }))
+    page = {}
+    await pollAfter(20)
+    await pollAfter(20)
+    assert.deepEqual(calls.slice(6).map(([cmd]) => cmd), [2226, 1020, 2226, 1020])
+    assert.deepEqual(calls.slice(6).map(([, id]) => id).sort(), ['a', 'a', 'b', 'b'])
+    assert.equal(db.queryMessages({}).length, 2, 'empty topic previews fall back to the chat message list')
   })
 
   it('serves GET /api/messages/:messageId/images/:index with read-only token, exact 0-based ordering, and 404 on missing index', async () => {

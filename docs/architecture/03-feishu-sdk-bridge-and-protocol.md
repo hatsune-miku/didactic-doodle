@@ -1,6 +1,6 @@
 # 03 — 飞书内部传输层、实时采集与 Protobuf-JSON 解析原理
 
-本篇总结 Feishu Message Server（FMS）如何在飞书 PC 客户端内部复用其自有通信基础设施，实现「全量新消息被动接收 + 按需单群只读回填 + 富文本/机器人卡片解析」。
+本篇介绍 Feishu Message Server（FMS）如何利用飞书 PC 客户端接收消息推送、补查话题群、回填单群历史和解析富文本与机器人卡片。
 
 对应核心实现：
 - [mods/feishu-message-server/wal-mod-fms.yaml](../../mods/feishu-message-server/wal-mod-fms.yaml)
@@ -28,7 +28,7 @@
 
 ### 2.1 `PUSH_MESSAGES_V2` 订阅
 
-常态下，注入脚本**只注册被动监听，不发起任何飞书主动请求**：
+注入脚本通过 `onSdkPush` 注册消息监听，主消息事件的标识为
 
 ```text
 cmdInfo = "5065||im.v1.PushMessageResponse||PUSH_MESSAGES_V2"
@@ -42,7 +42,21 @@ cmdInfo = "5065||im.v1.PushMessageResponse||PUSH_MESSAGES_V2"
 
 注入脚本收到推送后，立即通过 `fetch("http://127.0.0.1:<port>/ingest")` 上报给本地 FMS 服务（携带 `X-FMS-Ingest-Token`）。实测飞书 `file://` 渲染源访问 `127.0.0.1` 仅需服务端返回匹配 Origin 的 CORS 与 `Access-Control-Allow-Private-Network: true`，无内置 ACL 阻拦。
 
-### 2.2 IndexedDB 断线队列
+桥接在取任务前和每 5 秒自检一次。注册抛错、异步拒绝、返回 `false` 或等待 15 秒未完成时，单项按 5、10、20、40、60 秒退避重试。SDK 暂时不可用时持续等待，传输对象或注册函数变化后重新绑定。旧回调通过绑定标识失效，SDK 提供取消函数时一并释放。收到事件前无法从注册返回值判断上游是否实际下发了消息。
+
+自检通过带 `X-FMS-Ingest-Token` 的 `POST /bridge/subscriptions` 上报。状态变化时最多每 5 秒一次，空闲时每 20 秒一次，后台调度可能延迟。服务端只在内存保留最新快照，按固定事件及字段筛选后公开到 `/health`。诊断上报独立于桥接心跳，事件数在过滤和解析前累加，`handlerErrors` 只统计回调同步处理异常。
+
+### 2.2 后台补收
+
+普通会话出现红点、消息位置或时间前进等信号时，桥接先等待直接推送。如果仍有缺口，用 `1020 GET_CHAT_MESSAGES` 查本地缓存，必要时再同步服务端。
+
+话题群的 `lastThreadPosition` 按话题编号，`lastMessagePosition` 按消息编号。桥接分别跟踪两个位置。话题位置前进或收到 `5028`、`5069` 话题摘要时，即使收到了其他消息，也保留该群的补查请求。
+
+部分话题群用 `1020 GET_CHAT_MESSAGES` 读取会得到空页。补查优先调用 `2226 GET_CHANNEL_THREADS`，设置 `channel: { id: chatId, type: 1 }`、`scene: 1`、`strategy: 3`、`count: 30`，同步首屏话题及所附的回复预览。上报 `messages` 和 `threads` 中的消息，保留位置较小的迟到回复。若请求失败或没有可用消息，回退到 `1020` 查询 30 条普通消息。首屏和预览的范围有限，无法保证覆盖所有旧话题的回复。
+
+从 0.9.2 起，空闲的长轮询返回后，桥接从 `topicChatIds` 中选出最久未同步的一个话题群，跳过已排除或正在排队的群。同群定期检查至少间隔 2 分钟，推送仍可提前触发。补查在串行队列中执行，取任务循环继续运行。上一页已成功上报且消息 ID、更新时间和撤回状态都相同时，跳过重复上报。
+
+### 2.3 IndexedDB 断线队列
 
 飞书客户端与 FMS 本地服务的启停彼此独立。若 FMS 尚未启动或正在重启，上报失败的事件不会丢弃：
 - 写入渲染进程本地 IndexedDB（数据库 `wal_fms_offline_queue`，表 `pending`），采用环形截断上限 `MAX_QUEUE = 3000` 防止无限膨胀；
@@ -53,7 +67,7 @@ cmdInfo = "5065||im.v1.PushMessageResponse||PUSH_MESSAGES_V2"
 
 ## 3. 按需桥接能力：历史回填、邀请机器人与用户身份发卡片
 
-由于飞书渲染进程不能（也不应）监听网络端口，FMS 采用**反向长轮询桥接**（注入脚本向本机 `127.0.0.1` 请求 `/bridge/tasks?wait=20000`，无任务时 0 次飞书 SDK 调用），复用当前登录用户的 Rust SDK 会话按需执行只读回填与用户身份交互操作。
+FMS 采用**反向长轮询桥接**。注入脚本向本机 `127.0.0.1` 请求 `/bridge/tasks?wait=20000`，复用当前登录用户的 Rust SDK 会话执行补收、历史回填和用户身份交互操作。
 
 长轮询的规则（桥接 0.9.1 起）：
 - **挂起**：没有排队任务时，FMS 把取任务的请求挂起，最多 25 秒（以请求的 `wait` 为准）。期间有新任务立即返回；到时返回空列表；飞书侧断开则放弃这次请求。

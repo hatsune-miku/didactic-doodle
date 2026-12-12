@@ -33,7 +33,7 @@ PRAGMA synchronous = NORMAL;
 | :--- | :--- | :--- |
 | `chats` | `chat_id` | 会话元数据（群名、私聊标记 `is_p2p`、`last_message_time`、`raw_json`） |
 | `chatters` | `chatter_id` | 联系人与机器人（`name`、`en_name`、`alias`、`chatter_type`、`raw_json`） |
-| `messages` | `message_id` | 规范化消息（`chat_id`、`sender_id`、`sender_name`、`chat_name`、`msg_type`、`text_content`、`root_id`/`parent_id`/`thread_id`、`is_recalled`、`create_time`/`update_time`、`raw_json`） |
+| `messages` | `message_id` | 规范化消息、话题关联、位置、增量序号 `seq` 和入库时间 `ingested_at`。从 0.9.2 起重复推送与补查保留首次入库时间，旧版已覆盖的时间无法追溯。 |
 | `access_tokens` | `id` | 对外只读令牌元数据（仅存 `SHA-256(token)` 的 `token_hash`、前缀 `token_prefix`、`created_at`、`last_used_at`、`revoked_at`） |
 | `fms_meta` | `key` | 内部元数据（如 `parser_version`，用于解析器升级自动重解析） |
 

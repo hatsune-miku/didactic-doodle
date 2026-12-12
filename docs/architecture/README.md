@@ -38,7 +38,7 @@ flowchart TB
         RateLimit --> REST --> DB
     end
 
-    RT -->|"POST /ingest (被动推送)\nGET /bridge/tasks (空队列零飞书调用)"| Ingest
+    RT -->|"POST /ingest (推送与补收)\nGET /bridge/tasks (任务与话题群名单)"| Ingest
     AdminProxy -->|"GET/POST/DELETE /api/tokens\n(X-FMS-Admin-Token)"| FMS
     Agent["个人工作台 / AI Agent"] -->|"Bearer fms_..."| RateLimit
     Browser["本机浏览器 WebUI"] -->|"Bearer fms_..."| RateLimit
@@ -54,7 +54,7 @@ flowchart TB
 
 本架构围绕四条核心不变量设计：
 1. **权限最小化**：所有采集与按需拉取均在个人本机客户端内执行，数据可读范围不可能超出当前登录用户自己的飞书权限。
-2. **被动优先、零自发骚扰**：常态下只订阅飞书本地 SDK 主动推送的事件，绝不后台轮询或自发调用飞书远端拉取接口；仅在用户或 Agent 显式触发时，才以单群、串行、节流方式只读拉取历史。
+2. **推送优先**。桥接收到会话活动信号时按需补拉，并在空闲时轮流检查已知话题群。自动补收共用串行队列，手动历史回填由用户或 Agent 指定单个会话。
 3. **存储与运行隔离**：客户端脚本只做轻量化事件转发与离线缓冲，所有解析、落盘、鉴权、限流和对外协议均下沉到独立本地服务进程，避免污染飞书进程内存。
 4. **完全可逆**：ASAR 写入保留原始内容与外部备份，随时可逐字节恢复飞书官方原版。
 

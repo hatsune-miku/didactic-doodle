@@ -1,6 +1,6 @@
 # Feishu Message Server (FMS)
 
-基于 WAL（WalAssistantLark）的飞书消息本地接收与存储 Mod。通过飞书客户端内部 `LarkAPI.transport.onSdkPush` 实时捕获全量新消息（含未点开的后台群聊），落盘至本地非加密 SQLite，并对外提供带 Access Token 鉴权的 REST 查询 API 与标准 MCP（Streamable HTTP）端点。
+基于 WAL（WalAssistantLark）的飞书消息本地接收与存储 Mod。通过飞书客户端接收推送并补拉遗漏的消息，存入本地非加密 SQLite，对外提供带 Access Token 鉴权的 REST 查询 API 与 MCP（Streamable HTTP）端点。
 
 ## 环境要求
 
@@ -14,9 +14,23 @@
 4. 浏览器访问 `http://127.0.0.1:19533/`（或 `/ui`）打开内置 WebUI，填入上述 Access Token 即可检视全部会话、消息正文、上下文、联系人及原始 JSON。
 5. 若有本地服务正在运行，关闭 WAL 主窗口会自动最小化到系统托盘保持服务常驻；在托盘菜单中选择「退出 WAL」将自动停止所有托管服务。
 
+## 后台消息补收
+
+飞书有时只给未打开的会话推送红点或话题摘要。FMS 会根据会话活动补查消息。从 0.9.2 起，新话题和回复分别跟踪。即使没有红点，桥接也会在空闲时轮流检查已知话题群，跳过已排除的群。每次读取一个群的话题列表首屏，最多请求 30 个话题及飞书附带的回复预览。若请求失败或没有可用消息，再尝试读取普通消息列表。首屏以外的话题和未出现在预览中的回复仍可能遗漏。
+
+同一群的定期检查至少间隔 2 分钟。群数量、客户端在线状态和任务负载都会影响实际间隔。补查或重复推送不会覆盖已有消息的入库时间。
+
+升级时在 WAL 同步 FMS 源文件，重启本地服务，重新应用 Mod 并启动飞书。通过 `/health` 确认 `version` 和 `bridgeVersion` 均为 `0.9.2` 且 `bridgeOnline` 为 `true`。更早的消息可用单群历史回填。
+
+## 检查订阅
+
+`GET /health` 的 `bridgeOnline` 表示桥接在线。`subscriptions.status` 表示监听注册情况，`ok` 为 12 项均已注册，`degraded` 为有缺项，`stale` 为超过 60 秒未收到自检报告，`offline` 为桥接离线，`unknown` 为尚未收到报告。
+
+排查话题群时查看 `subscriptions.events["5028"]` 和 `["5069"]`。每项列出注册状态 `status`、尝试和失败次数 `attempts` / `failures`、最近失败类型与时间 `lastFailure` / `lastFailureAt`、下次重试时间 `nextRetryAt`、收到的事件数 `received`、最近收包时间 `lastEventAt` 和回调处理异常数 `handlerErrors`。时间为 Unix 毫秒，计数从本次桥接脚本启动时开始。事件按整类统计，一个事件可以包含多个群或多条消息。注册成功后仍需结合事件计数和消息入库情况判断是否漏收。
+
 ## REST 查询接口
 
-所有对外 `/api/*` 与 `/mcp` 接口均需携带已签发的 Access Token（`Authorization: Bearer <token>` 或 `X-FMS-Token: <token>`），并统一受 **30 秒 60 次**滑动窗口频率限制（超限返回 `429` 与 `Retry-After`）。平时仅被动接收飞书推送事件，不会自发调用飞书接口；主动拉取仅在显式触发时执行，且单次仅限单个群聊并串行互斥：
+所有对外 `/api/*` 与 `/mcp` 接口均需携带已签发的 Access Token（`Authorization: Bearer <token>` 或 `X-FMS-Token: <token>`），并统一受 **30 秒 60 次**滑动窗口频率限制（超限返回 `429` 与 `Retry-After`）。手动历史回填每次限一个群，任务串行执行。
 
 - `GET /` 或 `GET /ui`：内置数据检视 WebUI（输入 Access Token 后通过 `/api/*` 浏览数据）
 - `GET /health`：健康检查（含 `bridgeOnline`（飞书侧取任务的请求正挂着，或 15 秒内见过它）、`bridgeVersion`、`bridgeCapabilities`、`bridgeOutdated`、`currentUserId`、`latestSeq`、`defaultCardAppIdConfigured`，不含聊天正文）

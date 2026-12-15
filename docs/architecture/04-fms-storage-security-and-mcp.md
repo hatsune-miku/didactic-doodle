@@ -36,6 +36,7 @@ PRAGMA synchronous = NORMAL;
 | `messages` | `message_id` | 规范化消息、话题关联、位置、增量序号 `seq` 和入库时间 `ingested_at`。从 0.9.2 起重复推送与补查保留首次入库时间，旧版已覆盖的时间无法追溯。 |
 | `access_tokens` | `id` | 对外只读令牌元数据（仅存 `SHA-256(token)` 的 `token_hash`、前缀 `token_prefix`、`created_at`、`last_used_at`、`revoked_at`） |
 | `fms_meta` | `key` | 内部元数据（如 `parser_version`，用于解析器升级自动重解析） |
+| `idempotency_keys` | `key` | 发卡片请求指纹和结果。仅在指定话题时把 `threadId` 加入指纹，保留普通卡片原有指纹。 |
 
 关键查询与写入设计：
 - **三组复合索引**：`(chat_id, create_time DESC)`、`(sender_id, create_time DESC)`、`(create_time DESC)`，支撑按群翻页、按人筛选和全局检索。
@@ -62,6 +63,8 @@ PRAGMA synchronous = NORMAL;
 | **`X-FMS-Ingest-Token`** | 仅飞书注入脚本 | 写 `/ingest`、轮询 `/bridge/tasks`、回报进度 | WAL 启动时生成，经环境变量注入；`crypto.timingSafeEqual` 常量时间比对 |
 | **`X-FMS-Admin-Token`** | 仅 WAL Rust 端 | `GET/POST/DELETE /api/tokens` | 同上，仅由 WAL 原生回环代理携带，不暴露给任何浏览器 |
 | **Access Token (`fms_<48 hex>`)** | WebUI / AI Agent / 外部脚本 | `/api/*` 查询、单群回填、应用机器人列表/邀请、用户身份发卡片、`/mcp` | 仅签发瞬间返回一次明文，SQLite 内只保存 `SHA-256` 摘要；支持按条即时吊销（`revoked_at`） |
+
+话题卡片复用 `send_card` 写权限、限流及审计。相同幂等键用于其他话题会返回 409。若任务已分发但超时或投递后无法确认，记录 `send_card_unconfirmed`，同键请求重放错误以避免重复投递。飞书回读与推送使用相同的消息入库逻辑，后到的完整记录可补齐空缺的 `thread_id`、`root_id` 和 `parent_id`，保留原来的序号和首次入库时间。
 
 ### 第 4 层：统一频率限制与同步互斥
 - **对外 30 秒 60 次滑动窗口限流**（`createSlidingWindowLimiter`）：

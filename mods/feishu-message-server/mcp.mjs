@@ -1,6 +1,6 @@
 const SERVER_INFO = {
   name: 'feishu-message-server',
-  version: '0.9.2',
+  version: '0.9.3',
 }
 
 const PROTOCOL_VERSION = '2025-03-26'
@@ -166,11 +166,16 @@ const TOOLS = [
   {
     name: 'fms_send_card',
     description:
-      '以当前登录飞书用户身份向目标会话发送飞书消息卡片（需可写 Access Token，scope=write；底层经 7004 CARD_JSON_TO_PB -> 7005 SEND_PREVIEW_CARD）。默认使用 Miku 应用 appId（cli_a7451669221f100d，也可在请求中指定其他 appId 或在 WAL 面板配置默认 Card App ID）。支持直接传素净 card（如 { elements: [{ tag: "div", text: { tag: "lark_md", content: "..." } }] }）或直接传 text，服务端自动补齐 { msg_type: "interactive", card } 信封且绝不自行添加 header 标题；成功时返回顶层 openChatId 与 openMessageId 并自动持久化，支持 dryRun 与 idempotencyKey。',
+      '以当前登录飞书用户身份发送卡片（需 scope=write）。支持裸 card 或 text，自动补齐 interactive 信封，不添加标题。指定 threadId 时只回复该话题，失败不会新开话题。话题回复返回 threadId 和 messageId，普通发送可返回 openChatId 与 openMessageId。支持 dryRun 与 idempotencyKey。',
     inputSchema: {
       type: 'object',
       properties: {
         chatId: { type: 'string', description: '目标会话的 64 位数字 chatId' },
+        threadId: {
+          type: 'string',
+          pattern: '^[1-9][0-9]*$',
+          description: '话题群中目标话题首条消息的 messageId。省略时向会话直接发送，在话题群中会新开话题。',
+        },
         card: {
           description:
             '飞书卡片 JSON 对象或 JSON 字符串（可传裸 { elements } 或完整 { msg_type: "interactive", card } 信封）',
@@ -186,7 +191,7 @@ const TOOLS = [
         dryRun: {
           type: 'boolean',
           default: false,
-          description: '设为 true 时仅执行 7004 转换校验并返回 cardKey，不实际发送卡片',
+          description: '校验卡片转换并返回 cardKey，指定 threadId 时也核对话题归属和状态。不发送消息。',
         },
         idempotencyKey: {
           type: 'string',
@@ -459,6 +464,7 @@ async function callTool(db, name, args = {}, syncController = null, verifiedToke
       }
       return syncController.sendCard({
         chatId: args.chatId,
+        threadId: args.threadId,
         card: args.card,
         text: args.text,
         appId: args.appId,

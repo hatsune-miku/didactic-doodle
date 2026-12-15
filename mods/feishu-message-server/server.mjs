@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 import { FmsDatabase } from './db.mjs'
 import { handleMcpRequest } from './mcp.mjs'
-import { extractMessageImages, parseIngestPayload } from './parser.mjs'
+import { buildPostRichText, extractMessageImages, parseIngestPayload } from './parser.mjs'
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url))
 const UI_HTML_PATH = path.join(MODULE_DIR, 'ui.html')
@@ -24,7 +24,7 @@ const BRIDGE_POLL_MAX_WAIT_MS = 25 * 1000
 const BRIDGE_ONLINE_WINDOW_MS = 15 * 1000
 const IMAGE_FETCH_TIMEOUT_MS = 30 * 1000
 const MAX_IMAGE_CACHE_FILES = 200
-const SERVER_VERSION = '0.9.2'
+const SERVER_VERSION = '0.9.3'
 const SUBSCRIPTION_STALE_MS = 60000
 const SUBSCRIPTION_EVENTS = {
   5065: 'PUSH_MESSAGES_V2',
@@ -47,9 +47,41 @@ const EXPECTED_BRIDGE_CAPABILITIES = [
   'list_bots',
   'invite_bot',
   'send_card',
+  'send_card_topic',
   'fetch_image',
 ]
 const LEGACY_BRIDGE_CAPABILITIES = ['backfill_chat', 'sync_chatters']
+
+// 1001/2003 的 CARD 通道只保留 v1 富文本，直接发送 7004 的 jsonBody 会得到空卡片。
+// 只转换可表达的内容，避免丢失操作按钮、图片等元素后仍然报发送成功。
+function buildTopicCardBody(card, db) {
+  const elements = card.body?.elements ?? card.elements
+  function checkElements(items) {
+    if (!Array.isArray(items)) throw new Error('话题卡片缺少正文 elements')
+    for (const item of items) {
+      if (item?.tag === 'note') checkElements(item.elements)
+      else if (item?.tag === 'column_set' && Array.isArray(item.columns)) {
+        for (const column of item.columns) checkElements(column.elements)
+      } else if (!['markdown', 'div', 'plain_text', 'lark_md', 'text', 'hr'].includes(item?.tag) || item.extra) {
+        throw new Error(`话题卡片无法保留组件 ${item?.tag || 'unknown'} 或附加操作，未发送`)
+      }
+    }
+  }
+  checkElements(elements)
+  if (card.card_link || card.behaviors?.length) throw new Error('话题卡片不支持整卡跳转，未发送')
+  const title = card.header?.title?.content || card.header?.title
+  const body =
+    typeof title === 'string' && title.trim() ? [{ tag: 'plain_text', content: title }, ...elements] : elements
+  const { richText } = buildPostRichText({
+    card: { elements: body },
+    resolveUserName: (id) => db.getChatterDisplayName(id),
+  })
+  if (!richText.innerText.trim()) throw new Error('话题卡片正文不能为空')
+  if (Buffer.byteLength(JSON.stringify(richText), 'utf8') > MAX_CARD_JSON_BYTES) {
+    throw new Error('话题卡片转换后正文过长，请精简内容')
+  }
+  return richText
+}
 
 function detectImageContentType(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 4) return ''
@@ -436,6 +468,11 @@ export function createFmsServer({
 
   async function executeBridgeAction(type, params, timeoutMs = BRIDGE_ACTION_TIMEOUT_MS) {
     assertBridgeOnline()
+    if (type === 'send_card_topic' && !bridgeCapabilities?.includes(type)) {
+      const err = new Error('当前飞书桥接不支持话题卡片（send_card_topic），未发送。请重新应用 FMS 并重启飞书')
+      err.status = 502
+      throw err
+    }
     if (Array.isArray(bridgeCapabilities) && !bridgeCapabilities.includes(type)) {
       throw makeOutdatedBridgeError(type)
     }
@@ -444,6 +481,15 @@ export function createFmsServer({
     if (!finalTask || (finalTask.status !== 'done' && finalTask.status !== 'error')) {
       const err = new Error(`Timed out waiting for Feishu bridge (${type})`)
       err.status = 504
+      if (type === 'send_card_topic') {
+        if (task.status === 'queued') {
+          task.status = 'error'
+          task.error = err.message
+        } else if (!params.dryRun) {
+          err.message = '话题卡片投递超时，结果未知，请先在飞书核实，勿重复发送'
+          err.deliveryUnconfirmed = true
+        }
+      }
       throw err
     }
     if (finalTask.status === 'error') {
@@ -564,6 +610,7 @@ export function createFmsServer({
     },
     async sendCard({
       chatId,
+      threadId,
       card,
       cardContent,
       text,
@@ -575,6 +622,15 @@ export function createFmsServer({
       timeoutMs = BRIDGE_ACTION_TIMEOUT_MS,
     } = {}) {
       const id = validateSingleId(chatId, 'chatId')
+      const target = { chatId: id }
+      if (threadId !== undefined) {
+        target.threadId = validateSingleId(threadId, 'threadId')
+        if (!/^[1-9]\d*$/.test(target.threadId)) {
+          const err = new Error('threadId 必须是话题首条消息的数字 ID 字符串')
+          err.status = 400
+          throw err
+        }
+      }
       const cleanIdemKey = String(idempotencyKey || '').trim()
       if (cleanIdemKey.length > 128) {
         const err = new Error('idempotencyKey exceeds 128 characters limit')
@@ -658,7 +714,7 @@ export function createFmsServer({
       const requestHash = cleanIdemKey
         ? crypto
             .createHash('sha256')
-            .update(JSON.stringify({ chatId: id, appId: effectiveAppId, cardJson, dryRun: Boolean(dryRun) }), 'utf8')
+            .update(JSON.stringify({ ...target, appId: effectiveAppId, cardJson, dryRun: Boolean(dryRun) }), 'utf8')
             .digest('hex')
         : ''
       if (cleanIdemKey) {
@@ -667,6 +723,11 @@ export function createFmsServer({
           if (existing.requestHash !== requestHash) {
             const err = new Error('idempotencyKey 已被用于不同的请求参数，请更换新的幂等键')
             err.status = 409
+            throw err
+          }
+          if (existing.action === 'send_card_unconfirmed') {
+            const err = new Error(existing.response.error)
+            err.status = existing.response.status
             throw err
           }
           return { ...existing.response, idempotentReplay: true }
@@ -678,18 +739,31 @@ export function createFmsServer({
         }
       }
 
+      const topicBody = target.threadId ? { richText: buildTopicCardBody(innerCard, db) } : {}
       if (verifiedToken) {
         enforceWritePermission(verifiedToken, 'send_card', { countRateLimit: true })
       }
 
-      const summary = `appId=${effectiveAppId} dryRun=${Boolean(dryRun)}${cleanIdemKey ? ` idem=${cleanIdemKey}` : ''}${cardTitle ? ` title=${cardTitle}` : ''}`
+      const summary = `appId=${effectiveAppId} dryRun=${Boolean(dryRun)}${target.threadId ? ` threadId=${target.threadId}` : ''}${cleanIdemKey ? ` idem=${cleanIdemKey}` : ''}${cardTitle ? ` title=${cardTitle}` : ''}`
       if (cleanIdemKey) inFlightIdempotencyKeys.add(cleanIdemKey)
       try {
         const result = await executeBridgeAction(
-          'send_card',
-          { chatId: id, cardJson, appId: effectiveAppId, dryRun: Boolean(dryRun) },
+          target.threadId ? 'send_card_topic' : 'send_card',
+          { ...target, ...topicBody, cardJson, appId: effectiveAppId, dryRun: Boolean(dryRun) },
           timeoutMs
         )
+        if (
+          target.threadId &&
+          (result.chatId !== id ||
+            result.threadId !== target.threadId ||
+            result.dryRun !== Boolean(dryRun) ||
+            (!dryRun && !result.messageId))
+        ) {
+          const err = new Error('飞书未确认目标话题，请先在飞书核实，勿重复发送')
+          err.status = 502
+          err.deliveryUnconfirmed = !dryRun
+          throw err
+        }
         if (result.openChatId) {
           db.setChatOpenId(id, result.openChatId)
         }
@@ -715,6 +789,19 @@ export function createFmsServer({
         })
         return result
       } catch (err) {
+        if (
+          target.threadId &&
+          cleanIdemKey &&
+          !dryRun &&
+          (err.deliveryUnconfirmed || err.taskResult?.deliveryUnconfirmed)
+        ) {
+          db.saveIdempotencyRecord({
+            key: cleanIdemKey,
+            action: 'send_card_unconfirmed',
+            requestHash,
+            response: { status: err.status, error: err.message },
+          })
+        }
         if (err?.taskResult?.openChatId) {
           db.setChatOpenId(id, err.taskResult.openChatId)
         }
@@ -934,12 +1021,16 @@ export function createFmsServer({
         const reportedVersion = (url.searchParams.get('bridgeVersion') || '').trim()
         const reportedCaps = (url.searchParams.get('capabilities') || '').trim()
         bridgeVersion = reportedVersion || 'legacy (<0.5.0)'
-        bridgeCapabilities = reportedCaps
+        const pollCapabilities = reportedCaps
           ? reportedCaps
               .split(',')
               .map((s) => s.trim())
               .filter(Boolean)
           : [...LEGACY_BRIDGE_CAPABILITIES]
+        bridgeCapabilities = pollCapabilities
+        // 新旧页面可能同时持有长轮询。话题卡片只能交给这次请求明确支持它的页面。
+        const canDispatch = (task) =>
+          task.status === 'queued' && (task.type !== 'send_card_topic' || pollCapabilities.includes('send_card_topic'))
         // wait>0：长轮询，没有排队任务时挂起，直到有任务、到时或飞书侧断开。
         // 要水位的请求（飞书侧启动时和每 5 分钟一次）立即返回，好让红点补收尽快用上
         const includeWatermarks = url.searchParams.get('includeWatermarks') === '1'
@@ -947,7 +1038,7 @@ export function createFmsServer({
           Math.max(Math.floor(Number(url.searchParams.get('wait')) || 0), 0),
           BRIDGE_POLL_MAX_WAIT_MS
         )
-        if (waitMs > 0 && !includeWatermarks && !tasks.some((t) => t.status === 'queued')) {
+        if (waitMs > 0 && !includeWatermarks && !tasks.some(canDispatch)) {
           await new Promise((resolve) => {
             const poll = { wake: finish }
             const timer = setTimeout(finish, waitMs)
@@ -967,7 +1058,7 @@ export function createFmsServer({
         }
         const pending = []
         for (let i = tasks.length - 1; i >= 0; i--) {
-          if (tasks[i].status === 'queued') {
+          if (canDispatch(tasks[i])) {
             tasks[i].status = 'dispatched'
             tasks[i].updatedAt = Date.now()
             pending.push(tasks[i])
@@ -1342,6 +1433,7 @@ export function createFmsServer({
           const headerIdem = req.headers['idempotency-key'] || req.headers['x-idempotency-key'] || ''
           const result = await syncController.sendCard({
             chatId,
+            threadId: body?.threadId,
             card: body?.card,
             cardContent: body?.cardContent,
             text: body?.text,

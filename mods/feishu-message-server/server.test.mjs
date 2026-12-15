@@ -839,7 +839,7 @@ describe('Feishu Message Server (FMS)', () => {
         'X-FMS-Ingest-Token': 'act-ingest',
         Origin: 'file://',
       }
-      const newBridgePollUrl = `${actBase}/bridge/tasks?bridgeVersion=0.9.0&capabilities=backfill_chat,sync_chatters,list_bots,invite_bot,send_card,fetch_image`
+      const newBridgePollUrl = `${actBase}/bridge/tasks?bridgeVersion=0.9.3&capabilities=backfill_chat,sync_chatters,list_bots,invite_bot,send_card,send_card_topic,fetch_image`
 
       // 1. Offline bridge returns 503
       const offRes = await fetch(`${actBase}/api/bots`, { headers: roHeaders })
@@ -861,7 +861,7 @@ describe('Feishu Message Server (FMS)', () => {
       assert.equal(hb.status, 200)
       const freshHealth = await (await fetch(`${actBase}/health`)).json()
       assert.equal(freshHealth.bridgeOutdated, false)
-      assert.equal(freshHealth.bridgeVersion, '0.9.0')
+      assert.equal(freshHealth.bridgeVersion, '0.9.3')
 
       // 4. Read-only token is blocked with 403 on write endpoints & MCP write tools
       const roInvite = await fetch(`${actBase}/api/chats/71001/bots`, {
@@ -1056,6 +1056,177 @@ describe('Feishu Message Server (FMS)', () => {
     } finally {
       await actInstance.stop()
     }
+  })
+
+  it('routes REST and MCP topic cards through the real bridge script without falling back to 7005', async (t) => {
+    const fms = createFmsServer({ port: 0, dbPath: ':memory:', ingestToken: 'sim-token', writeRateLimitMax: 20 })
+    const { port } = await fms.start()
+    const base = `http://127.0.0.1:${port}`
+    const writer = fms.db.createAccessToken('test', 'write')
+    const reader = fms.db.createAccessToken('read')
+    const chatId = '123'
+    const threadId = '7719492010125610170'
+    const messageId = '7719492010125610171'
+    const path = '/api/chats/' + chatId + '/card'
+    const input = { text: 'topic card', threadId, idempotencyKey: 'patrol' }
+    const bridgeHeaders = { 'X-FMS-Ingest-Token': 'sim-token' }
+    async function api(url, body, token = writer.token) {
+      const res = await fetch(base + url, {
+        method: body ? 'POST' : 'GET',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+        body: body ? JSON.stringify(body) : undefined,
+      })
+      return { status: res.status, data: await res.json() }
+    }
+    const stop = new AbortController()
+    t.after(async () => {
+      stop.abort()
+      await fms.stop()
+    })
+    const oldPoll = base + '/bridge/tasks?bridgeVersion=0.9.2&capabilities=send_card'
+    await fetch(oldPoll, { headers: bridgeHeaders })
+    const legacy = await api(path, input)
+    assert.equal(legacy.status, 502)
+    assert.match(legacy.data.error, /send_card_topic/)
+    assert.equal((await (await fetch(oldPoll, { headers: bridgeHeaders })).json()).tasks.length, 0)
+    assert.equal((await api(path, input, reader.token)).status, 403)
+    for (const value of [null, 123, '', ' ', '0', '1,2', ['123']]) {
+      assert.equal((await api(path, { ...input, threadId: value })).status, 400)
+    }
+    // Leave an older renderer waiting before the capable renderer connects.
+    const waiting = fetch(oldPoll + '&wait=5000', { headers: bridgeHeaders, signal: stop.signal })
+    for (let i = 0; i < 30; i++) {
+      const current = await api('/api/sync/tasks')
+      if (current.data.bridgeHeldPolls === 1) break
+      assert.ok(i < 29, 'legacy renderer should have started its long poll')
+    }
+
+    let scenario = ''
+    const calls = []
+    const cardContent = { type: 4, cardVersion: 2, jsonBody: '{}' }
+    const reply = {
+      id: messageId,
+      chatId,
+      type: 13,
+      threadId,
+      rootId: threadId,
+      parentId: threadId,
+      content: { cardContent },
+    }
+    async function callSdkApi(cmd, args) {
+      const code = Number(cmd.split('|')[0])
+      calls.push(code)
+      if (code === 2221) {
+        const thread = { id: threadId, rootMessageId: threadId, channel: { id: chatId, type: 1 } }
+        if (scenario === 'wrong chat') thread.channel.id = '456'
+        if (scenario === 'closed') thread.stateInfo = { state: 2 }
+        if (scenario === 'missing') return {}
+        const chat = { id: chatId, chatMode: scenario === 'regular' ? 1 : 3 }
+        return { entity: { threads: { [threadId]: thread }, chats: { [chatId]: chat } } }
+      }
+      if (code === 7004) return { status: 0, cardKey: 'converted', cardContent }
+      if (code === 1001) {
+        assert.equal(args.type, 13)
+        assert.equal(args.content.cardContent.cardVersion, 1)
+        assert.equal(args.content.cardContent.richtext.innerText, 'topic card')
+        reply.content = { cardContent: args.content.cardContent }
+        assert.equal(args.channel.id, chatId)
+        assert.equal(args.threadId, threadId)
+        assert.equal(args.parentId, threadId)
+        assert.equal(args.rootId, threadId)
+        assert.ok(!args.isReplyInThread)
+        const q = { ...reply, cid: 'draft', isNewTopic: scenario === 'new topic' }
+        if (scenario === 'empty draft') q.content = { cardContent: { richtext: {} } }
+        return { cid: 'draft', entity: { quasiMessages: { draft: q } } }
+      }
+      if (code === 2103) return {}
+      if (code === 2003) {
+        assert.equal(args.cid, 'draft')
+        return { messageId }
+      }
+      if (code === 1) {
+        if (scenario === 'unconfirmed') return {}
+        if (scenario === 'empty reply') reply.content = { cardContent: { richtext: { innerText: '', elementIds: [] } } }
+        return { entity: { messages: { [messageId]: reply } } }
+      }
+      if (code === 7005) return { sendCardInfos: [{ chatId, status: 0, openMessageId: 'om_normal' }] }
+      throw new Error('Unexpected SDK command: ' + code)
+    }
+    const ready = Promise.withResolvers()
+    vm.runInNewContext(readBridgeScript(), {
+      window: {},
+      console,
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      setInterval: () => 0,
+      LarkAPI: { transport: { onSdkPush: () => {}, callSdkApi } },
+      fetch: async (url, options) => {
+        const res = await fetch(url.replace('http://127.0.0.1:19533', base), { ...options, signal: stop.signal })
+        if (url.includes('includeWatermarks=1')) ready.resolve()
+        return res
+      },
+    })
+    await ready.promise
+    for (const url of ['/health', '/api/stats']) {
+      assert.ok((await api(url)).data.bridgeCapabilities.includes('send_card_topic'))
+    }
+    const dry = await api('/mcp', {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'fms_send_card', arguments: { chatId, threadId, text: 'test', dryRun: true } },
+    })
+    assert.equal(JSON.parse(dry.data.result.content[0].text).threadId, threadId)
+    assert.deepEqual((await (await waiting).json()).tasks, [])
+    assert.deepEqual(calls.splice(0), [2221, 7004])
+    // A partial push may precede the canonical read-back.
+    fms.db.upsertIngest(
+      parseIngestPayload({ entity: { messages: { [messageId]: { id: messageId, chatId, type: 13 } } } })
+    )
+    const card = { body: { elements: [{ tag: 'markdown', content: '**topic card**' }] } }
+    const request = { card, threadId, idempotencyKey: input.idempotencyKey }
+    const delivered = await api(path, request)
+    assert.equal(delivered.status, 200, delivered.data.error)
+    assert.equal(delivered.data.threadId, threadId)
+    assert.equal(delivered.data.messageId, messageId)
+    assert.deepEqual(calls.splice(0), [2221, 7004, 1001, 2003, 1])
+    const stored = (await api('/api/messages/' + messageId)).data.message
+    assert.equal(stored.threadId, threadId)
+    assert.equal(stored.rootId, threadId)
+    assert.equal(stored.msgType, 'CARD')
+    assert.equal(stored.textContent, 'topic card')
+    assert.equal((await api(path, request)).data.idempotentReplay, true)
+    for (const value of ['987', undefined]) {
+      assert.equal((await api(path, { ...request, threadId: value })).status, 409)
+    }
+    assert.equal(calls.length, 0)
+    const unsupported = await api(path, { threadId, card: { elements: [{ tag: 'button' }] } })
+    assert.equal(unsupported.status, 400)
+    for (scenario of [
+      'wrong chat',
+      'missing',
+      'closed',
+      'regular',
+      'new topic',
+      'empty draft',
+      'empty reply',
+      'unconfirmed',
+    ]) {
+      const body = { ...input, idempotencyKey: scenario }
+      const failed = await api(path, body)
+      assert.equal(failed.status, 502, failed.data.error)
+      assert.ok(failed.data.error)
+      if (scenario === 'unconfirmed' || scenario === 'empty reply') {
+        assert.equal((await api(path, body)).status, 502)
+        assert.deepEqual(calls.splice(0), [2221, 7004, 1001, 2003, 1])
+      } else {
+        const created = scenario === 'new topic' || scenario === 'empty draft'
+        assert.deepEqual(calls.splice(0), created ? [2221, 7004, 1001, 2103] : [2221])
+      }
+    }
+    const ordinary = await api(path, { text: 'normal' })
+    assert.equal(ordinary.data.openMessageId, 'om_normal')
+    assert.deepEqual(calls, [7004, 7005])
   })
 
   it('supports bridge identity (/api/me), mentions/isAtAll/senderType, cross-chat monotonic seq, and send_card idempotencyKey', async () => {

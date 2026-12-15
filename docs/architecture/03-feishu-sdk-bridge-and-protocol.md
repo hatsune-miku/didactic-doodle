@@ -93,16 +93,23 @@ FMS 采用**反向长轮询桥接**。注入脚本向本机 `127.0.0.1` 请求 `
    - 命令字：`2013|im.v1.AddChatChattersRequest|im.v1.AddChatChattersResponse|1|ADD_CHAT_CHATTERS`
    - 请求体：`{ chatId, chatterIds: botIds, type: 1 }`（`type = 1` 对应 `INVITATION`）。
    - 边界：受群管理权限、群机器人上限与群类型限制（不支持加密/密聊群，错误码 `5122` / `5103`）；自定义 Webhook 机器人走开放平台 HTTP 接口，不经此 RPC。
-5. **以当前用户身份发送消息卡片（写操作）**：
+5. **省略 `threadId` 的普通卡片发送**：
    - 第一步（卡片 JSON 转 PB 并换取 `cardKey`）：`7004|openplatform.v1.CardJsonToPBRequest|openplatform.v1.CardJsonToPBResponse|1|CARD_JSON_TO_PB`，请求体 `{ jsonStr, appId, chatId }`；
    - 第二步（发送预览卡片）：`7005|openplatform.v1.SendPreviewCardRequest|openplatform.v1.SendPreviewCardResponse|1|SEND_PREVIEW_CARD`，请求体 `{ cardKey, chatIds: [chatId], version: 2 }`。
    - 边界：对应官方客户端 JSAPI `tt.sendMessageCard` 底层链路；发送者显示为当前登录用户本人，但 `7004` 依赖服务端对 `appId` 的合法性校验；支持 `dryRun: true` 仅执行 `7004` 校验而不实际发送。
+
+6. **指定 `threadId` 的话题卡片回复（0.9.3）**
+   - 使用独立的 `send_card_topic` 任务。服务端按每次轮询声明的能力分发，即使旧桥接仍挂着长轮询，也不能领到该任务。任何失败都不调用 `7005`。
+   - `2221 MGET_THREADS` 从服务端核对话题、频道、根消息与关闭状态。按需调用 `2 MGET_CHATS` 确认群模式为 3。再用 `7004` 校验卡片和应用。`dryRun` 到此结束。
+   - 普通预览卡片的 v2 `jsonBody` 经原生消息通道可能丢失。服务端复用 `buildPostRichText` 编译正文，客户端把它放进 v1 `content.cardContent.richtext`。消息类型为 `13 CARD`，卡片子类型为 `2 TEXT`。
+   - `1001 CREATE_QUASI_MESSAGE` 使用群频道，将 `threadId`、`rootId`、`parentId` 指向同一话题首条消息。话题群不设置普通群的 `isReplyInThread`。核对待发消息的群、话题、类型和正文，异常时用 `2103` 清理本次待发消息。
+   - `2003 SEND_MESSAGE` 只提交一次。使用返回的消息 ID 调用 `1 MGET_MESSAGES` 从服务端回读，确认话题和正文后上报原始消息并返回结果。投递结果不明时提示用户核实。
 
 ### 3.2 防轰炸与安全硬边界
 
 - **无触发零调用**：空队列时挂着的取任务请求只打本机回环 `127.0.0.1`，不触发任何飞书 SDK 调用。
 - **单群隔离与单飞互斥**：历史回填严格限定单个 `chatId`，且重型同步任务（`backfill_chat` / `sync_chatters`）全局单飞互斥（60 秒自动过期解锁），单次 REST 最多 5 页（200 条）、MCP 最多 60 条，页间强制休眠 600ms。
-- **写操作透明透传错误**：`invite_bot` / `send_card` 强制参数校验（单群 ID、最多 10 个机器人、卡片 JSON ≤ 256KB），飞书 SDK 返回的任何权限或参数错误原样透传为 `502` / MCP `isError`，绝不静默吞错。
+- **写操作错误**。邀请机器人、发送普通卡片和话题卡片都要校验参数。SDK 拒绝时，REST 返回 `502`，MCP 返回 `isError`，错误信息包含失败步骤。
 
 ---
 

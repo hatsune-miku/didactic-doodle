@@ -20,7 +20,7 @@
 
 同一群的定期检查至少间隔 2 分钟。群数量、客户端在线状态和任务负载都会影响实际间隔。补查或重复推送不会覆盖已有消息的入库时间。
 
-升级时在 WAL 同步 FMS 源文件，重启本地服务，重新应用 Mod 并启动飞书。通过 `/health` 确认 `version` 和 `bridgeVersion` 均为 `0.9.2` 且 `bridgeOnline` 为 `true`。更早的消息可用单群历史回填。
+升级时在 WAL 同步 FMS 源文件，重启本地服务，重新应用 Mod 并启动飞书。通过 `/health` 确认 `version` 和 `bridgeVersion` 均为 `0.9.3` 且 `bridgeOnline` 为 `true`。更早的消息可用单群历史回填。
 
 ## 检查订阅
 
@@ -49,7 +49,25 @@
 - `GET /api/sync/tasks`：查看飞书桥接在线状态与最近同步任务
 - `GET /api/bots?q=&offset=0&count=20`：通过在线飞书客户端列出当前用户可见的应用机器人（`2038 GET_BOTS`，支持关键词 `q` 自动翻页筛选，返回 `botId`、文本 `description` 与关联 `appId`）
 - `POST /api/chats/:chatId/bots`（需 `scope=write` 令牌，写操作独立限流 10 次/60s）：以当前用户身份邀请应用机器人进群（`1107` 检查在群 + `2013 ADD_CHAT_CHATTERS` + `2 MGET_CHATS`，返回 `alreadyInChat`、`newlyAdded`、`verifiedInChat`、`chatterCount`）
-- `POST /api/chats/:chatId/card`（需 `scope=write` 令牌，写操作独立限流 10 次/60s）：以当前用户身份发送飞书消息卡片（`7004 CARD_JSON_TO_PB` → `7005 SEND_PREVIEW_CARD`）；默认使用 Miku 应用 `appId`（`cli_a7451669221f100d`，也可显式传入或在 WAL 面板覆盖默认 Card App ID），自动将裸卡片或快捷 `text` 包裹为 `{ msg_type: "interactive", card }` 信封且绝不自行添加 `header` 标题，支持 `idempotencyKey`（请求体或 `Idempotency-Key` / `X-Idempotency-Key` 请求头）与 `dryRun`，顶层返回并自动持久化 `openChatId` 与 `openMessageId`
+- `POST /api/chats/:chatId/card` 以当前用户身份发卡片，要求 `scope=write`，写操作独立限流 10 次/60s。接受裸 `card`、完整交互卡片信封或快捷 `text`，默认使用 WAL 配置或 Miku 应用 `cli_a7451669221f100d`，可传 `appId` 覆盖。
+
+### 在已有话题内回复
+
+确认 `/health` 或 `/api/stats` 返回 `bridgeOnline: true`，且 `bridgeCapabilities` 包含 `send_card_topic`。将消息记录的 `threadId`（话题首条消息的 `messageId`）作为字符串传给发卡片接口。以下请求体只校验群、话题和卡片，不创建待发消息。
+
+```json
+{
+  "threadId": "7719492010125610170",
+  "card": { "elements": [{ "tag": "markdown", "content": "问题已复现，正在排查。" }] },
+  "dryRun": true,
+  "idempotencyKey": "patrol-123-preview"
+}
+```
+
+- 正式发送时去掉 `dryRun` 并使用新的幂等键。指定 `threadId` 只回复该话题，返回经飞书回读确认的 `chatId`、`threadId` 和 `messageId`。此通道不保证返回开放平台 ID。
+- 话题群（`chatMode=3`）使用原生富文本卡片。标题转为首行，保留正文、粗体、链接和数字用户 ID 的提及。布局可能简化，图片、按钮等不能保留的组件会报错。普通群不支持指定话题。
+- 省略 `threadId` 沿用 `7004 → 7005`，在话题群中会新开话题。参数错误返回 400，桥接不支持、话题不可用或客户端拒绝返回 502。**失败时不要删掉 `threadId` 重试。**
+- 幂等键可放在请求体或 `Idempotency-Key` / `X-Idempotency-Key` 请求头。相同键和参数重放已保存的结果，换话题、去掉话题或更改请求内容返回 409。若投递后未能确认结果，先到飞书核实，同键重试会返回已记录的错误。
 
 ## MCP 接入
 
@@ -62,7 +80,7 @@ FMS 在 `http://127.0.0.1:19533/mcp` 提供标准 Streamable HTTP MCP 端点（J
 - `fms_backfill_chat`（通过本机在线飞书向前补拉指定群历史，单次最多 60 条）
 - `fms_list_bots`（列出当前用户可见的应用机器人及 `botId`）
 - `fms_invite_bot`（以当前用户身份邀请应用机器人进入指定群聊）
-- `fms_send_card`（以当前用户身份向指定会话发送飞书卡片消息，支持 `dryRun` 校验）
+- `fms_send_card`（可选 `threadId`、`dryRun` 和 `idempotencyKey` 与 REST 发卡片接口一致）
 
 客户端配置示例（可在 WAL「本地服务」生成 Token 后直接复制）：
 

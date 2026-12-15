@@ -1024,6 +1024,9 @@ export class FmsDatabase {
         text_content = CASE WHEN excluded.text_content != '' THEN excluded.text_content ELSE messages.text_content END,
         mentions_json = CASE WHEN excluded.mentions_json != '[]' THEN excluded.mentions_json ELSE messages.mentions_json END,
         is_at_all = MAX(messages.is_at_all, excluded.is_at_all),
+        root_id = CASE WHEN messages.root_id = '' THEN excluded.root_id ELSE messages.root_id END,
+        parent_id = CASE WHEN messages.parent_id = '' THEN excluded.parent_id ELSE messages.parent_id END,
+        thread_id = CASE WHEN messages.thread_id = '' THEN excluded.thread_id ELSE messages.thread_id END,
         position = CASE WHEN excluded.position > 0 THEN excluded.position ELSE messages.position END,
         is_recalled = excluded.is_recalled,
         update_time = MAX(messages.update_time, excluded.update_time)

@@ -2,10 +2,12 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
+import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
 
 import { FmsDatabase } from './db.mjs'
 import { handleMcpRequest } from './mcp.mjs'
+import { createMedia } from './media.mjs'
 import { buildPostRichText, extractMessageImages, parseIngestPayload } from './parser.mjs'
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url))
@@ -24,11 +26,12 @@ const BRIDGE_POLL_MAX_WAIT_MS = 25 * 1000
 const BRIDGE_ONLINE_WINDOW_MS = 15 * 1000
 const IMAGE_FETCH_TIMEOUT_MS = 30 * 1000
 const MAX_IMAGE_CACHE_FILES = 200
-const SERVER_VERSION = '0.9.3'
+const SERVER_VERSION = '0.10.0'
 const SUBSCRIPTION_STALE_MS = 60000
 const SUBSCRIPTION_EVENTS = {
   5065: 'PUSH_MESSAGES_V2',
   5000: 'PUSH_MESSAGES',
+  5011: 'PUSH_DOWNLOAD_FILE',
   5028: 'PUSH_THREADS',
   5069: 'PUSH_THREADS_TO_INDIVIDUAL_TAB',
   5070: 'PUSH_MESSAGES_TO_INDIVIDUAL_TAB',
@@ -49,7 +52,10 @@ const EXPECTED_BRIDGE_CAPABILITIES = [
   'send_card',
   'send_card_topic',
   'fetch_image',
+  'avatars',
+  'fetch_attachment',
 ]
+const MEDIA_TASKS = new Set(['avatars', 'fetch_attachment'])
 const LEGACY_BRIDGE_CAPABILITIES = ['backfill_chat', 'sync_chatters']
 
 // 1001/2003 的 CARD 通道只保留 v1 富文本，直接发送 7004 的 jsonBody 会得到空卡片。
@@ -264,6 +270,7 @@ export function createFmsServer({
   host = '127.0.0.1',
   dataDir = path.join(process.cwd(), 'data'),
   dbPath,
+  mediaCacheBytes,
   ingestToken = '',
   adminToken = '',
   defaultCardAppId = process.env.FMS_DEFAULT_CARD_APP_ID ?? BUILTIN_DEFAULT_CARD_APP_ID,
@@ -371,7 +378,8 @@ export function createFmsServer({
     }
     tasks.unshift(task)
     if (tasks.length > MAX_TASKS) {
-      tasks.length = MAX_TASKS
+      const index = tasks.findLastIndex((t) => !MEDIA_TASKS.has(t.type) && !taskWaiters.has(t.id) && t !== task)
+      if (index >= 0) tasks.splice(index, 1)
     }
     wakeHeldPolls()
     return task
@@ -477,7 +485,22 @@ export function createFmsServer({
       throw makeOutdatedBridgeError(type)
     }
     const task = pushTask(type, params)
+    // 部分客户端漏报 5011。只在服务生成的路径已出现完整文件时补足完成信号。
+    let observe
+    if (type === 'fetch_attachment' && params.expectedSize > 0) {
+      observe = (stat) => {
+        if (task.status !== 'dispatched' || !stat.isFile() || stat.size !== params.expectedSize) return
+        task.status = 'done'
+        notifyTaskWaiters(task)
+      }
+      fs.watchFile(params.outputPath, { interval: 500, persistent: false }, observe)
+    }
     const finalTask = await waitForTask(task.id, timeoutMs)
+    if (observe) fs.unwatchFile(params.outputPath, observe)
+    if (MEDIA_TASKS.has(type)) {
+      const index = tasks.indexOf(task)
+      if (index !== -1) tasks.splice(index, 1)
+    }
     if (!finalTask || (finalTask.status !== 'done' && finalTask.status !== 'error')) {
       const err = new Error(`Timed out waiting for Feishu bridge (${type})`)
       err.status = 504
@@ -505,7 +528,9 @@ export function createFmsServer({
     return { taskId: finalTask.id, ...(finalTask.result || {}) }
   }
 
+  const media = createMedia({ db, executeBridgeAction, sendJson, cacheBytes: mediaCacheBytes })
   const syncController = {
+    getAttachment: media.mcp,
     isBridgeOnline,
     getBridgeInfo: () => ({
       online: isBridgeOnline(),
@@ -516,8 +541,11 @@ export function createFmsServer({
       outdated: isBridgeOutdated(),
     }),
     getBridgeLastSeenAt: () => bridgeLastSeenAt || null,
-    listTasks: () => tasks.slice(0, 20),
-    getTask: findTask,
+    listTasks: () => tasks.filter((task) => !MEDIA_TASKS.has(task.type)).slice(0, 20),
+    getTask: (id) => {
+      const task = findTask(id)
+      return MEDIA_TASKS.has(task?.type) ? null : task
+    },
     enqueueBackfillChat({ chatId, count = 50, beforePosition = null } = {}) {
       if (typeof chatId !== 'string') {
         throw new Error('chatId must be a single chat ID string')
@@ -961,6 +989,7 @@ export function createFmsServer({
         bridgeOnline: isBridgeOnline(),
         bridgeVersion,
         bridgeCapabilities: bridgeCapabilities || [],
+        features: media.features,
         bridgeOutdated: isBridgeOutdated(),
         subscriptions: getSubscriptionHealth(),
         currentUserId: currentUser?.userId || null,
@@ -1028,9 +1057,10 @@ export function createFmsServer({
               .filter(Boolean)
           : [...LEGACY_BRIDGE_CAPABILITIES]
         bridgeCapabilities = pollCapabilities
-        // 新旧页面可能同时持有长轮询。话题卡片只能交给这次请求明确支持它的页面。
+        // 新旧页面可能同时持有长轮询，新增任务只交给这次请求明确支持它的页面。
         const canDispatch = (task) =>
-          task.status === 'queued' && (task.type !== 'send_card_topic' || pollCapabilities.includes('send_card_topic'))
+          task.status === 'queued' &&
+          ((!MEDIA_TASKS.has(task.type) && task.type !== 'send_card_topic') || pollCapabilities.includes(task.type))
         // wait>0：长轮询，没有排队任务时挂起，直到有任务、到时或飞书侧断开。
         // 要水位的请求（飞书侧启动时和每 5 分钟一次）立即返回，好让红点补收尽快用上
         const includeWatermarks = url.searchParams.get('includeWatermarks') === '1'
@@ -1078,6 +1108,28 @@ export function createFmsServer({
         return
       }
 
+      // 原图和语音走二进制流，避免 base64 放大及普通 JSON 上报的 16 MB 限制。
+      const upload = /^\/bridge\/tasks\/([a-f0-9-]+)\/bytes$/.exec(pathname)
+      if (req.method === 'POST' && upload) {
+        const task = findTask(upload[1])
+        if (task?.type !== 'fetch_attachment' || task.status !== 'dispatched') {
+          sendJson(res, 404, { error: 'No pending attachment' }, cors)
+          return
+        }
+        task.status = 'running'
+        try {
+          await pipeline(req, fs.createWriteStream(task.params.outputPath, { flags: 'wx', mode: 0o600 }))
+          task.status = 'done'
+          sendJson(res, 200, { ok: true }, cors)
+        } catch {
+          task.status = 'error'
+          task.error = 'Attachment upload failed'
+          if (!res.destroyed) sendJson(res, 502, { error: task.error }, cors)
+        }
+        notifyTaskWaiters(task)
+        return
+      }
+
       if (req.method === 'POST' && pathname.startsWith('/bridge/tasks/') && pathname.endsWith('/report')) {
         const taskId = decodeURIComponent(pathname.slice('/bridge/tasks/'.length, -'/report'.length))
         const task = findTask(taskId)
@@ -1107,7 +1159,7 @@ export function createFmsServer({
           }
           task.updatedAt = Date.now()
           notifyTaskWaiters(task)
-          sendJson(res, 200, { ok: true, task }, cors)
+          sendJson(res, 200, MEDIA_TASKS.has(task.type) ? { ok: true } : { ok: true, task }, cors)
         } catch (err) {
           sendJson(res, 400, { error: String(err?.message || err) }, cors)
         }
@@ -1257,6 +1309,8 @@ export function createFmsServer({
         return
       }
 
+      if (await media.handle(req, res, url, rateHeaders)) return
+
       if (req.method === 'GET' && pathname === '/api/me') {
         sendJson(
           res,
@@ -1282,6 +1336,7 @@ export function createFmsServer({
             bridgeLastSeenAt: bridgeLastSeenAt || null,
             bridgeVersion,
             bridgeCapabilities: bridgeCapabilities || [],
+            features: media.features,
             bridgeOutdated: isBridgeOutdated(),
             defaultCardAppIdConfigured: Boolean(getEffectiveDefaultCardAppId()),
             tokenScope: verified.scope,
@@ -1319,7 +1374,7 @@ export function createFmsServer({
 
       if (req.method === 'GET' && pathname.startsWith('/api/sync/tasks/')) {
         const taskId = decodeURIComponent(pathname.slice('/api/sync/tasks/'.length))
-        const task = findTask(taskId)
+        const task = syncController.getTask(taskId)
         if (!task) {
           sendJson(res, 404, { error: 'Task not found' }, rateHeaders)
           return
@@ -1530,7 +1585,7 @@ export function createFmsServer({
           }
           const imageIndex = Number(indexRaw)
           const message = db.getMessageById(messageId, true)
-          if (!message || !message.rawJson) {
+          if (!message || message.isRecalled || !message.rawJson) {
             sendJson(res, 404, { error: 'Message not found' }, rateHeaders)
             return
           }
@@ -1617,6 +1672,7 @@ export function createFmsServer({
         stopping = true
         wakeHeldPolls()
         server.close(() => {
+          media.close()
           db.close()
           resolve()
         })

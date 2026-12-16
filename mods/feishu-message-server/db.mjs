@@ -8,6 +8,7 @@ import {
   PARSER_VERSION,
   extractEmbeddedChattersFromMessage,
   extractMentions,
+  extractMessageAttachments,
   extractReadableText,
   normalizeMsgType,
 } from './parser.mjs'
@@ -106,6 +107,8 @@ export class FmsDatabase {
         chat_type TEXT NOT NULL DEFAULT 'group',
         chat_mode INTEGER NOT NULL DEFAULT 1,
         is_p2p INTEGER NOT NULL DEFAULT 0,
+        peer_id TEXT NOT NULL DEFAULT '',
+        avatar_key TEXT NOT NULL DEFAULT '',
         chatter_count INTEGER NOT NULL DEFAULT 0,
         last_message_time INTEGER,
         raw_json TEXT,
@@ -203,6 +206,16 @@ export class FmsDatabase {
     if (!chatCols.includes('open_chat_id')) {
       this.db.exec(`ALTER TABLE chats ADD COLUMN open_chat_id TEXT NOT NULL DEFAULT ''`)
     }
+    if (!chatCols.includes('avatar_key')) {
+      this.db.exec(`ALTER TABLE chats ADD COLUMN avatar_key TEXT NOT NULL DEFAULT '';
+        UPDATE chats SET avatar_key = COALESCE(json_extract(raw_json, '$.avatarKey'), json_extract(raw_json, '$.avatar.key'), '')
+        WHERE json_valid(raw_json)`)
+    }
+    if (!chatCols.includes('peer_id')) {
+      this.db.exec(`ALTER TABLE chats ADD COLUMN peer_id TEXT NOT NULL DEFAULT '';
+        UPDATE chats SET peer_id = COALESCE(json_extract(raw_json, '$.chatterId'), '')
+        WHERE is_p2p = 1 AND json_valid(raw_json)`)
+    }
     if (!chatCols.includes('chat_mode')) {
       this.db.exec(`ALTER TABLE chats ADD COLUMN chat_mode INTEGER NOT NULL DEFAULT 1`)
       // 从既有 chats.raw_json 回填 chat_mode（话题群为 3）
@@ -224,6 +237,38 @@ export class FmsDatabase {
       .prepare(`PRAGMA table_info(messages)`)
       .all()
       .map((c) => c.name)
+    if (!msgCols.includes('attachments_json')) {
+      // 只回填附件索引，不重写正文、联系人、时间戳或序号。普通历史查询无需逐条解压原始消息。
+      this.db.exec('BEGIN')
+      try {
+        this.db.exec(`ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]';
+          ALTER TABLE messages ADD COLUMN sticker_hash TEXT;
+          CREATE INDEX idx_messages_sticker ON messages(sticker_hash) WHERE sticker_hash IS NOT NULL`)
+        const update = this.db.prepare(
+          'UPDATE messages SET attachments_json = ?, sticker_hash = ? WHERE message_id = ?'
+        )
+        const old = this.db.prepare(`SELECT message_id FROM messages WHERE is_recalled = 0
+          AND msg_type IN ('IMAGE','TEXT','POST','CARD','FILE','MEDIA','AUDIO','STICKER')`)
+        for (const row of old.iterate()) {
+          const raw = this.getRawJson(row.message_id)
+          if (!raw) continue
+          let message
+          try {
+            message = JSON.parse(raw)
+          } catch {
+            continue
+          }
+          const attachments = extractMessageAttachments(message)
+          if (!attachments.length) continue
+          const key = attachments[0].metadata.kind === 'sticker' && attachments[0].variants.original?.key
+          update.run(JSON.stringify(attachments.map((a) => a.metadata)), key ? hashToken(key) : null, row.message_id)
+        }
+        this.db.exec('COMMIT')
+      } catch (error) {
+        this.db.exec('ROLLBACK')
+        throw error
+      }
+    }
     if (!msgCols.includes('open_message_id')) {
       this.db.exec(`ALTER TABLE messages ADD COLUMN open_message_id TEXT NOT NULL DEFAULT ''`)
     }
@@ -386,9 +431,9 @@ export class FmsDatabase {
     return true
   }
 
-  hydrateMessageRow(row) {
+  hydrateMessageRow(row, includeRaw = false) {
     if (!row) return row
-    const { mentionsJson, isAtAll, seq, senderType, ...rest } = row
+    const { mentionsJson, attachmentsJson, isAtAll, seq, senderType, ...rest } = row
     let mentions = []
     if (typeof mentionsJson === 'string' && mentionsJson && mentionsJson !== '[]') {
       try {
@@ -400,6 +445,8 @@ export class FmsDatabase {
     }
     return {
       ...rest,
+      attachments: row.isRecalled ? [] : JSON.parse(attachmentsJson || '[]'),
+      ...(includeRaw ? { rawJson: this.getRawJson(row.messageId) } : {}),
       seq: Number(seq || 0),
       senderType: String(senderType || ''),
       mentions,
@@ -977,13 +1024,15 @@ export class FmsDatabase {
     `)
 
     const upsertChat = this.db.prepare(`
-      INSERT INTO chats (chat_id, name, chat_type, chat_mode, is_p2p, chatter_count, last_message_time, raw_json, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO chats (chat_id, name, chat_type, chat_mode, is_p2p, peer_id, avatar_key, chatter_count, last_message_time, raw_json, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(chat_id) DO UPDATE SET
         name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
         chat_type = excluded.chat_type,
         chat_mode = CASE WHEN excluded.chat_mode > 1 THEN excluded.chat_mode ELSE chats.chat_mode END,
         is_p2p = excluded.is_p2p,
+        peer_id = COALESCE(NULLIF(excluded.peer_id, ''), chats.peer_id),
+        avatar_key = COALESCE(NULLIF(excluded.avatar_key, ''), chats.avatar_key),
         chatter_count = CASE WHEN excluded.chatter_count > 0 THEN excluded.chatter_count ELSE chats.chatter_count END,
         last_message_time = MAX(COALESCE(chats.last_message_time, 0), COALESCE(excluded.last_message_time, 0)),
         raw_json = excluded.raw_json,
@@ -1013,9 +1062,9 @@ export class FmsDatabase {
       INSERT INTO messages (
         message_id, seq, chat_id, sender_id, sender_name, chat_name, msg_type,
         text_content, mentions_json, is_at_all, root_id, parent_id, thread_id, position, is_recalled,
-        create_time, update_time, ingested_at
+        create_time, update_time, ingested_at, attachments_json, sticker_hash
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(message_id) DO UPDATE SET
         seq = CASE WHEN messages.seq > 0 THEN messages.seq ELSE excluded.seq END,
         sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
@@ -1028,7 +1077,9 @@ export class FmsDatabase {
         parent_id = CASE WHEN messages.parent_id = '' THEN excluded.parent_id ELSE messages.parent_id END,
         thread_id = CASE WHEN messages.thread_id = '' THEN excluded.thread_id ELSE messages.thread_id END,
         position = CASE WHEN excluded.position > 0 THEN excluded.position ELSE messages.position END,
-        is_recalled = excluded.is_recalled,
+        is_recalled = MAX(messages.is_recalled, excluded.is_recalled),
+        attachments_json = excluded.attachments_json,
+        sticker_hash = excluded.sticker_hash,
         update_time = MAX(messages.update_time, excluded.update_time)
     `)
 
@@ -1055,6 +1106,8 @@ export class FmsDatabase {
           c.chatType,
           Number(c.chatMode) || 1,
           c.isP2p,
+          c.peerId || '',
+          c.avatarKey || '',
           c.chatterCount,
           c.lastMessageTime,
           c.rawJson,
@@ -1106,7 +1159,9 @@ export class FmsDatabase {
           m.isRecalled,
           m.createTime,
           m.updateTime,
-          now
+          now,
+          JSON.stringify(m.attachments || []),
+          m.stickerKey ? hashToken(m.stickerKey) : null
         )
         const pendingOmid = this.pendingOpenMessageIds.get(m.messageId)
         if (pendingOmid) {
@@ -1280,11 +1335,13 @@ export class FmsDatabase {
            c.chat_type AS chatType,
            c.chat_mode AS chatMode,
            c.is_p2p AS isP2p,
+           COALESCE(NULLIF(peer.avatar_key, ''), c.avatar_key) AS avatarKey,
            c.chatter_count AS chatterCount,
            c.last_message_time AS lastMessageTime,
            (SELECT COUNT(*) FROM messages m WHERE m.chat_id = c.chat_id) AS messageCount,
            (SELECT m.text_content FROM messages m WHERE m.chat_id = c.chat_id ORDER BY m.create_time DESC LIMIT 1) AS lastMessagePreview
          FROM chats c
+         LEFT JOIN chatters peer ON c.is_p2p = 1 AND peer.chatter_id = c.peer_id
          ${where}
          ORDER BY COALESCE(c.last_message_time, 0) DESC
          LIMIT ? OFFSET ?`
@@ -1295,6 +1352,30 @@ export class FmsDatabase {
         chatMode: Number(row.chatMode || 1),
         isTopicGroup: Number(row.chatMode) === 3,
       }))
+  }
+
+  getAvatar(entity, id) {
+    if (entity === 'chatters') {
+      return this.db
+        .prepare('SELECT chatter_id AS entityId, avatar_key AS key FROM chatters WHERE chatter_id = ?')
+        .get(id)
+    }
+    return this.db
+      .prepare(
+        `SELECT CASE WHEN c.is_p2p = 1 THEN COALESCE(NULLIF(c.peer_id, ''), c.chat_id)
+        ELSE c.chat_id END AS entityId, COALESCE(NULLIF(peer.avatar_key, ''), c.avatar_key) AS key
+      FROM chats c LEFT JOIN chatters peer ON c.is_p2p = 1 AND peer.chatter_id = c.peer_id WHERE c.chat_id = ?`
+      )
+      .get(id)
+  }
+
+  findStickerMessage(key) {
+    return this.db
+      .prepare(
+        `SELECT message_id FROM messages WHERE sticker_hash = ? AND is_recalled = 0
+      ORDER BY create_time DESC LIMIT 1`
+      )
+      .get(hashToken(key))?.message_id
   }
 
   getChatterDisplayName(chatterId) {
@@ -1467,6 +1548,7 @@ export class FmsDatabase {
       COALESCE(NULLIF(m.sender_name, ''), NULLIF(ch.alias, ''), ch.name, '') AS senderName,
       COALESCE(ch.chatter_type, '') AS senderType,
       m.msg_type AS msgType,
+      m.attachments_json AS attachmentsJson,
       m.text_content AS textContent,
       m.mentions_json AS mentionsJson,
       m.is_at_all AS isAtAll,
@@ -1560,10 +1642,7 @@ export class FmsDatabase {
     if (!rows || rows.length === 0) {
       return []
     }
-    return rows.map((r) => {
-      const hydrated = this.hydrateMessageRow(r)
-      return includeRaw ? { ...hydrated, rawJson: this.getRawJson(hydrated.messageId) } : hydrated
-    })
+    return rows.map((r) => this.hydrateMessageRow(r, includeRaw))
   }
 
   getMessageById(messageId, includeRaw = true) {
@@ -1580,6 +1659,7 @@ export class FmsDatabase {
              COALESCE(NULLIF(m.sender_name, ''), NULLIF(ch.alias, ''), ch.name, '') AS senderName,
              COALESCE(ch.chatter_type, '') AS senderType,
              m.msg_type AS msgType,
+             m.attachments_json AS attachmentsJson,
              m.text_content AS textContent,
              m.mentions_json AS mentionsJson,
              m.is_at_all AS isAtAll,
@@ -1603,11 +1683,7 @@ export class FmsDatabase {
     }
 
     if (!row) return null
-    const hydrated = this.hydrateMessageRow(row)
-    if (includeRaw) {
-      hydrated.rawJson = this.getRawJson(hydrated.messageId)
-    }
-    return hydrated
+    return this.hydrateMessageRow(row, includeRaw)
   }
 
   getMessageContext(messageId, before = 5, after = 5) {
@@ -1623,8 +1699,8 @@ export class FmsDatabase {
         `SELECT m.message_id AS messageId, m.seq AS seq, m.chat_id AS chatId, m.sender_id AS senderId,
                 COALESCE(NULLIF(m.sender_name, ''), NULLIF(ch.alias, ''), ch.name, '') AS senderName,
                 COALESCE(ch.chatter_type, '') AS senderType,
-                m.msg_type AS msgType, m.text_content AS textContent,
-                m.mentions_json AS mentionsJson, m.is_at_all AS isAtAll, m.create_time AS createTime
+                m.msg_type AS msgType, m.text_content AS textContent, m.attachments_json AS attachmentsJson,
+                m.mentions_json AS mentionsJson, m.is_at_all AS isAtAll, m.is_recalled AS isRecalled, m.create_time AS createTime
          FROM messages m
          LEFT JOIN chatters ch ON ch.chatter_id = m.sender_id
          WHERE m.chat_id = ? AND m.create_time < ?
@@ -1640,8 +1716,8 @@ export class FmsDatabase {
         `SELECT m.message_id AS messageId, m.seq AS seq, m.chat_id AS chatId, m.sender_id AS senderId,
                 COALESCE(NULLIF(m.sender_name, ''), NULLIF(ch.alias, ''), ch.name, '') AS senderName,
                 COALESCE(ch.chatter_type, '') AS senderType,
-                m.msg_type AS msgType, m.text_content AS textContent,
-                m.mentions_json AS mentionsJson, m.is_at_all AS isAtAll, m.create_time AS createTime
+                m.msg_type AS msgType, m.text_content AS textContent, m.attachments_json AS attachmentsJson,
+                m.mentions_json AS mentionsJson, m.is_at_all AS isAtAll, m.is_recalled AS isRecalled, m.create_time AS createTime
          FROM messages m
          LEFT JOIN chatters ch ON ch.chatter_id = m.sender_id
          WHERE m.chat_id = ? AND m.create_time > ?

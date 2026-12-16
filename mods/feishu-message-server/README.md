@@ -5,6 +5,7 @@
 ## 环境要求
 
 - Node.js >= 22.5（内置 `node:sqlite`，零外部 npm 依赖）
+- 视频抽帧需要 WAL 服务进程能从 PATH 调用 `ffmpeg` 和 `ffprobe`。缺少它们时仍可读原视频和封面。
 
 ## 在 WAL 中使用
 
@@ -20,11 +21,11 @@
 
 同一群的定期检查至少间隔 2 分钟。群数量、客户端在线状态和任务负载都会影响实际间隔。补查或重复推送不会覆盖已有消息的入库时间。
 
-升级时在 WAL 同步 FMS 源文件，重启本地服务，重新应用 Mod 并启动飞书。通过 `/health` 确认 `version` 和 `bridgeVersion` 均为 `0.9.3` 且 `bridgeOnline` 为 `true`。更早的消息可用单群历史回填。
+升级时在 WAL 同步 FMS 源文件，重启本地服务，重新应用 Mod 并启动飞书。通过 `/health` 确认 `version` 和 `bridgeVersion` 均为 `0.10.0` 且 `bridgeOnline` 为 `true`。更早的消息可用单群历史回填。
 
 ## 检查订阅
 
-`GET /health` 的 `bridgeOnline` 表示桥接在线。`subscriptions.status` 表示监听注册情况，`ok` 为 12 项均已注册，`degraded` 为有缺项，`stale` 为超过 60 秒未收到自检报告，`offline` 为桥接离线，`unknown` 为尚未收到报告。
+`GET /health` 的 `bridgeOnline` 表示桥接在线。`subscriptions.status` 表示监听注册情况，`ok` 为 13 项均已注册，`degraded` 为有缺项，`stale` 为超过 60 秒未收到自检报告，`offline` 为桥接离线，`unknown` 为尚未收到报告。文件下载完成事件是 `5011`。
 
 排查话题群时查看 `subscriptions.events["5028"]` 和 `["5069"]`。每项列出注册状态 `status`、尝试和失败次数 `attempts` / `failures`、最近失败类型与时间 `lastFailure` / `lastFailureAt`、下次重试时间 `nextRetryAt`、收到的事件数 `received`、最近收包时间 `lastEventAt` 和回调处理异常数 `handlerErrors`。时间为 Unix 毫秒，计数从本次桥接脚本启动时开始。事件按整类统计，一个事件可以包含多个群或多条消息。注册成功后仍需结合事件计数和消息入库情况判断是否漏收。
 
@@ -50,6 +51,26 @@
 - `GET /api/bots?q=&offset=0&count=20`：通过在线飞书客户端列出当前用户可见的应用机器人（`2038 GET_BOTS`，支持关键词 `q` 自动翻页筛选，返回 `botId`、文本 `description` 与关联 `appId`）
 - `POST /api/chats/:chatId/bots`（需 `scope=write` 令牌，写操作独立限流 10 次/60s）：以当前用户身份邀请应用机器人进群（`1107` 检查在群 + `2013 ADD_CHAT_CHATTERS` + `2 MGET_CHATS`，返回 `alreadyInChat`、`newlyAdded`、`verifiedInChat`、`chatterCount`）
 - `POST /api/chats/:chatId/card` 以当前用户身份发卡片，要求 `scope=write`，写操作独立限流 10 次/60s。接受裸 `card`、完整交互卡片信封或快捷 `text`，默认使用 WAL 配置或 Miku 应用 `cli_a7451669221f100d`，可传 `appId` 覆盖。
+
+### 头像和历史附件
+
+以下操作均接受只读令牌。`GET /health` 和 `GET /api/stats` 的 `bridgeCapabilities` 含 `avatars` 时可读取头像。`features` 中的 `attachments` 表示支持附件协议 v1，`attachment_frames` 表示可抽帧。
+
+`GET /api/chats` 包含 `avatarKey`。私聊优先使用对方的头像，普通群和话题群使用群头像。没有记录时返回空字符串。用 `GET /api/chats/:chatId/avatar?size=96` 或 `GET /api/chatters/:chatterId/avatar?size=96` 取图。返回 PNG、JPEG 或 WebP，最多 512 KiB。`ETag` 是头像 key，配合 `If-None-Match` 可返回 304。未知实体、无头像或客户端无法读取时返回 404，调用方可显示首字母。
+
+消息列表、详情和上下文的 `attachments` 按正文顺序给出 `index`、`kind`、`name`、`size`、`mime`、`width`、`height`、`durationMs` 和 `hasCover`。索引从 0 开始。未知的文件名为空字符串，未知的大小、格式、尺寸和时长为 `null`。支持单图、富文本和卡片里的图片，以及视频、文件、语音和表情。撤回消息与合并转发的附件列表为空。
+
+| 请求 | 行为 |
+| --- | --- |
+| `GET /api/messages/:messageId/attachments/:index` | 默认取 `original`。`variant=cover` 取视频封面或图片缩略图，`variant=preview` 取中等尺寸图片。`maxBytes` 以字节计，已知超限时跳过下载。`HEAD` 只读响应头，已知大小或已有缓存时无需客户端。 |
+| `GET /api/messages/:messageId/attachments/:index/frames` | 仅限视频。`count` 为 1–12，默认 6。`maxEdge` 为 320–1920，默认 1280。返回原视频 `durationMs`、`width`、`height` 和 `frames`，每帧有 `atMs`、`mime`、`dataBase64`。 |
+| `GET /api/messages/:messageId/images/:index` | 保留已有图片读取方式和顺序。 |
+| `GET /api/messages/:messageId/files/0` | 兼容旧版 desu 文件读取，限 2 MiB。 |
+| `GET /api/stickers/:key` | 仅允许读取消息库中有未撤回记录的表情。 |
+
+原文件响应含 `Content-Type`、`Content-Length`、`Content-Disposition`、`X-FMS-Attachment-Kind` 与 `X-FMS-Cache`（`hit` 或 `miss`）。FMS 在数据目录下的 `media-cache/` 保存未加密附件，默认上限 2 GiB，优先淘汰最久未访问的文件。图片限时 30 秒，文件、视频、语音和抽帧限时 120 秒。
+
+附件请求失败时返回 `{error, code}`。404 区分 `message_not_found` 和 `attachment_not_found`。其余包括 400 `invalid_parameter`、410 `expired`、413 `too_large`、415 `no_variant`、422 `cannot_decode`、502 `client_failed`、503 `client_unavailable`、504 `timeout`。批量加载头像时也要遵守令牌的请求频率限制。
 
 ### 在已有话题内回复
 
@@ -77,6 +98,7 @@ FMS 在 `http://127.0.0.1:19533/mcp` 提供标准 Streamable HTTP MCP 端点（J
 - `fms_search_messages`（最多 30 条）
 - `fms_get_chat_messages`（最多 40 条）
 - `fms_get_message_context`（前后各最多 8 条）
+- `fms_get_attachment`（按 `messageId` 和 `index` 打开附件，默认索引 0。图片和表情最多 8 MiB，视频返回 JPEG 帧，可传 `count`、`maxEdge` 或用 `variant=cover` 取封面。图片可传 `variant=preview`。图像以独立的 MCP image 内容块返回。UTF-8 文本文件限 2 MiB，按 `nextOffset` 传入 `offset` 续读。其他文件和语音只显示元数据。）
 - `fms_backfill_chat`（通过本机在线飞书向前补拉指定群历史，单次最多 60 条）
 - `fms_list_bots`（列出当前用户可见的应用机器人及 `botId`）
 - `fms_invite_bot`（以当前用户身份邀请应用机器人进入指定群聊）

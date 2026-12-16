@@ -97,6 +97,16 @@ FMS 同时提供 REST（`/api/*`）与标准 Streamable HTTP MCP（`/mcp`，JSON
 
 ---
 
+### 3.2 头像、附件索引和按需读取
+
+会话表从既有 `raw_json` 回填 `avatar_key` 与 `peer_id`。私聊通过 `peer_id` 关联联系人，优先使用联系人的头像 key。列表和头像接口共用同一选择规则，key 同时用于 HTTP 条件请求。
+
+首次升级时从冷库回填热表的 `attachments_json` 和表情 key 摘要 `sticker_hash`，保留消息的原始顺序及时间。后续由采集解析器同步更新。历史列表只读附件元数据。取字节时服务重新按消息 ID 和序号解析冷库记录，检查撤回状态，确定资源版本。资源密钥和本地路径不出现在附件摘要或公开任务队列中。
+
+附件缓存以消息 ID、序号、版本和资源 key 的 SHA-256 摘要命名。同一附件的并发请求共享下载，下载完成后再将临时文件重命名。读取和抽帧期间保留对应文件，空闲文件按最近使用时间淘汰。视频抽帧通过本机 FFprobe 与 FFmpeg 读取受限格式的本地文件，同时最多解码两个视频。
+
+MCP 历史搜索和上下文对包含附件的消息返回 `attachments`。调用 `fms_get_attachment` 时才提取图片、视频帧或一页文本。图像使用 MCP 的 `image` 内容块，独立于消息列表的文字预算。接入其他 Agent 时需要在其工具列表里公开该工具，或对接 [附件 REST 接口](../../mods/feishu-message-server/README.md#头像和历史附件)。
+
 ## 4. 零依赖内置 WebUI 原理
 
 [ui.html](../../mods/feishu-message-server/ui.html) 由 `server.mjs` 在 `GET /` 与 `GET /ui` 以 `Cache-Control: no-store` 直接托管：

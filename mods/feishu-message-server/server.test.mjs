@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { after, before, describe, it } from 'node:test'
 import { setImmediate as nextTurn } from 'node:timers/promises'
 import vm from 'node:vm'
 
 import { FmsDatabase } from './db.mjs'
+import { createMediaCache } from './media-cache.mjs'
 import { parseIngestPayload } from './parser.mjs'
 import { compileSearchRegex } from './regex-index.mjs'
 import { createFmsServer } from './server.mjs'
@@ -839,7 +841,7 @@ describe('Feishu Message Server (FMS)', () => {
         'X-FMS-Ingest-Token': 'act-ingest',
         Origin: 'file://',
       }
-      const newBridgePollUrl = `${actBase}/bridge/tasks?bridgeVersion=0.9.3&capabilities=backfill_chat,sync_chatters,list_bots,invite_bot,send_card,send_card_topic,fetch_image`
+      const newBridgePollUrl = `${actBase}/bridge/tasks?bridgeVersion=0.10.0&capabilities=backfill_chat,sync_chatters,list_bots,invite_bot,send_card,send_card_topic,fetch_image,avatars,fetch_attachment`
 
       // 1. Offline bridge returns 503
       const offRes = await fetch(`${actBase}/api/bots`, { headers: roHeaders })
@@ -861,7 +863,7 @@ describe('Feishu Message Server (FMS)', () => {
       assert.equal(hb.status, 200)
       const freshHealth = await (await fetch(`${actBase}/health`)).json()
       assert.equal(freshHealth.bridgeOutdated, false)
-      assert.equal(freshHealth.bridgeVersion, '0.9.3')
+      assert.equal(freshHealth.bridgeVersion, '0.10.0')
 
       // 4. Read-only token is blocked with 403 on write endpoints & MCP write tools
       const roInvite = await fetch(`${actBase}/api/chats/71001/bots`, {
@@ -1677,7 +1679,7 @@ describe('Feishu Message Server (FMS)', () => {
           last_used_at INTEGER,
           revoked_at INTEGER
         );
-        INSERT INTO chats VALUES ('c_topic', 'mikugrouptest22', '2', 0, 2, 1765000000000, '{"id":"c_topic","chatMode":3}', 1765000000000);
+        INSERT INTO chats VALUES ('c_topic', 'mikugrouptest22', '2', 0, 2, 1765000000000, '{"id":"c_topic","chatMode":3,"avatarKey":"migrated"}', 1765000000000);
         INSERT INTO messages VALUES ('m_old_1', 'c_topic', 'u1', '关镇', 'mikugrouptest22', 'POST', '旧消息1', '', '', 'm_old_1', 1, 0, 1765000001000, 1765000001000, 1765000001000);
         INSERT INTO messages VALUES ('m_old_2', 'c_topic', 'u1', '关镇', 'mikugrouptest22', 'POST', '旧消息2', '', '', 'm_old_2', 2, 0, 1765000002000, 1765000002000, 1765000002000);
       `)
@@ -1687,6 +1689,7 @@ describe('Feishu Message Server (FMS)', () => {
       try {
         assert.equal(upgraded.getLatestSeq(), 2)
         const chats = upgraded.listChats()
+        assert.equal(chats[0].avatarKey, 'migrated')
         assert.equal(chats[0].chatMode, 3)
         assert.equal(chats[0].isTopicGroup, true)
         const msgs = upgraded.queryMessages({ sinceSeq: 0 })
@@ -1710,9 +1713,7 @@ describe('Feishu Message Server (FMS)', () => {
     const plainPoll = await (await fetch(`${baseUrl}/bridge/tasks`, { headers: bridgeHeaders })).json()
     assert.equal(plainPoll.chatWatermarks, undefined)
 
-    const wmPoll = await (
-      await fetch(`${baseUrl}/bridge/tasks?includeWatermarks=1`, { headers: bridgeHeaders })
-    ).json()
+    const wmPoll = await (await fetch(`${baseUrl}/bridge/tasks?includeWatermarks=1`, { headers: bridgeHeaders })).json()
     assert.equal(typeof wmPoll.chatWatermarks, 'object')
     assert.ok(wmPoll.chatWatermarks.c1, 'expected watermark for ingested chat c1')
     assert.ok(wmPoll.chatWatermarks.c1.lastTime > 0)
@@ -1962,10 +1963,15 @@ describe('Feishu Message Server (FMS)', () => {
       if (count === 1) {
         if (id === 5028) throw new Error('listener failed')
         if (id === 5069) return Promise.reject(new Error('async failure'))
-        if (id === 5003) return new Promise((resolve) => { resolveLate = resolve })
+        if (id === 5003)
+          return new Promise((resolve) => {
+            resolveLate = resolve
+          })
         if (id === 5085) return false
       }
-      return () => { released++ }
+      return () => {
+        released++
+      }
     }
     const sandbox = {
       window: {},
@@ -1992,7 +1998,7 @@ describe('Feishu Message Server (FMS)', () => {
     vm.runInNewContext(readBridgeScript(), sandbox)
     const initial = await advance(0)
     assert.equal(initial.status, 'degraded')
-    assert.equal(initial.registered, 8)
+    assert.equal(initial.registered, 9)
     assert.equal(initial.events[5028].lastFailure, 'exception')
     assert.equal(initial.events[5085].lastFailure, 'refused')
     assert.equal(initial.events[5003].status, 'pending')
@@ -2000,7 +2006,7 @@ describe('Feishu Message Server (FMS)', () => {
     await advance(4)
     assert.equal(attempts.get(5028), 1)
     const recovered = await advance(1)
-    assert.equal(recovered.registered, 11)
+    assert.equal(recovered.registered, 12)
     assert.equal(recovered.events[5069].lastFailure, 'rejected')
     assert.equal(recovered.events[5028].attempts, 2)
     assert.equal(recovered.events[5028].failures, 1)
@@ -2014,16 +2020,18 @@ describe('Feishu Message Server (FMS)', () => {
     assert.equal(timedOut.events[5028].lastEventAt, eventTime)
     const ready = await advance(5)
     assert.equal(ready.status, 'ok')
-    assert.equal(ready.registered, 12)
+    assert.equal(ready.registered, 13)
     assert.equal(attempts.get(5065), 1)
-    resolveLate(() => { released++ })
+    resolveLate(() => {
+      released++
+    })
     await nextTurn()
     assert.equal(released, 1)
 
     const previous = callbacks.get(5028)
     sandbox.LarkAPI.transport = { onSdkPush }
     await advance(5)
-    assert.equal(released, 13)
+    assert.equal(released, 14)
     previous({})
     callbacks.get(5028)({})
     const rebound = await advance(5)
@@ -2035,7 +2043,11 @@ describe('Feishu Message Server (FMS)', () => {
     sandbox.LarkAPI.transport = { onSdkPush }
     assert.equal((await advance(5)).status, 'ok')
     // Electron may return a fresh transport proxy and a fresh method wrapper on every read.
-    sandbox.LarkAPI = { get transport() { return { onSdkPush: (cmd, cb) => onSdkPush(cmd, cb) } } }
+    sandbox.LarkAPI = {
+      get transport() {
+        return { onSdkPush: (cmd, cb) => onSdkPush(cmd, cb) }
+      },
+    }
     const proxied = await advance(5)
     const checked = await advance(20)
     assert.equal(checked.events[5028].attempts, proxied.events[5028].attempts)
@@ -2048,9 +2060,11 @@ describe('Feishu Message Server (FMS)', () => {
     const root = { id: 'root', chatId: 'topic', type: 4, position: 3924, createTime: '1796790120' }
     const reply = { ...root, id: 'reply', threadId: 'root', rootId: 'root', position: 3925 }
     const latest = { ...root, id: 'latest', position: 3926 }
-    db.upsertIngest(parseIngestPayload({
-      entity: { chats: { topic: { chatMode: 3 }, blocked: { chatMode: 3 }, regular: { chatMode: 1 } } },
-    }))
+    db.upsertIngest(
+      parseIngestPayload({
+        entity: { chats: { topic: { chatMode: 3 }, blocked: { chatMode: 3 }, regular: { chatMode: 1 } } },
+      })
+    )
     const listeners = new Map()
     const timers = new Set()
     const calls = []
@@ -2159,8 +2173,17 @@ describe('Feishu Message Server (FMS)', () => {
     page = {}
     await pollAfter(20)
     await pollAfter(20)
-    assert.deepEqual(calls.slice(6).map(([cmd]) => cmd), [2226, 1020, 2226, 1020])
-    assert.deepEqual(calls.slice(6).map(([, id]) => id).sort(), ['a', 'a', 'b', 'b'])
+    assert.deepEqual(
+      calls.slice(6).map(([cmd]) => cmd),
+      [2226, 1020, 2226, 1020]
+    )
+    assert.deepEqual(
+      calls
+        .slice(6)
+        .map(([, id]) => id)
+        .sort(),
+      ['a', 'a', 'b', 'b']
+    )
     assert.equal(db.queryMessages({}).length, 2, 'empty topic previews fall back to the chat message list')
   })
 
@@ -2457,6 +2480,341 @@ describe('Feishu Message Server (FMS)', () => {
       assert.deepEqual(lastBody?.tasks ?? [], [])
     } finally {
       if (!stopped) await lpInstance.stop()
+    }
+  })
+
+  it('backfills attachment metadata and sticker hashes once without changing message order or reading cold data on lists', () => {
+    const db = new FmsDatabase(':memory:')
+    try {
+      const sticker = {
+        id: 'old_sticker',
+        chatId: 'c',
+        type: 10,
+        content: { key: 'stickerkey' },
+        createTime: '1765001000',
+      }
+      db.upsertIngest(parseIngestPayload({ entity: { messages: { old_sticker: sticker } } }))
+      const before = db.queryMessages({})
+      db.db.exec(
+        'DROP INDEX idx_messages_sticker; ALTER TABLE messages DROP COLUMN sticker_hash; ALTER TABLE messages DROP COLUMN attachments_json'
+      )
+      db.migrateAdditionalColumnsIfNeeded()
+      db.migrateAdditionalColumnsIfNeeded()
+      db.getRawJson = () => {
+        throw new Error('unexpected cold read')
+      }
+      assert.deepEqual(db.queryMessages({}), before)
+      assert.equal(before[0].attachments[0].kind, 'sticker')
+      assert.equal(db.findStickerMessage('stickerkey'), 'old_sticker')
+      assert.equal(db.findStickerMessage('otherkey'), undefined)
+    } finally {
+      db.close()
+    }
+  })
+
+  it('evicts least recently used attachments, protects active readers and discards failed downloads', async (t) => {
+    const cache = createMediaCache(':memory:', 8)
+    t.after(() => cache.close())
+    async function fill(key) {
+      return cache.read(
+        key,
+        async (file) => writeFileSync(file, '1234'),
+        async (entry, hit) => hit
+      )
+    }
+    assert.equal(await fill('a'), false)
+    assert.equal(await fill('b'), false)
+    await cache.read('a', null, async (entry) => {
+      await fill('c')
+      assert.equal(readFileSync(entry.file, 'utf8'), '1234')
+    })
+    assert.equal(await fill('a'), true)
+    assert.equal(await fill('b'), false)
+    await assert.rejects(
+      cache.read(
+        'img',
+        async (file) => writeFileSync(file, 'oops'),
+        () => {},
+        true
+      ),
+      /Invalid image/
+    )
+    assert.equal(await fill('img'), false)
+  })
+
+  it('reads old and new attachment metadata with no bridge and applies v1 errors before dispatch', async (t) => {
+    const fms = createFmsServer({ port: 0, dbPath: ':memory:' })
+    const { port } = await fms.start()
+    t.after(() => fms.stop())
+    const base = `http://127.0.0.1:${port}`
+    const headers = { Authorization: 'Bearer ' + fms.db.createAccessToken('read').token }
+    const messages = {}
+    function add(id, type, content, isRecalled = false) {
+      messages[id] = { id, chatId: 'test', type, content, isRecalled, createTime: '1765001000' }
+    }
+    add('large', 3, { key: 'secret', mime: 'text/plain', name: '笔记.txt', size: '3000000' })
+    add('removed', 3, { key: 'removed' }, true)
+    add('deleted', 15, { mediaContent: { key: 'removed', isDestroyed: true } })
+    add('merge', 11, { mergeForwardContent: { messages: [{ type: 5, content: { image: { key: 'hidden' } } }] } })
+    add('audio', 7, { key: 'voice', duration: 3000, size: '122' })
+    add('picture', 5, { image: { origin: { key: 'secret', width: 200, height: 100 } }, originSize: '123' })
+    add('movie', 15, {
+      mediaContent: {
+        key: 'movie',
+        size: '999',
+        duration: 5000,
+        mime: 'video/mp4',
+        image: { origin: { key: 'secret', width: 320, height: 120 } },
+      },
+    })
+    fms.db.upsertIngest(parseIngestPayload({ entity: { messages } }))
+    const result = await (await fetch(base + '/api/messages', { headers })).json()
+    const byId = Object.fromEntries(result.messages.map((m) => [m.messageId, m.attachments]))
+    assert.ok(!JSON.stringify(result.messages).includes('secret'))
+    assert.deepEqual(byId.removed, [])
+    assert.deepEqual(byId.merge, [])
+    assert.equal(byId.audio[0].durationMs, 3000)
+    assert.deepEqual(byId.movie[0], {
+      index: 0,
+      kind: 'video',
+      name: '',
+      mime: 'video/mp4',
+      size: 999,
+      width: 320,
+      height: 120,
+      durationMs: 5000,
+      hasCover: true,
+    })
+    const detail = await (await fetch(base + '/api/messages/picture', { headers })).json()
+    assert.deepEqual(detail.message.attachments, byId.picture)
+    assert.equal(byId.picture[0].size, 123)
+    const head = await fetch(base + '/api/messages/large/attachments/0', { method: 'HEAD', headers })
+    assert.equal(head.status, 200)
+    assert.equal(head.headers.get('content-length'), '3000000')
+    assert.equal(head.headers.get('content-type'), 'text/plain')
+    assert.match(head.headers.get('content-disposition'), /filename\*=UTF-8''%/)
+    assert.equal(await head.text(), '')
+    for (const [path, status, code] of [
+      ['unknown/attachments/0', 404, 'message_not_found'],
+      ['picture/attachments/1', 404, 'attachment_not_found'],
+      ['removed/attachments/0', 410, 'expired'],
+      ['deleted/attachments/0', 410, 'expired'],
+      ['large/files/0', 413, 'too_large'],
+      ['large/attachments/0?maxBytes=2999999', 413, 'too_large'],
+      ['large/attachments/0?variant=cover', 415, 'no_variant'],
+      ['picture/attachments/0/frames', 415, 'no_variant'],
+      ['movie/attachments/0/frames?count=13', 400, 'invalid_parameter'],
+      ['movie/attachments/0/frames?maxEdge=200', 400, 'invalid_parameter'],
+      ['audio/attachments/0', 503, 'client_unavailable'],
+    ]) {
+      const res = await fetch(base + '/api/messages/' + path, { headers })
+      assert.equal(res.status, status, path)
+      assert.equal((await res.json()).code, code, path)
+    }
+    for (const path of [
+      '/api/chats/test/avatar',
+      '/api/chatters/test/avatar',
+      '/api/messages/picture/attachments/0',
+      '/api/stickers/secretkey',
+    ]) {
+      assert.equal((await fetch(base + path)).status, 401)
+      assert.equal((await fetch(base + path, { headers })).status, path.includes('picture') ? 503 : 404)
+    }
+  })
+
+  it('uses the real YAML bridge to read avatars, image variants, text and video over REST and MCP', async (t) => {
+    const fms = createFmsServer({ port: 0, dbPath: ':memory:', ingestToken: 'sim-token' })
+    const { port } = await fms.start()
+    const base = `http://127.0.0.1:${port}`
+    const stop = new AbortController()
+    t.after(async () => {
+      stop.abort()
+      await fms.stop()
+    })
+    const headers = { Authorization: 'Bearer ' + fms.db.createAccessToken('reader').token }
+    function api(url, options = {}) {
+      return fetch(base + url, { headers, ...options })
+    }
+    async function tool(name, args) {
+      const res = await api('/mcp', {
+        method: 'POST',
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+      })
+      const body = await res.json()
+      assert.ok(!body.result.isError, body.result.content[0].text)
+      return body.result.content
+    }
+    const png = Buffer.from('89504e470d0a1a0a010203', 'hex')
+    const urls = []
+    const downloads = []
+    let downloadEvent
+    const ready = Promise.withResolvers()
+    const messages = {}
+    function add(id, type, content) {
+      messages[id] = { id, chatId: 'topic', fromId: 'peer', type, content, createTime: '1765001000' }
+    }
+    add('img', 5, {
+      image: { origin: { key: 'original', crypto: 'secret' }, middle: { key: 'medium' }, thumbnail: { key: 'tiny' } },
+    })
+    add('file', 3, { key: 'file', name: 'test.md', size: '5', mime: 'text/markdown', filePath: 'ignored' })
+    add('video', 15, { mediaContent: { key: 'video', image: { key: 'poster' }, mime: 'video/mp4' } })
+    add('broken', 15, { mediaContent: { key: 'broken' } })
+    add('voice', 7, { key: 'voice' })
+    add('sticker', 10, { key: 'stickerkey' })
+    add('expired', 3, { key: 'expired' })
+    add('error', 3, { key: 'error' })
+    add('timeout', 3, { key: 'timeout' })
+    add('historical', 3, { key: 'historical', name: 'history.md', size: '5' })
+    add('gone', 3, { key: 'gone' })
+    const chats = {
+      topic: { id: 'topic', type: 2, chatMode: 3, avatarKey: 'group' },
+      p2p: { id: 'p2p', type: 1, chatterId: 'peer', avatarKey: 'fallback' },
+    }
+    const chatters = { peer: { id: 'peer', avatarKey: 'person' } }
+    fms.db.upsertIngest(parseIngestPayload({ entity: { messages, chats, chatters } }))
+    async function callSdkApi(cmd, params) {
+      if (cmd.startsWith('1|')) return { entity: { messages } }
+      if (cmd.startsWith('2169|')) return { state: params.messageId === 'gone' ? 4 : 1 }
+      if (!cmd.startsWith('1033|')) return {}
+      downloads.push(params)
+      assert.equal(params.channelId, 'topic')
+      assert.equal(params.messageId, params.key)
+      assert.match(params.path, /\.part$/)
+      if (
+        params.key === 'gone' ||
+        (params.key === 'historical' && downloads.filter((x) => x.key === 'historical').length === 1)
+      )
+        throw { code: 100000, message: 'SDK failure' }
+      if (['expired', 'error', 'timeout'].includes(params.key)) throw new Error(params.key)
+      if (params.key === 'file') {
+        setTimeout(() => {
+          writeFileSync(params.path, 'hello')
+          downloadEvent({ data: { ...params, state: 11 } })
+        }, 50)
+        return { path: params.path }
+      }
+      if (params.key === 'video') {
+        execFileSync(
+          'ffmpeg',
+          [
+            '-v',
+            'error',
+            '-f',
+            'lavfi',
+            '-i',
+            'color=size=640x360:duration=3:rate=10',
+            '-c:v',
+            'mpeg4',
+            '-f',
+            'mp4',
+            params.path,
+          ],
+          { windowsHide: true }
+        )
+      } else writeFileSync(params.path, 'hello')
+      downloadEvent({ data: { ...params, state: 11 } })
+      return { path: params.path }
+    }
+    vm.runInNewContext(readBridgeScript(), {
+      window: {},
+      console,
+      URLSearchParams,
+      btoa,
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      setInterval: () => 0,
+      LarkAPI: {
+        transport: {
+          onSdkPush: (cmd, callback) => {
+            if (cmd.startsWith('5011|')) downloadEvent = callback
+          },
+          callSdkApi,
+        },
+      },
+      fetch: async (url, options) => {
+        if (url.startsWith('native-resource:')) {
+          urls.push(new URL(url))
+          return new Response(png)
+        }
+        const res = await fetch(url.replace('http://127.0.0.1:19533', base), { ...options, signal: stop.signal })
+        if (url.includes('includeWatermarks=1')) ready.resolve()
+        return res
+      },
+    })
+    await ready.promise
+    for (const path of ['/health', '/api/stats']) {
+      const info = await (await api(path)).json()
+      assert.ok(info.bridgeCapabilities.includes('avatars'))
+      assert.ok(info.features.includes('attachments'))
+    }
+    const list = await (await api('/api/chats')).json()
+    assert.equal(list.chats.find((c) => c.chatId === 'p2p').avatarKey, 'person')
+    assert.equal(list.chats.find((c) => c.chatId === 'topic').avatarKey, 'group')
+    const avatar = await api('/api/chats/p2p/avatar?size=96')
+    assert.equal(avatar.headers.get('content-type'), 'image/png')
+    assert.equal(avatar.headers.get('etag'), '"person"')
+    assert.deepEqual(Buffer.from(await avatar.arrayBuffer()), png)
+    assert.equal(urls[0].searchParams.get('entityId'), 'peer')
+    assert.equal(urls[0].searchParams.get('dpSize'), '96')
+    const match = { headers: { ...headers, 'If-None-Match': 'W/"person"' } }
+    assert.equal((await api('/api/chatters/peer/avatar', match)).status, 304)
+    assert.equal(urls.length, 1)
+    chatters.peer.avatarKey = 'changed'
+    fms.db.upsertIngest(parseIngestPayload({ entity: { chatters } }))
+    assert.equal((await api('/api/chats/p2p/avatar', match)).headers.get('etag'), '"changed"')
+    for (const [path, key] of [
+      ['img/attachments/0', 'original'],
+      ['img/attachments/0?variant=preview', 'medium'],
+      ['img/attachments/0?variant=cover', 'tiny'],
+      ['video/attachments/0?variant=cover', 'poster'],
+      ['voice/attachments/0', 'voice'],
+    ]) {
+      const res = await api('/api/messages/' + path)
+      assert.equal(res.status, 200, path)
+      assert.equal(res.headers.get('x-fms-cache'), 'miss')
+      assert.deepEqual(Buffer.from(await res.arrayBuffer()), png)
+      assert.equal(urls.at(-1).searchParams.get('key'), key)
+    }
+    const sticker = await api('/api/stickers/stickerkey')
+    assert.equal(sticker.headers.get('x-fms-attachment-kind'), 'sticker')
+    assert.equal((await api('/api/messages/img/attachments/0?maxBytes=2')).status, 413)
+    const [legacy, file] = await Promise.all(
+      ['/api/messages/file/files/0', '/api/messages/file/attachments/0'].map((p) => api(p))
+    )
+    assert.equal(await legacy.text(), 'hello')
+    assert.equal(await file.text(), 'hello')
+    assert.equal(downloads.length, 1)
+    assert.equal((await api('/api/messages/file/attachments/0')).headers.get('x-fms-cache'), 'hit')
+    for (const [key, status] of [
+      ['expired', 410],
+      ['error', 502],
+      ['timeout', 504],
+      ['historical', 200],
+      ['gone', 410],
+    ]) {
+      assert.equal((await api('/api/messages/' + key + '/attachments/0')).status, status, key)
+    }
+    const history = JSON.parse((await tool('fms_get_chat_messages', { chatId: 'topic' }))[0].text)
+    assert.equal(history.messages.find((m) => m.id === 'img').attachments[0].kind, 'image')
+    const image = await tool('fms_get_attachment', { messageId: 'img' })
+    assert.deepEqual(image[1], { type: 'image', mimeType: 'image/png', data: png.toString('base64') })
+    const text = await tool('fms_get_attachment', { messageId: 'file' })
+    assert.equal(JSON.parse(text[1].text).text, 'hello')
+    assert.equal((await (await api('/api/sync/tasks')).json()).tasks.length, 0)
+    messages.img.isRecalled = true
+    fms.db.upsertIngest(parseIngestPayload({ entity: { messages: { img: messages.img } } }))
+    assert.equal((await api('/api/messages/img/attachments/0')).status, 410)
+    if ((await (await api('/health')).json()).features.includes('attachment_frames')) {
+      const frames = await (await api('/api/messages/video/attachments/0/frames?count=3&maxEdge=320')).json()
+      assert.equal(frames.durationMs, 3000, JSON.stringify(frames.error))
+      assert.deepEqual(
+        frames.frames.map((f) => f.atMs),
+        [500, 1500, 2500]
+      )
+      assert.ok(frames.frames.every((f) => f.mime === 'image/jpeg' && f.dataBase64.startsWith('/9j/')))
+      assert.equal((await api('/api/messages/broken/attachments/0/frames')).status, 422)
+      const video = await tool('fms_get_attachment', { messageId: 'video', count: 1 })
+      assert.equal(video.at(-1).mimeType, 'image/jpeg')
     }
   })
 

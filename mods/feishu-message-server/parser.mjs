@@ -725,6 +725,8 @@ function normalizeChat(chatId, raw) {
     chatType: isP2p ? 'p2p' : String(chatTypeRaw || 'group').toLowerCase(),
     chatMode,
     isP2p: isP2p ? 1 : 0,
+    peerId: isP2p ? String(raw.chatterId || '') : '',
+    avatarKey: String(raw.avatarKey || raw.avatar?.key || ''),
     chatterCount: Number(raw.chatterCount || raw.userCount || 0) || 0,
     lastMessageTime: raw.lastMessageTime ? normalizeTimestampMs(raw.lastMessageTime) : null,
     rawJson: JSON.stringify(raw),
@@ -881,11 +883,19 @@ function buildImageDescriptor(imgObj, messageId = '') {
     return null
   }
   const width = Number(imgObj.origin?.width || imgObj.originWidth || imgObj.width || imgObj.middle?.width || 0) || 0
-  const height = Number(imgObj.origin?.height || imgObj.originHeight || imgObj.height || imgObj.middle?.height || 0) || 0
+  const height =
+    Number(imgObj.origin?.height || imgObj.originHeight || imgObj.height || imgObj.middle?.height || 0) || 0
   const alt = typeof imgObj.alt === 'string' ? imgObj.alt.trim() : ''
   return {
     key: candidates[0].key,
     candidates,
+    variants: {
+      original: rawCandidates[0].key ? rawCandidates[0] : null,
+      preview: rawCandidates.slice(1, 3).find((c) => c.key),
+      cover: rawCandidates.slice(3).find((c) => c.key),
+    },
+    size: imgObj.origin?.size ?? imgObj.originSize,
+    mime: imgObj.origin?.mime || imgObj.mime,
     width,
     height,
     alt,
@@ -1027,6 +1037,80 @@ function collectImagesFromCardBlock(node, imagesMap, messageId, out) {
   }
 }
 
+const attachmentKinds = new Map([
+  ['FILE', 'file'],
+  ['MEDIA', 'video'],
+  ['AUDIO', 'audio'],
+  ['STICKER', 'sticker'],
+])
+
+function mediaNumber(value) {
+  const n = Number(value)
+  return Number.isSafeInteger(n) && n >= 0 && value !== null && value !== '' ? n : null
+}
+
+function attachmentMetadata(index, kind, item, image = item) {
+  const mime = String(item.mime || item.mimeType || '')
+  return {
+    index,
+    kind,
+    name: String(item.name || item.fileName || ''),
+    size: kind === 'file' ? mediaNumber(item.size) : mediaNumber(item.size ?? item.originSize) || null,
+    mime: /^[\w.+-]+\/[\w.+-]+$/.test(mime) ? mime : null,
+    width: mediaNumber(image?.width || item.width) || null,
+    height: mediaNumber(image?.height || item.height) || null,
+    durationMs: ['video', 'audio'].includes(kind) ? mediaNumber(item.durationMs ?? item.duration) : null,
+    hasCover: kind === 'video' && Boolean(image?.key),
+  }
+}
+
+// 只有 metadata 能进入消息列表。资源 key、解密参数等留在本地桥接内。
+export function extractMessageAttachments(raw) {
+  const content = raw?.content
+  if (!content || raw.isRecalled || raw.isDeleted) return []
+  const type = normalizeMsgType(raw.type)
+  if (['IMAGE', 'TEXT', 'POST', 'CARD'].includes(type)) {
+    return extractMessageImages(raw).map((image, index) => ({
+      metadata: attachmentMetadata(
+        index,
+        'image',
+        type === 'IMAGE'
+          ? {
+              ...image,
+              size: content.originSize ?? image.size,
+              mime: content.mime || image.mime,
+            }
+          : image
+      ),
+      expired: Boolean(content.image?.isDestroyed),
+      variants: image.variants,
+    }))
+  }
+  const kind = attachmentKinds.get(type)
+  if (!kind) return []
+  const item = content.mediaContent || content.audioContent || content.fileContent || content
+  const cover = kind === 'video' ? buildImageDescriptor(item.image || item.imageSet || content.image) : null
+  const key = String(item.key || item.fileKey || item.audioKey || '')
+  return [
+    {
+      metadata: attachmentMetadata(0, kind, item, cover),
+      expired: Boolean(
+        raw.isDestroyed ||
+        item.isDestroyed ||
+        content.isFileDeleted ||
+        item.isFileDeleted ||
+        Number(item.fileDeletedStatus) > 0
+      ),
+      variants: {
+        original: key
+          ? { key, fsUnit: String(item.fsUnit || content.fsUnit || ''), crypto: String(item.crypto || '') }
+          : null,
+        cover: cover?.candidates[0],
+      },
+    },
+  ]
+}
+
 /**
  * 按与 extractReadableText 完全一致的顺序提取单条消息正文里的全部图片元数据。
  * 索引 i 对应 textContent 中第 i 个 [图片] 占位符（从 0 开始）。
@@ -1091,9 +1175,7 @@ export function extractMessageImages(raw) {
   }
 
   if (msgType === 'MERGE_FORWARD') {
-    const subMessages = Array.isArray(content.mergeForwardContent?.messages)
-      ? content.mergeForwardContent.messages
-      : []
+    const subMessages = Array.isArray(content.mergeForwardContent?.messages) ? content.mergeForwardContent.messages : []
     for (const sub of subMessages.slice(0, 6)) {
       const subImgs = extractMessageImages(sub)
       for (const img of subImgs) {
@@ -1195,6 +1277,7 @@ function normalizeMessage(msgId, raw, chatsMap, chattersMap) {
   const msgType = normalizeMsgType(raw.type)
   const textContent = extractReadableText(raw, msgType)
   const { mentions, isAtAll } = extractMentions(raw)
+  const attachments = extractMessageAttachments(raw)
   const createTime = normalizeTimestampMs(raw.createTime)
   const updateTime = raw.updateTime ? normalizeTimestampMs(raw.updateTime) : createTime
 
@@ -1209,6 +1292,8 @@ function normalizeMessage(msgId, raw, chatsMap, chattersMap) {
     chatName: chat ? chat.name : '',
     msgType,
     textContent,
+    attachments: attachments.map((a) => a.metadata),
+    stickerKey: msgType === 'STICKER' ? attachments[0]?.variants.original?.key : undefined,
     mentions,
     isAtAll: isAtAll ? 1 : 0,
     rootId: String(raw.rootId || ''),

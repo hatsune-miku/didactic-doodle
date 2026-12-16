@@ -31,7 +31,7 @@ asarPatches:
           const TOKEN = '{{WAL_SERVICE_TOKEN}}'
           const BASE_URL = `http://127.0.0.1:${PORT}`
           const ENDPOINT = `${BASE_URL}/ingest`
-          const BRIDGE_VERSION = '0.9.3'
+          const BRIDGE_VERSION = '0.10.0'
           // 取任务的请求让 FMS 最多挂起这么久（长轮询）：有任务立即返回，返回后马上发下一次。
           // 飞书窗口在后台时计时器会被限流到每分钟一次，网络请求的回调不会，所以取任务和在线状态都不受影响
           const BRIDGE_POLL_WAIT_MS = 20000
@@ -44,6 +44,8 @@ asarPatches:
             'send_card',
             'send_card_topic',
             'fetch_image',
+            'avatars',
+            'fetch_attachment',
           ]
           const CMD_GET_CHAT_MESSAGES = '1020|im.v1.GetChatMessagesRequest|im.v1.GetChatMessagesResponse|1|GET_CHAT_MESSAGES'
           const CMD_GET_CHANNEL_THREADS = '2226|im.v1.GetChannelThreadsRequest|im.v1.GetChannelThreadsResponse|1|GET_CHANNEL_THREADS'
@@ -60,6 +62,8 @@ asarPatches:
           const CMD_SEND_MESSAGE = '2003|im.v1.SendMessageRequest|im.v1.SendMessageResponse|1|SEND_MESSAGE'
           const CMD_MGET_MESSAGES = '1|im.v1.MGetMessagesRequest|im.v1.MGetMessagesResponse|1|MGET_MESSAGES'
           const CMD_GET_RESOURCE_WITH_FS_UNIT = '1153|media.v1.GetResourceWithFsUnitRequest|media.v1.GetResourceWithFsUnitResponse|1|GET_RESOURCE_WITH_FS_UNIT'
+          const CMD_DOWNLOAD_FILE = '1033|media.v1.DownloadFileRequest|media.v1.DownloadFileResponse|1|DOWNLOAD_FILE'
+          const CMD_GET_FILE_STATE = '2169|media.v1.GetFileStateRequest|media.v1.GetFileStateResponse|1|GET_FILE_STATE'
           const DB_NAME = 'wal_fms_offline_queue'
           const STORE_NAME = 'pending'
           const MAX_QUEUE = 3000
@@ -1279,6 +1283,124 @@ asarPatches:
             return `native-resource://sdk/image?${params.toString()}`
           }
 
+          async function runAvatarTask(task) {
+            const { key, entityId, size } = task.params
+            const query = new URLSearchParams({ key, entityId, dpSize: String(size), format: 'webp' })
+            const url = `native-resource://sdk/avatar?${query}`
+            const limit = 512 * 1024
+            let bytes
+            try {
+              const res = await fetch(url)
+              if (!res.ok) throw new Error(`Avatar HTTP ${res.status}`)
+              bytes = new Uint8Array(await res.arrayBuffer())
+              if (bytes.length > limit || !['image/png', 'image/jpeg', 'image/webp'].includes(detectImageMime(bytes))) {
+                bytes = (await transcodeToPngOrJpeg(new Blob([bytes]), limit)).bytes
+              }
+            } catch {
+              bytes = (await transcodeToPngOrJpeg(await loadImageElement(url), limit)).bytes
+            }
+            if (!bytes.length || bytes.length > limit) throw new Error('Avatar unavailable or too large')
+            await reportTask(task.id, { status: 'done', result: { base64: bytesToBase64(bytes) } })
+          }
+
+          const pendingDownloads = new Map()
+
+          function handleDownloadEvent(evt) {
+            const data = evt?.data || evt
+            const pending = pendingDownloads.get(String(data?.messageId))
+            if (!pending || (data.key && data.key !== pending.resource.key)) return
+            if (data.path && data.path !== pending.outputPath) return
+            const state = Number(data.state)
+            if (state === 11) pending.resolve()
+            if ([9, 10, 12, 13, 16].includes(state)) {
+              const reason = [12, 13].includes(state) ? 'expired' : formatSdkError(data.error || 'Download failed')
+              pending.reject(new Error(reason))
+            }
+          }
+
+          async function downloadFile(params) {
+            const { messageId, chatId, resource, outputPath } = params
+            // 1033 只表示受理，文件落盘要等 5011。先登记任务以免错过本地命中时的同步回调。
+            const pending = { ...params }
+            const completion = new Promise((resolve, reject) => Object.assign(pending, { resolve, reject }))
+            const timer = setTimeout(() => pending.reject(new Error('Download timeout')), 120000)
+            pendingDownloads.set(messageId, pending)
+            try {
+              await Promise.all([completion, callSdk(CMD_DOWNLOAD_FILE, {
+                messageId, action: 1, path: outputPath, key: resource.key, type: 1,
+                sourceType: 1, sourceId: '', isCache: false, channelId: chatId, scene: 1,
+                isFolder: false, replaceExisting: false,
+              })])
+            } finally {
+              clearTimeout(timer)
+              if (pendingDownloads.get(messageId) === pending) pendingDownloads.delete(messageId)
+            }
+          }
+
+          async function downloadMessageFile(params) {
+            try {
+              return await downloadFile(params)
+            } catch (err) {
+              const reason = formatSdkError(err)
+              if (/expired|timeout/i.test(reason)) throw err
+              const { messageId, chatId, resource } = params
+              // 较早的消息可能只在 FMS 中有记录。仅在 SDK 返回通用错误时校验原消息再试一次。
+              const refresh = Number(err?.code) === 100000 || reason.startsWith('[100000]')
+              if (refresh) {
+                const { entity } = await callSdk(CMD_MGET_MESSAGES, { messageIds: [messageId], syncDataStrategy: 3 })
+                const current = entity?.messages?.[messageId]
+                if (!current) throw err
+                const file = current.content?.mediaContent || current.content
+                if (current.isRecalled || current.isDeleted || file?.isDestroyed || file?.key !== resource.key) {
+                  throw new Error('File expired')
+                }
+              }
+              const state = await callSdk(CMD_GET_FILE_STATE, {
+                messageId, channelId: chatId, sourceType: 1, scene: 1, fileKey: resource.key,
+              }).catch(() => null)
+              if ([2, 3, 4, 5].includes(Number(state?.state))) throw new Error('File expired')
+              if (refresh) return downloadFile(params)
+              throw err
+            }
+          }
+
+          async function runAttachmentTask(task) {
+            const { messageId, kind, variant, resource } = task.params
+            if (variant === 'original' && (kind === 'file' || kind === 'video')) {
+              // 保存到服务端为本次任务生成的临时路径，不使用消息中的文件名或本地路径。
+              await downloadMessageFile(task.params)
+              await reportTask(task.id, { status: 'done' })
+              return
+            }
+            let url = buildNativeImageUrl(resource, messageId)
+            if (kind === 'sticker') url = url.replace('resource_type=image', 'resource_type=sticker')
+            if (kind === 'audio') {
+              url = `native-resource://sdk/audio?resource_type=audio&key=${encodeURIComponent(resource.key)}`
+            }
+            const res = await fetch(url)
+            if (!res.ok) throw new Error(`Resource HTTP ${res.status}`)
+            const blob = await res.blob()
+            if (!blob.size) throw new Error('Empty resource')
+            const uploaded = await fetch(`${BASE_URL}/bridge/tasks/${encodeURIComponent(task.id)}/bytes`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/octet-stream', 'X-FMS-Ingest-Token': TOKEN },
+              body: blob,
+            })
+            if (!uploaded.ok) throw new Error(`Attachment upload HTTP ${uploaded.status}`)
+          }
+
+          async function runMediaTask(task) {
+            try {
+              if (task.type === 'avatars') await runAvatarTask(task)
+              else await runAttachmentTask(task)
+            } catch (err) {
+              const error = formatSdkError(err)
+              const expired = /expired|deleted|recalled|resource HTTP (404|410)|已过期|已删除|已撤回/i.test(error)
+              const code = expired ? 'expired' : /time.?out|超时/i.test(error) ? 'timeout' : 'client_failed'
+              await reportTask(task.id, { status: 'error', error, result: { code } })
+            }
+          }
+
           const runFetchImageTask = async (task) => {
             const messageId = String(task.params?.messageId || '')
             const candidates = Array.isArray(task.params?.candidates) ? task.params.candidates : []
@@ -1541,6 +1663,9 @@ asarPatches:
                     await runSendCardTask(task)
                   } else if (task.type === 'fetch_image') {
                     await runFetchImageTask(task)
+                  } else if (task.type === 'avatars' || task.type === 'fetch_attachment') {
+                    // 大附件可能耗时较长，继续长轮询，避免影响新消息和其他任务。
+                    void runMediaTask(task)
                   } else {
                     await reportTask(task.id, { status: 'error', error: `Unsupported task: ${task.type}` })
                   }
@@ -1624,6 +1749,7 @@ asarPatches:
           const subscriptions = [
             ['5065||im.v1.PushMessageResponse||PUSH_MESSAGES_V2', handlePushEvent],
             ['5000||basic.v1.Entity||PUSH_MESSAGES', handlePushEvent],
+            ['5011||media.v1.PushDownloadFileResponse||PUSH_DOWNLOAD_FILE', handleDownloadEvent],
             ['5028||basic.v1.Entity||PUSH_THREADS', handlePushEvent],
             ['5069||im.v1.PushThreadsForTab||PUSH_THREADS_TO_INDIVIDUAL_TAB', handlePushEvent],
             ['5070||im.v1.PushMessagesForTab||PUSH_MESSAGES_TO_INDIVIDUAL_TAB', handlePushEvent],

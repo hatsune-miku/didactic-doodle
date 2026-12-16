@@ -1,6 +1,6 @@
 const SERVER_INFO = {
   name: 'feishu-message-server',
-  version: '0.10.0',
+  version: '0.11.0',
 }
 
 const PROTOCOL_VERSION = '2025-03-26'
@@ -23,7 +23,43 @@ const MCP_LIMITS = {
   maxResponseChars: 20000,
 }
 
+const reactionInput = {
+  type: 'object',
+  properties: {
+    messageId: { type: 'string', description: '消息 ID 或 FMS 已关联的 om_ ID' },
+    type: { type: 'string', description: '区分大小写的飞书表情 key，例如 THUMBSUP' },
+  },
+  required: ['messageId', 'type'],
+  additionalProperties: false,
+}
+
 const TOOLS = [
+  {
+    name: 'fms_list_reaction_types',
+    description: '列出当前飞书客户端表情面板提供的回应类型 key。',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'fms_list_reactions',
+    description:
+      '查询单条消息的表情回应、回应人和当前用户是否已回应。默认在线回读，离线读本地快照。refresh=true 强制在线，false 只查本地。',
+    inputSchema: {
+      type: 'object',
+      properties: { messageId: reactionInput.properties.messageId, refresh: { type: 'boolean' } },
+      required: ['messageId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'fms_create_reaction',
+    description: '以当前登录飞书用户身份给一条消息添加指定表情回应。需要 scope=write，已有相同回应时不重复添加。',
+    inputSchema: reactionInput,
+  },
+  {
+    name: 'fms_delete_reaction',
+    description: '仅撤销当前登录用户在指定消息上的指定表情回应。需要 scope=write，不影响他人。',
+    inputSchema: reactionInput,
+  },
   {
     name: 'fms_get_attachment',
     description:
@@ -278,6 +314,7 @@ function slimMessage(row, { includeChat = true } = {}) {
   }
   out.text = truncateText(row.textContent, MCP_LIMITS.maxTextChars)
   if (row.attachments?.length) out.attachments = row.attachments
+  if (row.reactions?.length) out.reactions = row.reactions.map(({ type, chatterCount }) => ({ type, chatterCount }))
   if (Array.isArray(row.mentions) && row.mentions.length > 0) {
     out.mentions = row.mentions
   }
@@ -324,6 +361,15 @@ function jsonRpcErr(id, code, message) {
 
 async function callTool(db, name, args = {}, syncController = null, verifiedToken = null) {
   switch (name) {
+    case 'fms_list_reaction_types':
+      return syncController.reactions.listTypes()
+    case 'fms_list_reactions':
+      return syncController.reactions.run('list', args, verifiedToken)
+    case 'fms_create_reaction':
+    case 'fms_delete_reaction':
+      if (Object.keys(args).some((key) => !['type', 'messageId'].includes(key)))
+        throw new Error('只接受 messageId 和 type')
+      return syncController.reactions.run(name === 'fms_create_reaction' ? 'create' : 'delete', args, verifiedToken)
     case 'fms_stats': {
       const s = db.getStats()
       const byType = {}

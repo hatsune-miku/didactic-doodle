@@ -1,3 +1,5 @@
+import { normalizeReactions } from './reactions.mjs'
+
 const MSG_TYPE_MAP = {
   2: 'POST',
   3: 'FILE',
@@ -1293,6 +1295,7 @@ function normalizeMessage(msgId, raw, chatsMap, chattersMap) {
     msgType,
     textContent,
     attachments: attachments.map((a) => a.metadata),
+    reactions: normalizeReactions(raw.reactions),
     stickerKey: msgType === 'STICKER' ? attachments[0]?.variants.original?.key : undefined,
     mentions,
     isAtAll: isAtAll ? 1 : 0,
@@ -1315,9 +1318,21 @@ export function parseIngestPayload(payload) {
   const chatsMap = new Map()
   const chattersMap = new Map()
   const messagesMap = new Map()
+  const reactionUpdates = []
 
   for (const evt of events) {
     if (!evt || typeof evt !== 'object') {
+      continue
+    }
+    if (Number(evt.cmdValue) === 5090) {
+      // 5090 是每条消息的完整回应列表，附带的精简消息不能覆盖正文或创建新的消息序号。
+      const data = evt.data?.content || evt.data || evt
+      const chatId = String(data.chatId || '')
+      const observedAt = Number(evt.observedAt) || Date.now()
+      for (const [messageId, snapshot] of Object.entries(data.msgId2reactions || {})) {
+        const reactions = normalizeReactions(snapshot?.reactions)
+        if (chatId && reactions) reactionUpdates.push({ chatId, messageId, reactions, observedAt })
+      }
       continue
     }
     const entity = evt.entity || evt.data?.entity || evt
@@ -1400,6 +1415,7 @@ export function parseIngestPayload(payload) {
     chats: [...chatsMap.values()],
     chatters: [...chattersMap.values()],
     messages: [...messagesMap.values()],
+    reactionUpdates,
   }
 }
 

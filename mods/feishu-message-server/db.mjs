@@ -12,6 +12,7 @@ import {
   extractReadableText,
   normalizeMsgType,
 } from './parser.mjs'
+import { normalizeReactions } from './reactions.mjs'
 import { buildFtsSubstringQuery, compileSearchRegex } from './regex-index.mjs'
 
 const DEFAULT_EXCLUDED_CHAT_NAMES = ['工单-TASK通知', '机器人测试', '邮箱助手']
@@ -269,6 +270,30 @@ export class FmsDatabase {
         throw error
       }
     }
+    if (!msgCols.includes('reactions_json')) {
+      this.db.exec('BEGIN')
+      try {
+        this.db.exec(`ALTER TABLE messages ADD COLUMN reactions_json TEXT;
+          ALTER TABLE messages ADD COLUMN reactions_at INTEGER`)
+        const update = this.db.prepare('UPDATE messages SET reactions_json = ? WHERE message_id = ?')
+        for (const row of this.db.prepare('SELECT message_id FROM messages WHERE is_recalled = 0').iterate()) {
+          const raw = this.getRawJson(row.message_id)
+          if (!raw) continue
+          let message
+          try {
+            message = JSON.parse(raw)
+          } catch {
+            continue
+          }
+          const reactions = normalizeReactions(message?.reactions)
+          if (reactions?.length) update.run(JSON.stringify(reactions), row.message_id)
+        }
+        this.db.exec('COMMIT')
+      } catch (error) {
+        this.db.exec('ROLLBACK')
+        throw error
+      }
+    }
     if (!msgCols.includes('open_message_id')) {
       this.db.exec(`ALTER TABLE messages ADD COLUMN open_message_id TEXT NOT NULL DEFAULT ''`)
     }
@@ -433,7 +458,7 @@ export class FmsDatabase {
 
   hydrateMessageRow(row, includeRaw = false) {
     if (!row) return row
-    const { mentionsJson, attachmentsJson, isAtAll, seq, senderType, ...rest } = row
+    const { mentionsJson, attachmentsJson, reactionsJson, isAtAll, seq, senderType, ...rest } = row
     let mentions = []
     if (typeof mentionsJson === 'string' && mentionsJson && mentionsJson !== '[]') {
       try {
@@ -446,6 +471,7 @@ export class FmsDatabase {
     return {
       ...rest,
       attachments: row.isRecalled ? [] : JSON.parse(attachmentsJson || '[]'),
+      reactions: row.isRecalled ? [] : JSON.parse(reactionsJson || '[]'),
       ...(includeRaw ? { rawJson: this.getRawJson(row.messageId) } : {}),
       seq: Number(seq || 0),
       senderType: String(senderType || ''),
@@ -979,7 +1005,18 @@ export class FmsDatabase {
 
   // ============== 写入（入口自动过滤噪音群） ==============
 
-  upsertIngest({ chats = [], chatters = [], messages = [] }) {
+  updateReactions({ messageId, chatId, reactions, observedAt }) {
+    if (!Number.isSafeInteger(observedAt) || observedAt <= 0 || !Array.isArray(reactions)) return
+    this.db
+      .prepare(
+        `UPDATE messages SET reactions_json = ?, reactions_at = ?
+      WHERE message_id = ? AND chat_id = ? AND is_recalled = 0
+        AND (reactions_at IS NULL OR reactions_at <= ?)`
+      )
+      .run(JSON.stringify(reactions), observedAt, messageId, chatId, observedAt)
+  }
+
+  upsertIngest({ chats = [], chatters = [], messages = [], reactionUpdates = [] }) {
     const now = Date.now()
     const { idSet, nameSet } = this.loadExclusionMatcher()
     const newlyLockedIds = []
@@ -1062,9 +1099,9 @@ export class FmsDatabase {
       INSERT INTO messages (
         message_id, seq, chat_id, sender_id, sender_name, chat_name, msg_type,
         text_content, mentions_json, is_at_all, root_id, parent_id, thread_id, position, is_recalled,
-        create_time, update_time, ingested_at, attachments_json, sticker_hash
+        create_time, update_time, ingested_at, attachments_json, sticker_hash, reactions_json
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(message_id) DO UPDATE SET
         seq = CASE WHEN messages.seq > 0 THEN messages.seq ELSE excluded.seq END,
         sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
@@ -1080,6 +1117,8 @@ export class FmsDatabase {
         is_recalled = MAX(messages.is_recalled, excluded.is_recalled),
         attachments_json = excluded.attachments_json,
         sticker_hash = excluded.sticker_hash,
+        reactions_json = CASE WHEN messages.reactions_at IS NULL THEN COALESCE(excluded.reactions_json, messages.reactions_json)
+                              ELSE messages.reactions_json END,
         update_time = MAX(messages.update_time, excluded.update_time)
     `)
 
@@ -1161,7 +1200,8 @@ export class FmsDatabase {
           m.updateTime,
           now,
           JSON.stringify(m.attachments || []),
-          m.stickerKey ? hashToken(m.stickerKey) : null
+          m.stickerKey ? hashToken(m.stickerKey) : null,
+          m.reactions ? JSON.stringify(m.reactions) : null
         )
         const pendingOmid = this.pendingOpenMessageIds.get(m.messageId)
         if (pendingOmid) {
@@ -1169,6 +1209,9 @@ export class FmsDatabase {
           this.pendingOpenMessageIds.delete(m.messageId)
         }
         touchChatLastTime.run(m.chatId, chatName, m.createTime, now)
+      }
+      for (const update of reactionUpdates) {
+        if (!idSet.has(update.chatId)) this.updateReactions(update)
       }
       if (seqAdvanced) {
         this.setMeta('message_seq', String(currentSeq))
@@ -1549,6 +1592,7 @@ export class FmsDatabase {
       COALESCE(ch.chatter_type, '') AS senderType,
       m.msg_type AS msgType,
       m.attachments_json AS attachmentsJson,
+      m.reactions_json AS reactionsJson, m.reactions_at AS reactionsAt,
       m.text_content AS textContent,
       m.mentions_json AS mentionsJson,
       m.is_at_all AS isAtAll,
@@ -1660,6 +1704,7 @@ export class FmsDatabase {
              COALESCE(ch.chatter_type, '') AS senderType,
              m.msg_type AS msgType,
              m.attachments_json AS attachmentsJson,
+             m.reactions_json AS reactionsJson, m.reactions_at AS reactionsAt,
              m.text_content AS textContent,
              m.mentions_json AS mentionsJson,
              m.is_at_all AS isAtAll,
@@ -1700,6 +1745,7 @@ export class FmsDatabase {
                 COALESCE(NULLIF(m.sender_name, ''), NULLIF(ch.alias, ''), ch.name, '') AS senderName,
                 COALESCE(ch.chatter_type, '') AS senderType,
                 m.msg_type AS msgType, m.text_content AS textContent, m.attachments_json AS attachmentsJson,
+                m.reactions_json AS reactionsJson, m.reactions_at AS reactionsAt,
                 m.mentions_json AS mentionsJson, m.is_at_all AS isAtAll, m.is_recalled AS isRecalled, m.create_time AS createTime
          FROM messages m
          LEFT JOIN chatters ch ON ch.chatter_id = m.sender_id
@@ -1717,6 +1763,7 @@ export class FmsDatabase {
                 COALESCE(NULLIF(m.sender_name, ''), NULLIF(ch.alias, ''), ch.name, '') AS senderName,
                 COALESCE(ch.chatter_type, '') AS senderType,
                 m.msg_type AS msgType, m.text_content AS textContent, m.attachments_json AS attachmentsJson,
+                m.reactions_json AS reactionsJson, m.reactions_at AS reactionsAt,
                 m.mentions_json AS mentionsJson, m.is_at_all AS isAtAll, m.is_recalled AS isRecalled, m.create_time AS createTime
          FROM messages m
          LEFT JOIN chatters ch ON ch.chatter_id = m.sender_id

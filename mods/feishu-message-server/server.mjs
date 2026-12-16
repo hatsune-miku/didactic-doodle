@@ -9,6 +9,7 @@ import { FmsDatabase } from './db.mjs'
 import { handleMcpRequest } from './mcp.mjs'
 import { createMedia } from './media.mjs'
 import { buildPostRichText, extractMessageImages, parseIngestPayload } from './parser.mjs'
+import { createReactions } from './reactions.mjs'
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url))
 const UI_HTML_PATH = path.join(MODULE_DIR, 'ui.html')
@@ -26,12 +27,13 @@ const BRIDGE_POLL_MAX_WAIT_MS = 25 * 1000
 const BRIDGE_ONLINE_WINDOW_MS = 15 * 1000
 const IMAGE_FETCH_TIMEOUT_MS = 30 * 1000
 const MAX_IMAGE_CACHE_FILES = 200
-const SERVER_VERSION = '0.10.0'
+const SERVER_VERSION = '0.11.0'
 const SUBSCRIPTION_STALE_MS = 60000
 const SUBSCRIPTION_EVENTS = {
   5065: 'PUSH_MESSAGES_V2',
   5000: 'PUSH_MESSAGES',
   5011: 'PUSH_DOWNLOAD_FILE',
+  5090: 'PUSH_MESSAGE_REACTIONS',
   5028: 'PUSH_THREADS',
   5069: 'PUSH_THREADS_TO_INDIVIDUAL_TAB',
   5070: 'PUSH_MESSAGES_TO_INDIVIDUAL_TAB',
@@ -54,6 +56,7 @@ const EXPECTED_BRIDGE_CAPABILITIES = [
   'fetch_image',
   'avatars',
   'fetch_attachment',
+  'reactions',
 ]
 const MEDIA_TASKS = new Set(['avatars', 'fetch_attachment'])
 const LEGACY_BRIDGE_CAPABILITIES = ['backfill_chat', 'sync_chatters']
@@ -481,7 +484,7 @@ export function createFmsServer({
       err.status = 502
       throw err
     }
-    if (Array.isArray(bridgeCapabilities) && !bridgeCapabilities.includes(type)) {
+    if ((type === 'reactions' || Array.isArray(bridgeCapabilities)) && !bridgeCapabilities?.includes(type)) {
       throw makeOutdatedBridgeError(type)
     }
     const task = pushTask(type, params)
@@ -497,13 +500,17 @@ export function createFmsServer({
     }
     const finalTask = await waitForTask(task.id, timeoutMs)
     if (observe) fs.unwatchFile(params.outputPath, observe)
-    if (MEDIA_TASKS.has(type)) {
+    if (MEDIA_TASKS.has(type) || type === 'reactions') {
       const index = tasks.indexOf(task)
       if (index !== -1) tasks.splice(index, 1)
     }
     if (!finalTask || (finalTask.status !== 'done' && finalTask.status !== 'error')) {
       const err = new Error(`Timed out waiting for Feishu bridge (${type})`)
       err.status = 504
+      if (type === 'reactions' && ['create', 'delete'].includes(params.operation) && task.status !== 'queued') {
+        err.unconfirmed = true
+        err.message = '表情回应操作超时，请刷新消息核实结果'
+      }
       if (type === 'send_card_topic') {
         if (task.status === 'queued') {
           task.status = 'error'
@@ -529,7 +536,17 @@ export function createFmsServer({
   }
 
   const media = createMedia({ db, executeBridgeAction, sendJson, cacheBytes: mediaCacheBytes })
+  const reactions = createReactions({
+    db,
+    executeBridgeAction,
+    enforceWritePermission,
+    getBridgeInfo: () => syncController.getBridgeInfo(),
+  })
+  function features() {
+    return bridgeCapabilities?.includes('reactions') ? [...media.features, 'reactions'] : media.features
+  }
   const syncController = {
+    reactions,
     getAttachment: media.mcp,
     isBridgeOnline,
     getBridgeInfo: () => ({
@@ -989,7 +1006,7 @@ export function createFmsServer({
         bridgeOnline: isBridgeOnline(),
         bridgeVersion,
         bridgeCapabilities: bridgeCapabilities || [],
-        features: media.features,
+        features: features(),
         bridgeOutdated: isBridgeOutdated(),
         subscriptions: getSubscriptionHealth(),
         currentUserId: currentUser?.userId || null,
@@ -1060,7 +1077,8 @@ export function createFmsServer({
         // 新旧页面可能同时持有长轮询，新增任务只交给这次请求明确支持它的页面。
         const canDispatch = (task) =>
           task.status === 'queued' &&
-          ((!MEDIA_TASKS.has(task.type) && task.type !== 'send_card_topic') || pollCapabilities.includes(task.type))
+          ((!MEDIA_TASKS.has(task.type) && task.type !== 'send_card_topic' && task.type !== 'reactions') ||
+            pollCapabilities.includes(task.type))
         // wait>0：长轮询，没有排队任务时挂起，直到有任务、到时或飞书侧断开。
         // 要水位的请求（飞书侧启动时和每 5 分钟一次）立即返回，好让红点补收尽快用上
         const includeWatermarks = url.searchParams.get('includeWatermarks') === '1'
@@ -1311,6 +1329,44 @@ export function createFmsServer({
 
       if (await media.handle(req, res, url, rateHeaders)) return
 
+      const reactionPath = /^\/api\/messages\/([^/]+)\/reactions(?:\/([^/]+))?$/.exec(pathname)
+      if (reactionPath || pathname === '/api/reaction-types') {
+        try {
+          let result
+          if (!reactionPath && req.method === 'GET') {
+            result = await reactions.listTypes()
+          } else if (reactionPath) {
+            const messageId = decodeURIComponent(reactionPath[1])
+            if (req.method === 'GET' && !reactionPath[2]) {
+              const refresh = url.searchParams.get('refresh')
+              if (refresh !== null && !['0', '1'].includes(refresh)) throw new Error('refresh 只能是 0 或 1')
+              result = await reactions.run(
+                'list',
+                { messageId, refresh: refresh === null ? undefined : refresh === '1' },
+                verified
+              )
+            } else if (req.method === 'POST' && !reactionPath[2]) {
+              const body = await readJsonBody(req)
+              if (!body || Object.keys(body).some((k) => k !== 'type')) throw new Error('创建表情回应只接受 type 字段')
+              result = await reactions.run('create', { messageId, type: body.type }, verified)
+            } else if (req.method === 'DELETE' && reactionPath[2]) {
+              result = await reactions.run('delete', { messageId, type: decodeURIComponent(reactionPath[2]) }, verified)
+            }
+          }
+          if (result) sendJson(res, 200, { ok: true, ...result }, rateHeaders)
+          else sendJson(res, 405, { error: '该路径不支持此操作' }, rateHeaders)
+        } catch (err) {
+          const extra = err.retryAfterSec ? { ...rateHeaders, 'Retry-After': String(err.retryAfterSec) } : rateHeaders
+          sendJson(
+            res,
+            err.status || 400,
+            { error: err.message, ...(err.unconfirmed ? { unconfirmed: true } : {}) },
+            extra
+          )
+        }
+        return
+      }
+
       if (req.method === 'GET' && pathname === '/api/me') {
         sendJson(
           res,
@@ -1336,7 +1392,7 @@ export function createFmsServer({
             bridgeLastSeenAt: bridgeLastSeenAt || null,
             bridgeVersion,
             bridgeCapabilities: bridgeCapabilities || [],
-            features: media.features,
+            features: features(),
             bridgeOutdated: isBridgeOutdated(),
             defaultCardAppIdConfigured: Boolean(getEffectiveDefaultCardAppId()),
             tokenScope: verified.scope,

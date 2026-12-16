@@ -107,6 +107,12 @@ FMS 同时提供 REST（`/api/*`）与标准 Streamable HTTP MCP（`/mcp`，JSON
 
 MCP 历史搜索和上下文对包含附件的消息返回 `attachments`。调用 `fms_get_attachment` 时才提取图片、视频帧或一页文本。图像使用 MCP 的 `image` 内容块，独立于消息列表的文字预算。接入其他 Agent 时需要在其工具列表里公开该工具，或对接 [附件 REST 接口](../../mods/feishu-message-server/README.md#头像和历史附件)。
 
+### 3.3 消息表情回应
+
+升级时从历史消息回填热表的 `reactions_json`。普通消息同步提供初始快照。收到 5090 事件或主动回读结果后，按消息 ID 和会话 ID 替换快照，记录 `reactions_at`，拒绝更早的离线事件覆盖新值。空列表清除已有回应。此更新不生成新消息，不改变首次入库时间、消息序号或正文。冷库的原始消息只反映采集时的数据。
+
+REST 与 MCP 共用读写逻辑。写操作使用 `scope=write`、写入限流及审计，按消息 ID 互斥。桥接在实际提交前检查当前账号与请求截止时间。提交后结果不明确时记录 `unconfirmed`，调用方可使用[在线回应查询](../../mods/feishu-message-server/README.md#消息表情回应)核对。
+
 ## 4. 零依赖内置 WebUI 原理
 
 [ui.html](../../mods/feishu-message-server/ui.html) 由 `server.mjs` 在 `GET /` 与 `GET /ui` 以 `Cache-Control: no-store` 直接托管：

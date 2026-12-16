@@ -841,7 +841,7 @@ describe('Feishu Message Server (FMS)', () => {
         'X-FMS-Ingest-Token': 'act-ingest',
         Origin: 'file://',
       }
-      const newBridgePollUrl = `${actBase}/bridge/tasks?bridgeVersion=0.10.0&capabilities=backfill_chat,sync_chatters,list_bots,invite_bot,send_card,send_card_topic,fetch_image,avatars,fetch_attachment`
+      const newBridgePollUrl = `${actBase}/bridge/tasks?bridgeVersion=0.11.0&capabilities=backfill_chat,sync_chatters,list_bots,invite_bot,send_card,send_card_topic,fetch_image,avatars,fetch_attachment,reactions`
 
       // 1. Offline bridge returns 503
       const offRes = await fetch(`${actBase}/api/bots`, { headers: roHeaders })
@@ -863,7 +863,7 @@ describe('Feishu Message Server (FMS)', () => {
       assert.equal(hb.status, 200)
       const freshHealth = await (await fetch(`${actBase}/health`)).json()
       assert.equal(freshHealth.bridgeOutdated, false)
-      assert.equal(freshHealth.bridgeVersion, '0.10.0')
+      assert.equal(freshHealth.bridgeVersion, '0.11.0')
 
       // 4. Read-only token is blocked with 403 on write endpoints & MCP write tools
       const roInvite = await fetch(`${actBase}/api/chats/71001/bots`, {
@@ -1998,7 +1998,7 @@ describe('Feishu Message Server (FMS)', () => {
     vm.runInNewContext(readBridgeScript(), sandbox)
     const initial = await advance(0)
     assert.equal(initial.status, 'degraded')
-    assert.equal(initial.registered, 9)
+    assert.equal(initial.registered, 10)
     assert.equal(initial.events[5028].lastFailure, 'exception')
     assert.equal(initial.events[5085].lastFailure, 'refused')
     assert.equal(initial.events[5003].status, 'pending')
@@ -2006,7 +2006,7 @@ describe('Feishu Message Server (FMS)', () => {
     await advance(4)
     assert.equal(attempts.get(5028), 1)
     const recovered = await advance(1)
-    assert.equal(recovered.registered, 12)
+    assert.equal(recovered.registered, 13)
     assert.equal(recovered.events[5069].lastFailure, 'rejected')
     assert.equal(recovered.events[5028].attempts, 2)
     assert.equal(recovered.events[5028].failures, 1)
@@ -2020,7 +2020,7 @@ describe('Feishu Message Server (FMS)', () => {
     assert.equal(timedOut.events[5028].lastEventAt, eventTime)
     const ready = await advance(5)
     assert.equal(ready.status, 'ok')
-    assert.equal(ready.registered, 13)
+    assert.equal(ready.registered, 14)
     assert.equal(attempts.get(5065), 1)
     resolveLate(() => {
       released++
@@ -2031,7 +2031,7 @@ describe('Feishu Message Server (FMS)', () => {
     const previous = callbacks.get(5028)
     sandbox.LarkAPI.transport = { onSdkPush }
     await advance(5)
-    assert.equal(released, 14)
+    assert.equal(released, 15)
     previous({})
     callbacks.get(5028)({})
     const rebound = await advance(5)
@@ -2816,6 +2816,236 @@ describe('Feishu Message Server (FMS)', () => {
       const video = await tool('fms_get_attachment', { messageId: 'video', count: 1 })
       assert.equal(video.at(-1).mimeType, 'image/jpeg')
     }
+  })
+
+  it('indexes reaction snapshots and applies 5090 replacements without rewriting message history', () => {
+    const db = new FmsDatabase(':memory:')
+    try {
+      const reaction = { type: 'SOB', chatterIds: ['a'], chatterCount: 1 }
+      const message = { id: 'm', chatId: 'c', type: 4, content: { text: 'body' }, reactions: [reaction] }
+      function ingest(event) {
+        db.upsertIngest(parseIngestPayload(event))
+      }
+      ingest({ entity: { messages: { m: message } } })
+      const before = db.getMessageById('m')
+      db.db.exec('ALTER TABLE messages DROP COLUMN reactions_json; ALTER TABLE messages DROP COLUMN reactions_at')
+      db.migrateAdditionalColumnsIfNeeded()
+      assert.deepEqual(db.queryMessages({})[0].reactions, [reaction])
+      function push(at, reactions, chatId = 'c') {
+        ingest({
+          cmdValue: 5090,
+          observedAt: at,
+          data: {
+            chatId,
+            msgId2reactions: { m: { reactions }, unknown: { reactions } },
+            entity: { messages: { m: { id: 'm', chatId, type: 1 } } },
+          },
+        })
+      }
+      push(20, [])
+      push(19, [reaction])
+      push(21, [reaction], 'other')
+      assert.deepEqual(db.getMessageById('m'), { ...before, reactions: [], reactionsAt: 20 })
+      ingest({ entity: { messages: { m: message } } })
+      assert.deepEqual(db.getMessageById('m').reactions, [])
+      push(22, [reaction])
+      assert.deepEqual(db.getMessageContext('m').anchor.reactions, [reaction])
+      assert.equal(db.getLatestSeq(), before.seq)
+      assert.equal(db.getMessageById('unknown'), null)
+      ingest({ entity: { messages: { m: { ...message, isRecalled: true } } } })
+      push(23, [reaction])
+      assert.deepEqual(db.getMessageById('m').reactions, [])
+    } finally {
+      db.close()
+    }
+  })
+
+  it('protects reaction writes and distinguishes cached, unavailable and outdated clients', async (t) => {
+    const fms = createFmsServer({ port: 0, dbPath: ':memory:', ingestToken: 'sim-token', writeRateLimitMax: 1 })
+    const { port } = await fms.start()
+    t.after(() => fms.stop())
+    const base = `http://127.0.0.1:${port}`
+    const reader = fms.db.createAccessToken('reader')
+    const writer = fms.db.createAccessToken('writer', 'write')
+    const message = {
+      id: 'm',
+      chatId: 'c',
+      type: 4,
+      reactions: [{ type: 'OK', chatterCount: 2, chatterIds: ['other'] }],
+    }
+    fms.db.upsertIngest(parseIngestPayload({ entity: { messages: { m: message } } }))
+    fms.db.setCurrentUser({ userId: 'me' })
+    const path = base + '/api/messages/m/reactions'
+    const read = { headers: { Authorization: 'Bearer ' + reader.token } }
+    const add = {
+      method: 'POST',
+      body: JSON.stringify({ type: 'OK' }),
+      headers: { Authorization: 'Bearer ' + writer.token },
+    }
+    assert.equal((await fetch(path)).status, 401)
+    const cached = await (await fetch(path, read)).json()
+    assert.equal(cached.source, 'cache')
+    assert.equal(cached.reactions[0].reactedByMe, null)
+    assert.equal((await fetch(path + '?refresh=1', read)).status, 503)
+    assert.equal((await fetch(path, { ...add, ...read })).status, 403)
+    assert.equal((await fetch(path + '/OK', { ...read, method: 'DELETE' })).status, 403)
+    assert.equal((await fetch(path, { ...add, body: '{"type":"A B"}' })).status, 400)
+    assert.equal((await fetch(path, { ...add, body: '{"type":"OK","userId":"other"}' })).status, 400)
+    assert.equal((await fetch(base + '/api/messages/unknown/reactions', read)).status, 404)
+    await fetch(base + '/bridge/tasks?capabilities=send_card', { headers: { 'X-FMS-Ingest-Token': 'sim-token' } })
+    assert.equal((await fetch(path, add)).status, 426)
+    assert.equal((await fetch(path, add)).status, 429)
+    assert.equal((await fetch(path + '?refresh=1', read)).status, 426)
+    assert.deepEqual((await (await fetch(base + '/api/sync/tasks', read)).json()).tasks, [])
+  })
+
+  it('runs reaction REST, MCP and push handling through the YAML bridge with verified, idempotent writes', async (t) => {
+    const fms = createFmsServer({ port: 0, dbPath: ':memory:', ingestToken: 'sim-token', writeRateLimitMax: 30 })
+    const { port } = await fms.start()
+    const base = `http://127.0.0.1:${port}`
+    const stop = new AbortController()
+    t.after(async () => {
+      stop.abort()
+      await fms.stop()
+    })
+    const reader = fms.db.createAccessToken('reader')
+    const writer = fms.db.createAccessToken('writer', 'write')
+    async function request(path, method = 'GET', body, token = reader) {
+      const res = await fetch(base + path, {
+        method,
+        headers: { Authorization: 'Bearer ' + token.token, 'Content-Type': 'application/json' },
+        body: body && JSON.stringify(body),
+      })
+      return { status: res.status, ...(await res.json()) }
+    }
+    async function tool(name, args, token = reader) {
+      const { result } = await request(
+        '/mcp',
+        'POST',
+        { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } },
+        token
+      )
+      return result.isError ? result : JSON.parse(result.content[0].text)
+    }
+    const messageId = '7710000000000000001'
+    const chatId = '8000'
+    const path = '/api/messages/' + messageId + '/reactions'
+    const type = 'Get'
+    const row = { id: messageId, channel: { id: chatId }, type: 4, content: { text: 'sample' }, reactions: [] }
+    fms.db.upsertIngest(parseIngestPayload({ entity: { messages: { [messageId]: row } } }))
+    fms.db.setMessageOpenId(messageId, 'om_test')
+    fms.db.setCurrentUser({ userId: 'me' })
+    const ready = Promise.withResolvers()
+    const pushed = Promise.withResolvers()
+    const listeners = new Map()
+    const writes = []
+    let scenario = ''
+    let actor = 'me'
+    let ids = ['peer']
+    let hold
+    const entered = Promise.withResolvers()
+    async function callSdkApi(cmd, params) {
+      const code = Number(cmd.split('|')[0])
+      if (code === 5121)
+        return {
+          emojiPanel: {
+            emojisOrder: [{ keys: [{ key: 'Get' }, { key: 'THUMBSUP', selectedSkinKey: 'LightThumbsup' }] }],
+          },
+        }
+      if (code === 1) {
+        assert.equal(params.messageIds[0], messageId)
+        assert.equal(params.syncDataStrategy, 3)
+        if (hold) {
+          entered.resolve()
+          await hold.promise
+        }
+        const reactions = [{ type, chatterIds: [...ids], chatterCount: scenario === 'partial' ? 99 : ids.length }]
+        const message = {
+          ...row,
+          reactions,
+          isRecalled: scenario === 'gone',
+          channel: { id: scenario === 'wrong' ? 'wrong' : chatId },
+        }
+        return { entity: { messages: { [messageId]: message }, chatters: { peer: { name: 'Other' } } } }
+      }
+      assert.ok([1011, 1012].includes(code))
+      assert.deepEqual({ ...params }, { messageId, type })
+      writes.push(code)
+      if (scenario !== 'unconfirmed') ids = code === 1011 ? [...ids, 'me'] : ids.filter((id) => id !== 'me')
+      return {}
+    }
+    vm.runInNewContext(readBridgeScript(), {
+      window: {},
+      console,
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      setInterval: () => 0,
+      LarkAPI: {
+        passport: { getCurrentUserInfo: async () => ({ user: { id: actor, name: 'Me' } }) },
+        transport: {
+          onSdkPush: (cmd, handler) => listeners.set(Number(cmd.split('|')[0]), handler),
+          callSdkApi,
+        },
+      },
+      fetch: async (url, opts) => {
+        const res = await fetch(url.replace('http://127.0.0.1:19533', base), { ...opts, signal: stop.signal })
+        if (url.includes('includeWatermarks=1')) ready.resolve()
+        if (url.endsWith('/ingest')) pushed.resolve()
+        return res
+      },
+    })
+    await ready.promise
+    for (const url of ['/health', '/api/stats']) {
+      const info = await request(url)
+      assert.ok(info.bridgeCapabilities.includes('reactions'))
+      assert.ok(info.features.includes('reactions'))
+    }
+    const keys = ['Get', 'THUMBSUP', 'LightThumbsup']
+    assert.deepEqual((await request('/api/reaction-types')).types, keys)
+    assert.deepEqual((await tool('fms_list_reaction_types', {})).types, keys)
+    assert.equal((await tool('fms_create_reaction', { messageId, type })).isError, true)
+    const live = await request('/api/messages/om_test/reactions')
+    assert.equal(live.source, 'live')
+    assert.equal(live.reactions[0].reactedByMe, false)
+    assert.equal(live.chatters[0].name, 'Other')
+    assert.equal((await tool('fms_delete_reaction', { messageId, type }, writer)).changed, false)
+    hold = Promise.withResolvers()
+    const add = request(path, 'POST', { type }, writer)
+    await entered.promise
+    assert.equal((await request(path + '/' + type, 'DELETE', undefined, writer)).status, 409)
+    hold.resolve()
+    hold = null
+    const created = await add
+    assert.equal(created.changed, true)
+    assert.equal(created.reactions[0].reactedByMe, true)
+    assert.equal((await tool('fms_create_reaction', { messageId, type }, writer)).changed, false)
+    assert.equal((await tool('fms_list_reactions', { messageId, refresh: false })).reactions[0].chatterCount, 2)
+    assert.equal((await tool('fms_get_chat_messages', { chatId })).messages[0].reactions[0].type, type)
+    assert.equal((await request(path + '/' + type, 'DELETE', undefined, writer)).changed, true)
+    assert.deepEqual(ids, ['peer'])
+    assert.equal((await request(path + '/' + type, 'DELETE', undefined, writer)).changed, false)
+    assert.deepEqual(writes, [1011, 1012])
+    listeners.get(5090)({ data: { chatId, msgId2reactions: { [messageId]: { reactions: [] } } } })
+    await pushed.promise
+    assert.deepEqual((await request(path + '?refresh=0')).reactions, [])
+    for (scenario of ['wrong', 'gone', 'partial']) {
+      const failed = await request(path, 'POST', { type }, writer)
+      assert.equal(failed.status, scenario === 'gone' ? 410 : 502)
+      assert.equal(failed.unconfirmed, undefined)
+    }
+    actor = 'someone-else'
+    scenario = ''
+    assert.equal((await request(path, 'POST', { type }, writer)).status, 502)
+    assert.deepEqual(writes, [1011, 1012])
+    actor = 'me'
+    scenario = 'unconfirmed'
+    const uncertain = await request(path, 'POST', { type }, writer)
+    assert.equal(uncertain.status, 502)
+    assert.equal(uncertain.unconfirmed, true)
+    assert.deepEqual(writes, [1011, 1012, 1011])
+    const audit = fms.db.listWriteAuditLogs()
+    assert.equal(audit[0].status, 'unconfirmed')
+    assert.ok(audit.some((r) => r.action === 'delete_reaction' && r.status === 'ok' && r.targetChatId === chatId))
   })
 
   it('revokes Access Token and immediately denies further access', async () => {

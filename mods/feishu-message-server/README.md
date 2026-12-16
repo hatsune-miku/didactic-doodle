@@ -21,11 +21,11 @@
 
 同一群的定期检查至少间隔 2 分钟。群数量、客户端在线状态和任务负载都会影响实际间隔。补查或重复推送不会覆盖已有消息的入库时间。
 
-升级时在 WAL 同步 FMS 源文件，重启本地服务，重新应用 Mod 并启动飞书。通过 `/health` 确认 `version` 和 `bridgeVersion` 均为 `0.10.0` 且 `bridgeOnline` 为 `true`。更早的消息可用单群历史回填。
+升级时在 WAL 同步 FMS 源文件，重启本地服务，重新应用 Mod 并启动飞书。通过 `/health` 确认 `version` 和 `bridgeVersion` 均为 `0.11.0` 且 `bridgeOnline` 为 `true`。更早的消息可用单群历史回填。
 
 ## 检查订阅
 
-`GET /health` 的 `bridgeOnline` 表示桥接在线。`subscriptions.status` 表示监听注册情况，`ok` 为 13 项均已注册，`degraded` 为有缺项，`stale` 为超过 60 秒未收到自检报告，`offline` 为桥接离线，`unknown` 为尚未收到报告。文件下载完成事件是 `5011`。
+`GET /health` 的 `bridgeOnline` 表示桥接在线。`subscriptions.status` 表示监听注册情况，`ok` 为 14 项均已注册，`degraded` 为有缺项，`stale` 为超过 60 秒未收到自检报告，`offline` 为桥接离线，`unknown` 为尚未收到报告。文件下载完成事件是 `5011`，消息表情回应事件是 `5090`。
 
 排查话题群时查看 `subscriptions.events["5028"]` 和 `["5069"]`。每项列出注册状态 `status`、尝试和失败次数 `attempts` / `failures`、最近失败类型与时间 `lastFailure` / `lastFailureAt`、下次重试时间 `nextRetryAt`、收到的事件数 `received`、最近收包时间 `lastEventAt` 和回调处理异常数 `handlerErrors`。时间为 Unix 毫秒，计数从本次桥接脚本启动时开始。事件按整类统计，一个事件可以包含多个群或多条消息。注册成功后仍需结合事件计数和消息入库情况判断是否漏收。
 
@@ -37,7 +37,7 @@
 - `GET /health`：健康检查（含 `bridgeOnline`（飞书侧取任务的请求正挂着，或 15 秒内见过它）、`bridgeVersion`、`bridgeCapabilities`、`bridgeOutdated`、`currentUserId`、`latestSeq`、`defaultCardAppIdConfigured`，不含聊天正文）
 - `GET /api/me`：查询当前登录飞书客户端的用户身份（`{ ok, bridgeOnline, user: { userId, name, enName, alias, tenantId, updatedAt } }`）
 - `GET /api/stats`：库内消息、会话、联系人统计、`latestSeq`、`currentUser`、桥接版本与当前令牌权限 `tokenScope`
-- `GET /api/audit-logs?limit=50&offset=0`：查看写操作（拉机器人 / 发卡片）审计日志
+- `GET /api/audit-logs?limit=50&offset=0` 查看邀请机器人、发卡片、添加和撤销表情回应的审计日志。
 - `GET /api/chats?q=&limit=50&offset=0`：最近活跃会话列表（返回并支持按 `openChatId` 检索，包含 `chatMode` 与 `isTopicGroup` 话题群标记）
 - `GET /api/chatters?q=&limit=50&offset=0`：联系人与机器人列表（含消息数）
 - `GET /api/messages?q=&regex=&regexFlags=i&chatId=&senderId=&type=&since=&until=&sinceSeq=&untilSeq=&order=&limit=50&offset=0`：消息检索与跨会话增量拉取（返回 `{ messages, latestSeq, nextSeq }`，每条消息包含 `seq`、`senderType`、`mentions`、`isAtAll`；传入 `sinceSeq` 时默认按 `seq_asc` 顺序返回）
@@ -51,6 +51,25 @@
 - `GET /api/bots?q=&offset=0&count=20`：通过在线飞书客户端列出当前用户可见的应用机器人（`2038 GET_BOTS`，支持关键词 `q` 自动翻页筛选，返回 `botId`、文本 `description` 与关联 `appId`）
 - `POST /api/chats/:chatId/bots`（需 `scope=write` 令牌，写操作独立限流 10 次/60s）：以当前用户身份邀请应用机器人进群（`1107` 检查在群 + `2013 ADD_CHAT_CHATTERS` + `2 MGET_CHATS`，返回 `alreadyInChat`、`newlyAdded`、`verifiedInChat`、`chatterCount`）
 - `POST /api/chats/:chatId/card` 以当前用户身份发卡片，要求 `scope=write`，写操作独立限流 10 次/60s。接受裸 `card`、完整交互卡片信封或快捷 `text`，默认使用 WAL 配置或 Miku 应用 `cli_a7451669221f100d`，可传 `appId` 覆盖。
+
+### 消息表情回应
+
+FMS 0.11.0 起支持对已有消息添加、撤销和查询表情回应。`/health` 和 `/api/stats` 的 `bridgeCapabilities` 与 `features` 中出现 `reactions` 表示已加载相应桥接。使用 FMS 中的消息 ID 或已关联的 `om_` ID，均按字符串传入。话题回复使用回复本身的消息 ID。
+
+| REST | MCP | 作用 |
+| --- | --- | --- |
+| `GET /api/reaction-types` | `fms_list_reaction_types` | 从飞书表情面板读取 `types`，例如 `SOB`（流泪）、`THUMBSUP`（赞）、`Get`。保留大小写。 |
+| `GET /api/messages/:messageId/reactions` | `fms_list_reactions` | 查询消息的表情、人数、回应者和自己是否回应。默认在线回读，离线或旧桥接时返回本地快照。 |
+| `POST /api/messages/:messageId/reactions` | `fms_create_reaction` | 请求体为 `{"type":"SOB"}`，以飞书当前登录账号添加该表情。 |
+| `DELETE /api/messages/:messageId/reactions/:type` | `fms_delete_reaction` | 撤销当前账号的指定表情，例如路径末尾为 `/reactions/SOB`。保留其他人的回应。 |
+
+两项查询可使用只读令牌。消息查询可用 `?refresh=1` 强制在线回读，或用 `?refresh=0` 仅读本地。MCP 对应参数为布尔值 `refresh`。消息查询和写入响应包含以下字段。
+
+- `source` 为 `live` 或 `cache`。`observedAt` 是回读或变更推送的毫秒时间戳，只有历史消息快照时为 `null`。
+- `reactions` 按表情类型分组，每组有 `type`、`chatterCount`、`chatterIds` 和 `reactedByMe`。`chatters` 提供已知的 `chatterId` 和显示名 `name`。若名单不完整且无法确认当前账号是否在其中，`reactedByMe` 为 `null`。
+- 消息列表、详情和上下文也带有缓存的 `reactions`。MCP 历史记录只给出类型和人数。飞书可能不推送本人操作或未打开会话的变化，依赖最新状态时使用强制在线查询。
+
+添加和撤销需要 `scope=write`，与发卡片、邀请机器人共享每令牌每分钟 10 次的写入限制。MCP 写入参数为 `messageId` 与 `type`。已达到目标状态时 `changed=false`，不会重复提交。实际提交后回读确认，成功时 `changed=true`。同一消息有写入进行中时返回 409，消息已撤回时返回 410。若收到 `unconfirmed=true`，先强制在线查询，再决定是否需要操作。
 
 ### 头像和历史附件
 
@@ -98,6 +117,7 @@ FMS 在 `http://127.0.0.1:19533/mcp` 提供标准 Streamable HTTP MCP 端点（J
 - `fms_search_messages`（最多 30 条）
 - `fms_get_chat_messages`（最多 40 条）
 - `fms_get_message_context`（前后各最多 8 条）
+- `fms_list_reaction_types`、`fms_list_reactions`、`fms_create_reaction`、`fms_delete_reaction`（参数和权限见[消息表情回应](#消息表情回应)）
 - `fms_get_attachment`（按 `messageId` 和 `index` 打开附件，默认索引 0。图片和表情最多 8 MiB，视频返回 JPEG 帧，可传 `count`、`maxEdge` 或用 `variant=cover` 取封面。图片可传 `variant=preview`。图像以独立的 MCP image 内容块返回。UTF-8 文本文件限 2 MiB，按 `nextOffset` 传入 `offset` 续读。其他文件和语音只显示元数据。）
 - `fms_backfill_chat`（通过本机在线飞书向前补拉指定群历史，单次最多 60 条）
 - `fms_list_bots`（列出当前用户可见的应用机器人及 `botId`）

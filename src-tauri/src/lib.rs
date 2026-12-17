@@ -213,17 +213,17 @@ fn get_or_init_service_config(
 }
 
 #[tauri::command]
-fn start_mod_service(
+async fn start_mod_service(
     app: AppHandle,
     request: StartServiceRequest,
 ) -> Result<ServiceStatusDto, String> {
     let dir = app_data_dir(&app)?;
-    make_tauri_result(service_manager::start_service(&app, &dir, request))
+    blocking(move || service_manager::start_service(&app, &dir, request)).await
 }
 
 #[tauri::command]
-fn stop_mod_service(app: AppHandle, mod_id: String) -> Result<(), String> {
-    make_tauri_result(service_manager::stop_service(Some(&app), &mod_id))
+async fn stop_mod_service(app: AppHandle, mod_id: String) -> Result<(), String> {
+    blocking(move || service_manager::stop_service(Some(&app), &mod_id)).await
 }
 
 #[tauri::command]

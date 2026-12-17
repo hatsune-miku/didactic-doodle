@@ -4,7 +4,8 @@
 
 ## 环境要求
 
-- Node.js >= 22.5（内置 `node:sqlite`，零外部 npm 依赖）
+- 推荐 Node.js 24。使用 22.x 时至少需要 22.16.0。服务启动前会在内存中检查 `node:sqlite`、FTS5 和 trigram 支持。无需额外安装 npm 包。
+- Apple Silicon 的安装和排查步骤见 [macOS 说明](../../docs/MACOS.md#apple-silicon-上的-fms)。`/health` 的 `runtime` 会显示操作系统、Node 架构与版本，以及 `ffmpeg`、`ffprobe` 的可用性。
 - 视频抽帧需要 WAL 服务进程能从 PATH 调用 `ffmpeg` 和 `ffprobe`。缺少它们时仍可读原视频和封面。
 
 ## 在 WAL 中使用
@@ -21,7 +22,7 @@
 
 同一群的定期检查至少间隔 2 分钟。群数量、客户端在线状态和任务负载都会影响实际间隔。补查或重复推送不会覆盖已有消息的入库时间。
 
-升级时在 WAL 同步 FMS 源文件，重启本地服务，重新应用 Mod 并启动飞书。通过 `/health` 确认 `version` 和 `bridgeVersion` 均为 `0.11.0` 且 `bridgeOnline` 为 `true`。更早的消息可用单群历史回填。
+升级时在 WAL 同步 FMS 源文件，重启本地服务，重新应用 Mod 并启动飞书。通过 `/health` 确认 `version` 和 `bridgeVersion` 均为 `0.11.1` 且 `bridgeOnline` 为 `true`。睡眠唤醒或网络恢复后，桥接会检查超时的取任务请求并重新获取水位，不会重发已经开始执行的写操作。更早的消息可用单群历史回填。
 
 ## 检查订阅
 

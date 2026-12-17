@@ -2,13 +2,21 @@ import { execFile, spawnSync } from 'node:child_process'
 import { promisify } from 'node:util'
 
 const run = promisify(execFile)
-let available
+let tools
+
+export function mediaTools() {
+  tools ??= Object.freeze(Object.fromEntries(
+    ['ffprobe', 'ffmpeg'].map((cmd) => [
+      cmd,
+      spawnSync(cmd, ['-version'], { windowsHide: true, stdio: 'ignore', timeout: 3000 }).status === 0,
+    ])
+  ))
+  return tools
+}
 
 export function supportsFrames() {
-  available ??= ['ffprobe', 'ffmpeg'].every(
-    (cmd) => spawnSync(cmd, ['-version'], { windowsHide: true, stdio: 'ignore', timeout: 3000 }).status === 0
-  )
-  return available
+  const { ffprobe, ffmpeg } = mediaTools()
+  return ffprobe && ffmpeg
 }
 
 // 只接受缓存中的常用视频容器，不允许播放列表、网络输入或调用 shell。

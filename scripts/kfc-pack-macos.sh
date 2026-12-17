@@ -41,6 +41,18 @@ wal_stage=$(mktemp -d)
 trap '/bin/rm -rf "$wal_stage"' EXIT
 /usr/bin/ditto "$wal_bundle" "$wal_stage/wal-assistant-lark.app"
 /bin/cp "$wal_root/scripts/kfc-launch-macos.sh" "$wal_stage/launch.command"
+/bin/chmod 755 "$wal_stage/launch.command"
+if [ "$wal_platform" = macos-arm64 ]; then
+  /usr/bin/lipo -verify_arch arm64 "$wal_bundle/Contents/MacOS/wal-assistant-lark"
+  /usr/bin/codesign --verify --deep --strict "$wal_stage/wal-assistant-lark.app"
+  # Optional Mod, outside the signed bundle. Never copy databases, settings,
+  # cached attachments or arbitrary local files from a developer checkout.
+  wal_mod=mods/feishu-message-server
+  mkdir -p "$wal_stage/$wal_mod"
+  for file in README.md wal-mod-fms.yaml ui.html cli.mjs db.mjs frames.mjs mcp.mjs media-cache.mjs media.mjs parser.mjs reactions.mjs regex-index.mjs server.mjs; do
+    /bin/cp "$wal_root/$wal_mod/$file" "$wal_stage/$wal_mod/$file"
+  done
+fi
 mkdir -p "$wal_root/dist-kfc"
 wal_zip="$wal_root/dist-kfc/wal-assistant-lark_${wal_version}_${wal_platform}.zip"
 /usr/bin/ditto -c -k --norsrc "$wal_stage" "$wal_zip"

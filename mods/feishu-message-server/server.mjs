@@ -6,6 +6,7 @@ import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
 
 import { FmsDatabase } from './db.mjs'
+import { mediaTools, supportsFrames } from './frames.mjs'
 import { handleMcpRequest } from './mcp.mjs'
 import { createMedia } from './media.mjs'
 import { buildPostRichText, extractMessageImages, parseIngestPayload } from './parser.mjs'
@@ -27,7 +28,7 @@ const BRIDGE_POLL_MAX_WAIT_MS = 25 * 1000
 const BRIDGE_ONLINE_WINDOW_MS = 15 * 1000
 const IMAGE_FETCH_TIMEOUT_MS = 30 * 1000
 const MAX_IMAGE_CACHE_FILES = 200
-const SERVER_VERSION = '0.11.0'
+const SERVER_VERSION = '0.11.1'
 const SUBSCRIPTION_STALE_MS = 60000
 const SUBSCRIPTION_EVENTS = {
   5065: 'PUSH_MESSAGES_V2',
@@ -1003,6 +1004,7 @@ export function createFmsServer({
         service: 'feishu-message-server',
         version: SERVER_VERSION,
         uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+        runtime: { platform: process.platform, arch: process.arch, node: process.versions.node, ...mediaTools() },
         bridgeOnline: isBridgeOnline(),
         bridgeVersion,
         bridgeCapabilities: bridgeCapabilities || [],
@@ -1745,6 +1747,10 @@ if (isMain) {
   const adminToken = process.env.FMS_ADMIN_TOKEN || ingestToken
 
   const instance = createFmsServer({ port, dataDir, ingestToken, adminToken })
+  if (!supportsFrames()) {
+    const missing = Object.keys(mediaTools()).filter((tool) => !mediaTools()[tool])
+    console.warn(`[FMS] 无法调用 ${missing.join('、')}，视频抽帧不可用。安装 FFmpeg 后重启服务即可。仍可读取原视频和封面。`)
+  }
   instance.start().catch((err) => {
     console.error(`[FMS] failed to start: ${err?.message || err}`)
     process.exit(1)

@@ -129,7 +129,10 @@ fn installed_messenger_archive_round_trip() {
         "webcontent/messenger.asar".into(),
     )
     .unwrap();
-    let inner = file.get_main_script_path("messenger").unwrap();
+    // Verify the exact entry point selected by wal-mod-fms.yaml, not just
+    // the generic theme resolution path.
+    let inner = file.get_main_script_path("runtime~messenger").unwrap();
+    assert_eq!(inner, file.get_main_script_path("messenger").unwrap());
     let patch = file
         .patch_script(&inner, "window.__walMacTest = true;")
         .unwrap();

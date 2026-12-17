@@ -32,6 +32,7 @@ service:
   tokenApi: '/api/tokens'
   mcpPath: '/mcp'
   env:
+    WAL_NODE_REQUIRE_FTS5: '1'
     FMS_PORT: '${port}'
     FMS_INGEST_TOKEN: '${token}'
     FMS_DATA_DIR: '${dataDir}'
@@ -90,7 +91,8 @@ sequenceDiagram
 - **静默窗口**：Windows 上附加 `CREATE_NO_WINDOW (0x08000000)`，不弹出黑框控制台。
 - **双管道日志采集**：为 `stdout` 和 `stderr` 各起一个独立读取线程，写入最多保留 200 行的内存环形缓冲区（`VecDeque`），并实时通过 Tauri 事件 `service-log` 推送给前端 `ServicePanel`。
 - **退出监控**：监控线程每 500ms `try_wait()`，若进程异常退出则记录退出码到 `last_error` 并发射 `service-status-changed` 事件。
-- **整棵进程树清理**：停止服务时不仅 kill 句柄，还在 Windows 上调用 `taskkill /T /F /PID <pid>`、在 macOS/Linux 上调用 `kill -TERM <pid>`，防止脚本派生的孙子进程残留占用端口。
+- macOS 启动服务时仅补充子进程 PATH，尊重 Mod 的显式 PATH。声明 `WAL_NODE_REQUIRE_FTS5: '1'` 且命令为 `node` 时，依次检查候选 Node 的 SQLite 能力。单次探测限时 2 秒，总计 6 秒，不打开用户数据库。
+- Windows 使用 `taskkill /T /F /PID <pid>`。macOS 将每个服务放进独立进程组，停止时发送 TERM，最多等待 800 毫秒再清理残留进程。用户确认腾退端口的操作仅针对对应 PID，不会终止该进程所在的整个进程组。
 
 ### 3.2 系统托盘与常驻策略
 

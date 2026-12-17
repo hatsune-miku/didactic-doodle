@@ -1,6 +1,6 @@
 [package]
 name = "wal-assistant-lark"
-version = "1.3.9"
+version = "1.3.10"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -33,6 +33,7 @@ tempfile = "3"
 asar = "0.3.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 plist = "1"
 
 [target.'cfg(target_os = "windows")'.dependencies]

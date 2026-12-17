@@ -1,0 +1,53 @@
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { createInterface } from 'node:readline'
+import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+import yaml from 'js-yaml'
+
+const modDir = process.env.WAL_FMS_PACKAGE || fileURLToPath(new URL('../mods/feishu-message-server/', import.meta.url))
+
+test('starts the packaged FMS with no media tools, no login and a fresh data directory', async (t) => {
+  const mod = yaml.load(await readFile(path.join(modDir, 'wal-mod-fms.yaml'), 'utf8'))
+  const bridge = mod.asarPatches['webcontent/messenger.asar'][0]
+  assert.equal(bridge.subject, 'runtime~messenger')
+  assert.equal(mod.service.env.WAL_NODE_REQUIRE_FTS5, '1')
+  const dir = await mkdtemp(path.join(tmpdir(), 'WAL FMS '))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const child = spawn(process.execPath, mod.service.args, {
+    cwd: modDir,
+    windowsHide: true,
+    env: { PATH: dir, FMS_PORT: '0', FMS_DATA_DIR: dir, FMS_INGEST_TOKEN: 'test-only' },
+    stdio: ['ignore', 'pipe', 'inherit'],
+    timeout: 15000,
+    killSignal: 'SIGKILL',
+  })
+  const closed = once(child, 'close')
+  try {
+    const lines = createInterface({ input: child.stdout })
+    let url
+    for await (const line of lines) {
+      url = line.match(/listening on (http:\/\/127\.0\.0\.1:\d+)/)?.[1]
+      if (url) break
+    }
+    assert.ok(url, 'FMS failed to start from the packaged directory')
+    const health = await (await fetch(url + '/health')).json()
+    assert.equal(health.ok, true)
+    assert.equal(health.version, bridge.customScript.match(/const BRIDGE_VERSION = '([^']+)'/)?.[1])
+    assert.equal(health.bridgeOnline, false)
+    assert.equal(health.runtime.arch, process.arch)
+    assert.equal(health.runtime.ffmpeg, false)
+    assert.equal(health.runtime.ffprobe, false)
+    assert.ok(health.features.includes('attachments'))
+    assert.ok(!health.features.includes('attachment_frames'))
+    assert.equal((await fetch(url + '/')).status, 200)
+  } finally {
+    child.kill('SIGTERM')
+    await closed
+  }
+})

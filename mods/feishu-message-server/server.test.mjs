@@ -59,6 +59,10 @@ describe('Feishu Message Server (FMS)', () => {
     const data = await res.json()
     assert.equal(data.ok, true)
     assert.equal(data.service, 'feishu-message-server')
+    assert.equal(data.runtime.platform, process.platform)
+    assert.equal(data.runtime.arch, process.arch)
+    assert.equal(data.runtime.node, process.versions.node)
+    assert.equal(data.features.includes('attachment_frames'), data.runtime.ffmpeg && data.runtime.ffprobe)
     assert.equal(data.stats.messages, 0)
   })
 
@@ -1926,6 +1930,50 @@ describe('Feishu Message Server (FMS)', () => {
     } finally {
       for (const id of activeTimers) clearTimeout(id)
     }
+  })
+
+  it('reconnects a stalled poll after wake without duplicating push listeners', async () => {
+    let now = Date.now()
+    let registrations = 0
+    const polls = []
+    const reports = []
+    const listeners = {}
+    vm.runInNewContext(readBridgeScript(), {
+      window: { addEventListener: (name, callback) => (listeners[name] = callback) },
+      AbortController,
+      Date: { now: () => now },
+      console,
+      setInterval: () => {},
+      LarkAPI: { transport: { onSdkPush: () => { registrations++ } } },
+      fetch: async (url, { signal }) => {
+        if (url.includes('/bridge/tasks')) {
+          polls.push({ url, signal })
+          if (polls.length === 1) {
+            return { ok: true, json: async () => ({ wait: 20000, chatWatermarks: {} }) }
+          }
+        } else {
+          assert.ok(url.endsWith('/bridge/subscriptions'))
+          reports.push(signal)
+        }
+        return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)))
+      },
+    })
+    await nextTurn()
+    const original = registrations
+    assert.ok(original > 0)
+    assert.equal(polls.length, 2)
+    assert.doesNotMatch(polls[1].url, /includeWatermarks/)
+    now += 21000
+    listeners.focus()
+    assert.equal(polls[1].signal.aborted, false)
+    now += 60000
+    listeners.online()
+    await nextTurn()
+    assert.equal(reports[0].aborted, true)
+    assert.equal(polls[1].signal.aborted, true)
+    assert.equal(polls.length, 3)
+    assert.match(polls[2].url, /includeWatermarks=1/)
+    assert.equal(registrations, original)
   })
 
   it('reports individual listener failures, retries only failed subscriptions and retires stale callbacks', async (t) => {

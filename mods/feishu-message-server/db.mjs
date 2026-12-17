@@ -1,7 +1,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import { createRequire } from 'node:module'
 import zlib from 'node:zlib'
 
 import {
@@ -13,6 +13,29 @@ import {
   normalizeMsgType,
 } from './parser.mjs'
 import { normalizeReactions } from './reactions.mjs'
+
+// Check the actual build before FmsDatabase can create files or migrate data.
+function loadDatabaseSync() {
+  const [major, minor] = process.versions.node.split('.').map(Number)
+  const hint = '请使用带 SQLite FTS5 的 Node.js 24 或 22.16 以上的 22.x 版本'
+  if (major < 22 || (major === 22 && minor < 16)) {
+    throw new Error(`当前 Node.js ${process.version} 版本过低，${hint}`)
+  }
+  try {
+    const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite')
+    const probe = new DatabaseSync(':memory:')
+    try {
+      probe.exec("CREATE VIRTUAL TABLE probe USING fts5(body, tokenize='trigram')")
+    } finally {
+      probe.close()
+    }
+    return DatabaseSync
+  } catch (err) {
+    throw new Error(`Node.js ${process.version} 无法使用 SQLite 全文检索，${hint}。原因是 ${err.message}`)
+  }
+}
+
+const DatabaseSync = loadDatabaseSync()
 import { buildFtsSubstringQuery, compileSearchRegex } from './regex-index.mjs'
 
 const DEFAULT_EXCLUDED_CHAT_NAMES = ['工单-TASK通知', '机器人测试', '邮箱助手']

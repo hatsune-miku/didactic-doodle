@@ -4722,9 +4722,10 @@ dependencies = [
 
 [[package]]
 name = "wal-assistant-lark"
-version = "1.3.9"
+version = "1.3.10"
 dependencies = [
  "asar",
+ "libc",
  "plist",
  "serde",
  "serde_json",

@@ -10,6 +10,17 @@ mod windows;
 pub fn is_running(app: &Path) -> WalResult<bool> {
     #[cfg(target_os = "windows")]
     {
+        // The session tests create an isolated installation per UUID. Check
+        // its own executable name, never the user's unrelated desktop client.
+        #[cfg(test)]
+        if let Some(name) = app.file_name().and_then(|s| s.to_str()) {
+            if name
+                .strip_prefix("wal-patch-test-")
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+            {
+                return windows::is_process_running(&format!("{name}.exe"));
+            }
+        }
         let _ = app;
         windows::is_process_running("Feishu.exe")
     }

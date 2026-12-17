@@ -14,7 +14,7 @@
 
 ### 1.1 运行时选型：`node:sqlite` + WAL 模式
 
-FMS 直接使用 Node.js 22.5+ 内置的 `node:sqlite`（`DatabaseSync`），零原生插件编译、零 `node_modules` 依赖，便于随 Mod 目录直接分发。
+FMS 使用 Node.js 内置的 `node:sqlite`（`DatabaseSync`），无需编译原生插件或安装 `node_modules`。推荐 Node.js 24，22.x 至少需要 22.16.0。打开真实数据库前，先在内存库创建 FTS5 trigram 虚拟表以确认当前构建支持全文检索。
 
 数据库采用**冷热分离双 SQLite** 存放在 `<WAL_SERVICE_DATA_DIR>/`（`fms.db` 热库 + `fms_raw.db` 冷库），开启：
 

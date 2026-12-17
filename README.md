@@ -99,12 +99,10 @@ npm run kfc:publish -- --version <版本号>
 macOS 使用：
 
 ```sh
-yarn kfc:pack:macos --version 0.1.8
-# 可选：--target aarch64-apple-darwin 或 --target x86_64-apple-darwin
-yarn kfc:publish --version 0.1.8
+yarn kfc:pack:macos --version 1.3.10 --target aarch64-apple-darwin
 ```
 
-Mac ZIP 包包含完整 `.app` 和 `launch.command`。启动脚本会恢复 KFC 解压时丢失的执行权限，并透传启动参数。版本号必须与 `src-tauri/tauri.conf.json` 一致。仅打包不发布时只执行第一条命令。
+Mac ZIP 包包含完整 `.app` 和 `launch.command`。启动脚本会恢复 KFC 解压时丢失的执行权限，并透传启动参数。版本号必须与 `src-tauri/tauri.conf.json` 一致。Apple Silicon 包另附可选的 `mods/feishu-message-server` 目录，[导入与检查步骤](docs/MACOS.md#apple-silicon-上的-fms)见 macOS 说明。打包不会发布到 KFC Hub。
 
 ## 单独运行 Mod 编辑器
 
@@ -133,6 +131,8 @@ yarn online
 脚本先构建，再上传带哈希名的资源，最后替换 `index.html`，避免访问者拿到引用缺失资源的页面。旧资源会保留，已缓存的旧页面仍能打开。
 
 ## 发布流程
+
+推送到 `main` 时，[Apple Silicon 工作流](.github/workflows/apple-silicon.yml) 在 ARM64 Mac 上测试 WAL、编辑器和 FMS，校验应用签名并从解压目录启动临时 FMS。通过后可从对应的 Actions 运行记录下载 `wal-macos-arm64`。它只生成测试包，不创建 Release，不上传到 KFC Hub。
 
 `.github/workflows/main.yml` 会在推送到 `release` 分支时运行测试，构建 Windows x64、macOS Apple Silicon 和 Intel 版本，并创建 GitHub 草稿 Release。该流程通过 `tauri-apps/tauri-action` 上传常规构建产物；macOS KFC ZIP 另存为 workflow artifact。不生成 updater 清单 `latest.json`，也不需要 updater 签名 Secret。
 

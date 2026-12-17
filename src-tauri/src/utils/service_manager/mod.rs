@@ -17,6 +17,9 @@ use crate::{
     info,
 };
 
+#[cfg(target_os = "macos")]
+mod macos;
+
 const MAX_LOG_LINES: usize = 200;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,6 +102,9 @@ struct ManagedService {
 
 static SERVICES: LazyLock<Mutex<HashMap<String, ManagedService>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+// A dependency probe or graceful shutdown can outlive another UI request.
+// Serialize lifecycle changes without blocking status/log readers.
+static LIFECYCLE: Mutex<()> = Mutex::new(());
 
 fn sanitize_id(id: &str) -> String {
     let cleaned: String = id
@@ -225,7 +231,7 @@ fn terminate_pid_tree(pid: u32) {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = Command::new("kill")
+        let _ = Command::new("/bin/kill")
             .args(["-TERM", &pid.to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -235,7 +241,7 @@ fn terminate_pid_tree(pid: u32) {
 
 #[cfg(not(target_os = "windows"))]
 fn force_kill_pid(pid: u32) {
-    let _ = Command::new("kill")
+    let _ = Command::new("/bin/kill")
         .args(["-KILL", &pid.to_string()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -318,13 +324,13 @@ fn find_listening_pids(port: u16) -> Vec<u32> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        if let Ok(out) = Command::new("lsof")
-            .args([
-                "-nP",
-                &format!("-iTCP:{}", port),
-                "-sTCP:LISTEN",
-                "-Fp",
-            ])
+        let lsof = if cfg!(target_os = "macos") {
+            "/usr/sbin/lsof"
+        } else {
+            "lsof"
+        };
+        if let Ok(out) = Command::new(lsof)
+            .args(["-nP", &format!("-iTCP:{}", port), "-sTCP:LISTEN", "-Fp"])
             .output()
         {
             let text = String::from_utf8_lossy(&out.stdout);
@@ -415,8 +421,16 @@ fn describe_processes(pids: &[u32]) -> HashMap<u32, (Option<String>, Option<Stri
         {
             let text = String::from_utf8_lossy(&out.stdout);
             if let Some(first_line) = text.lines().next() {
-                let first_col = first_line.split(',').next().unwrap_or("").trim_matches('"').trim();
-                if !first_col.is_empty() && !first_col.starts_with("INFO:") && !first_col.starts_with("信息:") {
+                let first_col = first_line
+                    .split(',')
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches('"')
+                    .trim();
+                if !first_col.is_empty()
+                    && !first_col.starts_with("INFO:")
+                    && !first_col.starts_with("信息:")
+                {
                     result.insert(pid, (Some(first_col.to_string()), None));
                 }
             }
@@ -430,13 +444,13 @@ fn describe_processes(pids: &[u32]) -> HashMap<u32, (Option<String>, Option<Stri
 fn describe_processes(pids: &[u32]) -> HashMap<u32, (Option<String>, Option<String>)> {
     let mut result = HashMap::new();
     for &pid in pids {
-        let name = Command::new("ps")
+        let name = Command::new("/bin/ps")
             .args(["-p", &pid.to_string(), "-o", "comm="])
             .output()
             .ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .filter(|s| !s.is_empty());
-        let cmdline = Command::new("ps")
+        let cmdline = Command::new("/bin/ps")
             .args(["-p", &pid.to_string(), "-o", "args="])
             .output()
             .ok()
@@ -466,10 +480,10 @@ pub fn check_service_port(
         });
     }
 
-    let managed_pid = SERVICES
-        .lock()
-        .ok()
-        .and_then(|map| map.get(mod_id).and_then(|s| if s.running { s.pid } else { None }));
+    let managed_pid = SERVICES.lock().ok().and_then(|map| {
+        map.get(mod_id)
+            .and_then(|s| if s.running { s.pid } else { None })
+    });
 
     let raw_pids = find_listening_pids(port);
     let external_pids: Vec<u32> = raw_pids
@@ -600,24 +614,29 @@ pub fn list_services() -> Vec<ServiceStatusDto> {
 }
 
 pub fn stop_service(app: Option<&AppHandle>, mod_id: &str) -> WalResult<()> {
+    let _guard = LIFECYCLE.lock().map_err(|_| WalError::LockError)?;
+    stop_inner(app, mod_id)
+}
+
+fn stop_inner(app: Option<&AppHandle>, mod_id: &str) -> WalResult<()> {
     let target = {
         let mut map = SERVICES.lock().map_err(|_| WalError::LockError)?;
         if let Some(entry) = map.get_mut(mod_id) {
             entry.running = false;
-            let pid = entry.pid.take();
-            let child = entry.child.clone();
-            Some((pid, child))
+            entry.pid = None;
+            Some(entry.child.clone())
         } else {
             None
         }
     };
 
-    if let Some((pid, child_arc)) = target {
-        if let Some(pid) = pid {
-            terminate_pid_tree(pid);
-        }
-        if let Ok(mut child_opt) = child_arc.lock() {
-            if let Some(mut child) = child_opt.take() {
+    if let Some(child_arc) = target {
+        if let Some(mut child) = child_arc.lock().map_err(|_| WalError::LockError)?.take() {
+            #[cfg(target_os = "macos")]
+            macos::stop(&mut child);
+            #[cfg(not(target_os = "macos"))]
+            {
+                terminate_pid_tree(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
             }
@@ -631,12 +650,13 @@ pub fn stop_service(app: Option<&AppHandle>, mod_id: &str) -> WalResult<()> {
 }
 
 pub fn stop_all(app: Option<&AppHandle>) {
+    let Ok(_guard) = LIFECYCLE.lock() else { return };
     let ids: Vec<String> = SERVICES
         .lock()
         .map(|map| map.keys().cloned().collect())
         .unwrap_or_default();
     for id in ids {
-        let _ = stop_service(app, &id);
+        let _ = stop_inner(app, &id);
     }
 }
 
@@ -645,7 +665,8 @@ pub fn start_service(
     app_data_dir: &Path,
     req: StartServiceRequest,
 ) -> WalResult<ServiceStatusDto> {
-    let _ = stop_service(Some(app), &req.mod_id);
+    let _guard = LIFECYCLE.lock().map_err(|_| WalError::LockError)?;
+    stop_inner(Some(app), &req.mod_id)?;
 
     let cfg = get_or_init_config(app_data_dir, &req.mod_id, req.port)?;
     let mod_dir = req
@@ -664,42 +685,98 @@ pub fn start_service(
     let args: Vec<String> = req
         .args
         .iter()
-        .map(|a| expand_placeholders(a, &req.mod_id, cfg.port, &cfg.token, &cfg.data_dir, &mod_dir))
+        .map(|a| {
+            expand_placeholders(
+                a,
+                &req.mod_id,
+                cfg.port,
+                &cfg.token,
+                &cfg.data_dir,
+                &mod_dir,
+            )
+        })
         .collect();
     let cwd = req
         .cwd
         .as_deref()
-        .map(|c| expand_placeholders(c, &req.mod_id, cfg.port, &cfg.token, &cfg.data_dir, &mod_dir))
+        .map(|c| {
+            expand_placeholders(
+                c,
+                &req.mod_id,
+                cfg.port,
+                &cfg.token,
+                &cfg.data_dir,
+                &mod_dir,
+            )
+        })
         .unwrap_or_else(|| mod_dir.clone());
 
-    let mut cmd = Command::new(&command);
-    cmd.args(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let spawn = || -> std::io::Result<Child> {
+        if !cwd.is_empty() && !Path::new(&cwd).is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("找不到服务目录 {cwd}，请重新导入完整的 Mod 目录"),
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        let mut cmd = {
+            let path = req.env.get("PATH").map(|v| {
+                expand_placeholders(
+                    v,
+                    &req.mod_id,
+                    cfg.port,
+                    &cfg.token,
+                    &cfg.data_dir,
+                    &mod_dir,
+                )
+            });
+            macos::command(
+                &command,
+                Path::new(if cwd.is_empty() { "." } else { &cwd }),
+                path.as_deref(),
+                req.env
+                    .get("WAL_NODE_REQUIRE_FTS5")
+                    .is_some_and(|v| v == "1"),
+            )?
+        };
+        #[cfg(not(target_os = "macos"))]
+        let mut cmd = Command::new(&command);
+        cmd.args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
-    if !cwd.is_empty() && Path::new(&cwd).exists() {
-        cmd.current_dir(&cwd);
-    }
+        if !cwd.is_empty() {
+            cmd.current_dir(&cwd);
+        }
 
-    cmd.env("WAL_MOD_ID", &req.mod_id)
-        .env("WAL_SERVICE_PORT", cfg.port.to_string())
-        .env("WAL_SERVICE_TOKEN", &cfg.token)
-        .env("WAL_SERVICE_DATA_DIR", &cfg.data_dir)
-        .env("WAL_MOD_DIR", &mod_dir);
+        cmd.env("WAL_MOD_ID", &req.mod_id)
+            .env("WAL_SERVICE_PORT", cfg.port.to_string())
+            .env("WAL_SERVICE_TOKEN", &cfg.token)
+            .env("WAL_SERVICE_DATA_DIR", &cfg.data_dir)
+            .env("WAL_MOD_DIR", &mod_dir);
 
-    for (k, v) in &req.env {
-        let val = expand_placeholders(v, &req.mod_id, cfg.port, &cfg.token, &cfg.data_dir, &mod_dir);
-        cmd.env(k, val);
-    }
+        for (k, v) in &req.env {
+            let val = expand_placeholders(
+                v,
+                &req.mod_id,
+                cfg.port,
+                &cfg.token,
+                &cfg.data_dir,
+                &mod_dir,
+            );
+            cmd.env(k, val);
+        }
 
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
 
-    let mut child = match cmd.spawn() {
+        cmd.spawn()
+    };
+    let mut child = match spawn() {
         Ok(c) => c,
         Err(err) => {
             let msg = format!("启动服务失败 ({}): {}", command, err);
@@ -749,7 +826,10 @@ pub fn start_service(
         map.insert(req.mod_id.clone(), managed);
     }
 
-    info!("已启动 Mod 服务: {} (PID {}, 端口 {})", req.mod_id, pid, cfg.port);
+    info!(
+        "已启动 Mod 服务: {} (PID {}, 端口 {})",
+        req.mod_id, pid, cfg.port
+    );
     let _ = app.emit("service-status-changed", req.mod_id.clone());
 
     if let Some(out) = stdout {
@@ -807,6 +887,8 @@ pub fn start_service(
                 match guard.as_mut() {
                     Some(c) => match c.try_wait() {
                         Ok(Some(status)) => {
+                            #[cfg(target_os = "macos")]
+                            macos::cleanup_descendants(pid);
                             *guard = None;
                             Some(status)
                         }
@@ -897,9 +979,10 @@ pub async fn admin_http_request(
         .unwrap_or(500);
 
     // 若服务端返回 chunked 编码，解码为明文 JSON
-    let is_chunked = head
-        .lines()
-        .any(|l| l.to_ascii_lowercase().contains("transfer-encoding") && l.to_ascii_lowercase().contains("chunked"));
+    let is_chunked = head.lines().any(|l| {
+        l.to_ascii_lowercase().contains("transfer-encoding")
+            && l.to_ascii_lowercase().contains("chunked")
+    });
     let decoded_body = if is_chunked {
         decode_chunked(body_part)
     } else {
@@ -945,7 +1028,10 @@ mod tests {
   TCP    127.0.0.1:195330       0.0.0.0:0              LISTENING       77777\r\n\
   TCP    [::1]:19533            [::]:0                 LISTENING       23456\r\n";
 
-        assert_eq!(parse_netstat_listening_pids(sample, 19533), vec![12345, 23456]);
+        assert_eq!(
+            parse_netstat_listening_pids(sample, 19533),
+            vec![12345, 23456]
+        );
         assert!(parse_netstat_listening_pids(sample, 19534).is_empty());
     }
 

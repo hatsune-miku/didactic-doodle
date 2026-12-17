@@ -13,6 +13,7 @@ service:
   mcpPath: '/mcp'
   description: 本地消息采集、SQLite 持久化与 MCP 服务
   env:
+    WAL_NODE_REQUIRE_FTS5: '1'
     FMS_PORT: '${port}'
     FMS_INGEST_TOKEN: '${token}'
     FMS_DATA_DIR: '${dataDir}'
@@ -31,7 +32,7 @@ asarPatches:
           const TOKEN = '{{WAL_SERVICE_TOKEN}}'
           const BASE_URL = `http://127.0.0.1:${PORT}`
           const ENDPOINT = `${BASE_URL}/ingest`
-          const BRIDGE_VERSION = '0.11.0'
+          const BRIDGE_VERSION = '0.11.1'
           // 取任务的请求让 FMS 最多挂起这么久（长轮询）：有任务立即返回，返回后马上发下一次。
           // 飞书窗口在后台时计时器会被限流到每分钟一次，网络请求的回调不会，所以取任务和在线状态都不受影响
           const BRIDGE_POLL_WAIT_MS = 20000
@@ -1713,19 +1714,28 @@ asarPatches:
           }
 
           let bridgeBusy = false
+          let pendingPoll = null
+          let lastCheckAt = Date.now()
           // 返回 FMS 是否支持长轮询、取到了几个任务、这次是否拿到了水位；请求失败时返回 null
           const pollBridgeTasks = async () => {
             if (bridgeBusy) return null
             bridgeBusy = true
+            pendingPoll = {
+              startedAt: Date.now(),
+              controller: typeof AbortController === 'function' ? new AbortController() : null,
+            }
             try {
               const needWatermarks = Date.now() - lastWatermarksFetchedAt > 5 * 60 * 1000
               const pollUrl = `${BASE_URL}/bridge/tasks?bridgeVersion=${encodeURIComponent(BRIDGE_VERSION)}&capabilities=${encodeURIComponent(BRIDGE_CAPABILITIES.join(','))}&wait=${BRIDGE_POLL_WAIT_MS}${needWatermarks ? '&includeWatermarks=1' : ''}`
               const res = await fetch(pollUrl, {
                 method: 'GET',
+                signal: pendingPoll.controller?.signal,
                 headers: { 'X-FMS-Ingest-Token': TOKEN },
               })
               if (!res.ok) return null
-              const data = await res.json().catch(() => ({}))
+              const data = await res.json()
+              // 只对取任务的请求设超时。已交付的写操作不能因休眠而中止或重发。
+              pendingPoll = null
               let seeded = false
               if (data?.chatWatermarks && typeof data.chatWatermarks === 'object') {
                 seedChatWatermarks(data.chatWatermarks)
@@ -1771,9 +1781,11 @@ asarPatches:
               }
               return { held: Number(data?.wait) > 0, tasks: list.length, seeded }
             } catch {
+              if (pendingPoll?.controller?.signal.aborted) return { reconnect: true }
               // 本地服务未启动时静默跳过
               return null
             } finally {
+              pendingPoll = null
               bridgeBusy = false
             }
           }
@@ -1789,6 +1801,7 @@ asarPatches:
                 continue
               }
               const outcome = await pollBridgeTasks()
+              if (outcome?.reconnect) continue
               const quick = Date.now() - startedAt < 1000
               if (outcome?.held && (outcome.tasks > 0 || outcome.seeded || !quick)) continue
               await sleep(outcome ? 1500 : 3000)
@@ -1870,6 +1883,7 @@ asarPatches:
           let sdkReady = false
           let lastReportAt = 0
           let reportPending = false
+          let reportController = null
           let subscriptionsChanged = true
 
           // 旧 SDK 或已超时的注册即使晚到也不能再分发事件。
@@ -1946,11 +1960,13 @@ asarPatches:
             const now = Date.now()
             if (now - lastReportAt < (subscriptionsChanged ? 5000 : 20000)) return
             reportPending = true
+            reportController = typeof AbortController === 'function' ? new AbortController() : null
             subscriptionsChanged = false
             lastReportAt = now
             try {
               const events = Object.fromEntries(subscriptions.map((sub) => [sub.id, sub.stats]))
               const res = await fetch(`${BASE_URL}/bridge/subscriptions`, {
+                signal: reportController?.signal,
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'X-FMS-Ingest-Token': TOKEN },
                 body: JSON.stringify({ startedAt: BOOT_AT, events }),
@@ -1959,12 +1975,25 @@ asarPatches:
             } catch {
               subscriptionsChanged = true
             } finally {
+              reportController = null
               reportPending = false
             }
           }
 
           // 长轮询和本地定时器共用自检。安静的群也可以有健康订阅，不能按收包间隔反复注册。
           function checkSubscriptions() {
+            const now = Date.now()
+            // Mac 唤醒后旧连接可能一直没有回调。按实际流逝时间检查，
+            // 包括后台计时器暂停的时间，不按群消息是否活跃判断。
+            const staleAfter = BRIDGE_POLL_WAIT_MS + 15000
+            const stalePoll = pendingPoll && now - pendingPoll.startedAt > staleAfter
+            if (now - lastCheckAt > staleAfter || stalePoll) {
+              lastWatermarksFetchedAt = 0
+              subscriptionsChanged = true
+              if (stalePoll) pendingPoll.controller?.abort()
+            }
+            if (reportPending && now - lastReportAt > staleAfter) reportController?.abort()
+            lastCheckAt = now
             const transport = globalThis.LarkAPI?.transport
             const register = transport?.onSdkPush
             const ready = typeof register === 'function'
@@ -1976,7 +2005,6 @@ asarPatches:
             boundTransport = stableTransport
             boundRegister = stableRegister
             sdkReady = ready
-            const now = Date.now()
             for (const sub of subscriptions) {
               const stats = sub.stats
               if (changed) {
@@ -1999,6 +2027,8 @@ asarPatches:
           }
 
           setInterval(checkSubscriptions, 5000)
+          window.addEventListener?.('online', checkSubscriptions)
+          window.addEventListener?.('focus', checkSubscriptions)
           setInterval(flushOffline, 10000)
           setInterval(reportCurrentUser, 300000)
           flushOffline()

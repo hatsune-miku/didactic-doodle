@@ -15,6 +15,16 @@ fn concurrent_instances_cannot_overwrite_backup_records() {
 }
 
 #[test]
+fn finishing_an_operation_unlocks_even_if_a_duplicate_descriptor_survives() {
+    let fixture = Fixture::new();
+    let store = Store::new(fixture.installation.clone(), &fixture.backups);
+    let lock = store.lock().unwrap();
+    let _duplicate = lock.0.try_clone().unwrap();
+    drop(lock);
+    let _next = store.lock().unwrap();
+}
+
+#[test]
 fn recovery_removes_owned_staging_even_when_original_archive_is_unchanged() {
     let fixture = Fixture::new();
     let target = fixture.archive("webcontent/a.asar", b"original");

@@ -43,7 +43,7 @@ trap '/bin/rm -rf "$wal_stage"' EXIT
 /bin/cp "$wal_root/scripts/kfc-launch-macos.sh" "$wal_stage/launch.command"
 /bin/chmod 755 "$wal_stage/launch.command"
 if [ "$wal_platform" = macos-arm64 ]; then
-  /usr/bin/lipo -verify_arch arm64 "$wal_bundle/Contents/MacOS/wal-assistant-lark"
+  /usr/bin/lipo "$wal_bundle/Contents/MacOS/wal-assistant-lark" -verify_arch arm64
   /usr/bin/codesign --verify --deep --strict "$wal_stage/wal-assistant-lark.app"
   # Optional Mod, outside the signed bundle. Never copy databases, settings,
   # cached attachments or arbitrary local files from a developer checkout.

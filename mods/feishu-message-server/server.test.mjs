@@ -646,14 +646,12 @@ describe('Feishu Message Server (FMS)', () => {
     })
   })
 
-  it('enforces 60 requests per 30 seconds rate limit on external REST & MCP endpoints', async () => {
+  it('shares the default 600 requests per 30 seconds between REST and MCP', async () => {
     const rlInstance = createFmsServer({
       port: 0,
       dbPath: ':memory:',
       ingestToken: 'rl-ingest',
       adminToken: 'rl-admin',
-      rateLimitWindowMs: 30000,
-      rateLimitMax: 60,
     })
     const { host, port } = await rlInstance.start()
     const rlBase = `http://${host}:${port}`
@@ -665,40 +663,63 @@ describe('Feishu Message Server (FMS)', () => {
       })
       const { token } = await tokRes.json()
 
-      // 60 requests succeed (mix of REST and MCP)
-      for (let i = 0; i < 59; i++) {
+      for (let i = 0; i < 599; i++) {
         const r = await fetch(`${rlBase}/api/stats`, {
           headers: { Authorization: `Bearer ${token}` },
         })
         assert.equal(r.status, 200)
-        assert.equal(r.headers.get('x-ratelimit-limit'), '60')
+        assert.equal(r.headers.get('x-ratelimit-limit'), '600')
+        await r.arrayBuffer()
       }
-      const r60 = await fetch(`${rlBase}/mcp`, {
+      const lastAllowed = await fetch(`${rlBase}/mcp`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
       })
-      assert.equal(r60.status, 200)
-      assert.equal(r60.headers.get('x-ratelimit-remaining'), '0')
+      assert.equal(lastAllowed.status, 200)
+      assert.equal(lastAllowed.headers.get('x-ratelimit-remaining'), '0')
 
-      // 61st request rejected with 429 on both REST and MCP
-      const r61Rest = await fetch(`${rlBase}/api/stats`, {
+      const blockedRest = await fetch(`${rlBase}/api/stats`, {
         headers: { Authorization: `Bearer ${token}` },
       })
-      assert.equal(r61Rest.status, 429)
-      assert.ok(Number(r61Rest.headers.get('retry-after')) >= 1)
+      assert.equal(blockedRest.status, 429)
+      assert.ok(Number(blockedRest.headers.get('retry-after')) >= 1)
+      assert.match((await blockedRest.json()).error, /600 requests per 30 seconds/)
 
-      const r61Mcp = await fetch(`${rlBase}/mcp`, {
+      const blockedMcp = await fetch(`${rlBase}/mcp`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' }),
       })
-      assert.equal(r61Mcp.status, 429)
-      const mcpErr = await r61Mcp.json()
+      assert.equal(blockedMcp.status, 429)
+      const mcpErr = await blockedMcp.json()
       assert.equal(mcpErr.error.code, -32029)
     } finally {
       await rlInstance.stop()
     }
+  })
+
+  it('allows 100 write attempts per minute by default without blocking subsequent reads', async (t) => {
+    const fms = createFmsServer({ port: 0, dbPath: ':memory:' })
+    const { port } = await fms.start()
+    t.after(() => fms.stop())
+    const base = 'http://127.0.0.1:' + port
+    const { token } = fms.db.createAccessToken('writer', 'write')
+    const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }
+    const invite = () => fetch(base + '/api/chats/71001/bots', { method: 'POST', headers, body: '{"botId":"123"}' })
+    // No bridge is attached. Permitted attempts reach the offline check, never a real client.
+    for (let i = 0; i < 100; i++) {
+      const res = await invite()
+      assert.equal(res.status, 503)
+      await res.arrayBuffer()
+    }
+    const blocked = await invite()
+    assert.equal(blocked.status, 429)
+    assert.ok(Number(blocked.headers.get('retry-after')) >= 1)
+    assert.match((await blocked.json()).error, /100 write actions per 60 seconds/)
+    const read = await fetch(base + '/api/stats', { headers })
+    assert.equal(read.status, 200)
+    assert.equal(read.headers.get('x-ratelimit-remaining'), '498')
   })
 
   it('parses Card Schema 2.0 newBody & summary fallback instead of downgrade placeholder', async () => {

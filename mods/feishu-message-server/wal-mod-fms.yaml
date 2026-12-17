@@ -32,7 +32,7 @@ asarPatches:
           const TOKEN = '{{WAL_SERVICE_TOKEN}}'
           const BASE_URL = `http://127.0.0.1:${PORT}`
           const ENDPOINT = `${BASE_URL}/ingest`
-          const BRIDGE_VERSION = '0.11.1'
+          const BRIDGE_VERSION = '0.11.2'
           // 取任务的请求让 FMS 最多挂起这么久（长轮询）：有任务立即返回，返回后马上发下一次。
           // 飞书窗口在后台时计时器会被限流到每分钟一次，网络请求的回调不会，所以取任务和在线状态都不受影响
           const BRIDGE_POLL_WAIT_MS = 20000

@@ -17,9 +17,9 @@ const UI_HTML_PATH = path.join(MODULE_DIR, 'ui.html')
 const MAX_BODY_BYTES = 16 * 1024 * 1024
 const MAX_CARD_JSON_BYTES = 256 * 1024
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 30 * 1000
-const DEFAULT_RATE_LIMIT_MAX = 60
+const DEFAULT_RATE_LIMIT_MAX = 600
 const DEFAULT_WRITE_RATE_LIMIT_WINDOW_MS = 60 * 1000
-const DEFAULT_WRITE_RATE_LIMIT_MAX = 10
+const DEFAULT_WRITE_RATE_LIMIT_MAX = 100
 const SYNC_TASK_STALE_MS = 60 * 1000
 const BRIDGE_ACTION_TIMEOUT_MS = 15 * 1000
 // 飞书侧取任务的请求最多挂起这么久：期间有任务立即返回，没有则到时返回空列表
@@ -28,7 +28,7 @@ const BRIDGE_POLL_MAX_WAIT_MS = 25 * 1000
 const BRIDGE_ONLINE_WINDOW_MS = 15 * 1000
 const IMAGE_FETCH_TIMEOUT_MS = 30 * 1000
 const MAX_IMAGE_CACHE_FILES = 200
-const SERVER_VERSION = '0.11.1'
+const SERVER_VERSION = '0.11.2'
 const SUBSCRIPTION_STALE_MS = 60000
 const SUBSCRIPTION_EVENTS = {
   5065: 'PUSH_MESSAGES_V2',
@@ -1275,7 +1275,7 @@ export function createFmsServer({
       return
     }
 
-    // 5. 对外查询 REST API & MCP 端点（统一频率限制 30 秒 60 次 + 强制校验 Access Token）
+    // 5. 对外 REST API 与 MCP 共享请求限额，写操作另计额度。
     const isProtectedRead = pathname === '/mcp' || pathname.startsWith('/api/')
     if (isProtectedRead) {
       const accessToken = extractBearerOrHeaderToken(req)

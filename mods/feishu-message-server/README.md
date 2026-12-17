@@ -22,7 +22,7 @@
 
 同一群的定期检查至少间隔 2 分钟。群数量、客户端在线状态和任务负载都会影响实际间隔。补查或重复推送不会覆盖已有消息的入库时间。
 
-升级时在 WAL 同步 FMS 源文件，重启本地服务，重新应用 Mod 并启动飞书。通过 `/health` 确认 `version` 和 `bridgeVersion` 均为 `0.11.1` 且 `bridgeOnline` 为 `true`。睡眠唤醒或网络恢复后，桥接会检查超时的取任务请求并重新获取水位，不会重发已经开始执行的写操作。更早的消息可用单群历史回填。
+升级时在 WAL 同步 FMS 源文件，重启本地服务，重新应用 Mod 并启动飞书。通过 `/health` 确认 `version` 和 `bridgeVersion` 均为 `0.11.2` 且 `bridgeOnline` 为 `true`。睡眠唤醒或网络恢复后，桥接会检查超时的取任务请求并重新获取水位，不会重发已经开始执行的写操作。更早的消息可用单群历史回填。
 
 ## 检查订阅
 
@@ -32,7 +32,7 @@
 
 ## REST 查询接口
 
-所有对外 `/api/*` 与 `/mcp` 接口均需携带已签发的 Access Token（`Authorization: Bearer <token>` 或 `X-FMS-Token: <token>`），并统一受 **30 秒 60 次**滑动窗口频率限制（超限返回 `429` 与 `Retry-After`）。手动历史回填每次限一个群，任务串行执行。
+所有对外 `/api/*` 与 `/mcp` 接口均需携带已签发的 Access Token（`Authorization: Bearer <token>` 或 `X-FMS-Token: <token>`），同一令牌的 REST 和 MCP 请求共享 **30 秒 600 次**滑动窗口额度（超限返回 `429` 与 `Retry-After`）。手动历史回填每次限一个群，任务串行执行。
 
 - `GET /` 或 `GET /ui`：内置数据检视 WebUI（输入 Access Token 后通过 `/api/*` 浏览数据）
 - `GET /health`：健康检查（含 `bridgeOnline`（飞书侧取任务的请求正挂着，或 15 秒内见过它）、`bridgeVersion`、`bridgeCapabilities`、`bridgeOutdated`、`currentUserId`、`latestSeq`、`defaultCardAppIdConfigured`，不含聊天正文）
@@ -50,8 +50,8 @@
 - `POST /api/sync/chatters`：通过在线飞书客户端补全库内未知发送人的姓名
 - `GET /api/sync/tasks`：查看飞书桥接在线状态与最近同步任务
 - `GET /api/bots?q=&offset=0&count=20`：通过在线飞书客户端列出当前用户可见的应用机器人（`2038 GET_BOTS`，支持关键词 `q` 自动翻页筛选，返回 `botId`、文本 `description` 与关联 `appId`）
-- `POST /api/chats/:chatId/bots`（需 `scope=write` 令牌，写操作独立限流 10 次/60s）：以当前用户身份邀请应用机器人进群（`1107` 检查在群 + `2013 ADD_CHAT_CHATTERS` + `2 MGET_CHATS`，返回 `alreadyInChat`、`newlyAdded`、`verifiedInChat`、`chatterCount`）
-- `POST /api/chats/:chatId/card` 以当前用户身份发卡片，要求 `scope=write`，写操作独立限流 10 次/60s。接受裸 `card`、完整交互卡片信封或快捷 `text`，默认使用 WAL 配置或 Miku 应用 `cli_a7451669221f100d`，可传 `appId` 覆盖。
+- `POST /api/chats/:chatId/bots`（需 `scope=write` 令牌，写操作独立限流 100 次/60s）：以当前用户身份邀请应用机器人进群（`1107` 检查在群 + `2013 ADD_CHAT_CHATTERS` + `2 MGET_CHATS`，返回 `alreadyInChat`、`newlyAdded`、`verifiedInChat`、`chatterCount`）
+- `POST /api/chats/:chatId/card` 以当前用户身份发卡片，要求 `scope=write`，写操作独立限流 100 次/60s。接受裸 `card`、完整交互卡片信封或快捷 `text`，默认使用 WAL 配置或 Miku 应用 `cli_a7451669221f100d`，可传 `appId` 覆盖。
 
 ### 消息表情回应
 
@@ -70,7 +70,7 @@ FMS 0.11.0 起支持对已有消息添加、撤销和查询表情回应。`/heal
 - `reactions` 按表情类型分组，每组有 `type`、`chatterCount`、`chatterIds` 和 `reactedByMe`。`chatters` 提供已知的 `chatterId` 和显示名 `name`。若名单不完整且无法确认当前账号是否在其中，`reactedByMe` 为 `null`。
 - 消息列表、详情和上下文也带有缓存的 `reactions`。MCP 历史记录只给出类型和人数。飞书可能不推送本人操作或未打开会话的变化，依赖最新状态时使用强制在线查询。
 
-添加和撤销需要 `scope=write`，与发卡片、邀请机器人共享每令牌每分钟 10 次的写入限制。MCP 写入参数为 `messageId` 与 `type`。已达到目标状态时 `changed=false`，不会重复提交。实际提交后回读确认，成功时 `changed=true`。同一消息有写入进行中时返回 409，消息已撤回时返回 410。若收到 `unconfirmed=true`，先强制在线查询，再决定是否需要操作。
+添加和撤销需要 `scope=write`，与发卡片、邀请机器人共享每令牌每分钟 100 次的写入限制。MCP 写入参数为 `messageId` 与 `type`。已达到目标状态时 `changed=false`，不会重复提交。实际提交后回读确认，成功时 `changed=true`。同一消息有写入进行中时返回 409，消息已撤回时返回 410。若收到 `unconfirmed=true`，先强制在线查询，再决定是否需要操作。
 
 ### 头像和历史附件
 

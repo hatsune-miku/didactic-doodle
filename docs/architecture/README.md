@@ -30,7 +30,7 @@ flowchart TB
         Ingest["/ingest & /bridge/tasks\n(X-FMS-Ingest-Token + Origin 校验)"]
         Parser["Protobuf-JSON 解析器\n(richText 树 / 卡片 v2 / 合并转发)"]
         DB["node:sqlite WAL 模式\n(chats / chatters / messages / tokens)"]
-        RateLimit["对外统一限流器\n(30s 60次 + Access Token SHA-256)"]
+        RateLimit["对外统一限流器\n(30s 600次 + Access Token SHA-256)"]
         MCP["/mcp\n(精简字段 + 20KB 预算)"]
         REST["/api/* & /ui\n(完整检视 + 手动单群回填)"]
         Ingest --> Parser --> DB
@@ -67,7 +67,7 @@ flowchart TB
 3. [03 — 飞书内部传输层、实时采集与 Protobuf-JSON 解析原理](./03-feishu-sdk-bridge-and-protocol.md)
    - 飞书多 ASAR 隔离、`LarkAPI.transport` 推送与只读 RPC 协议（`PUSH_MESSAGES_V2`、`GET_CHAT_MESSAGES`、`MGET_CHATTERS`）、IndexedDB 离线队列、反向任务桥接、嵌套 `richText` 树与卡片 v2 解析。
 4. [04 — FMS 本地存储、四层安全边界、限流与 MCP 上下文收敛](./04-fms-storage-security-and-mcp.md)
-   - SQLite WAL 并发模型与表结构、网络/Origin/三权分立令牌/频控四层安全设计、30 秒 60 次滑动窗口限流与单群互斥锁、面向个人工作台的 MCP 精简协议与零依赖 WebUI。
+   - SQLite WAL 并发模型与表结构、网络/Origin/三权分立令牌/频控四层安全设计、30 秒 600 次请求与每分钟 100 次写入的滑动窗口限流与单群互斥锁、面向个人工作台的 MCP 精简协议与零依赖 WebUI。
 
 ## 关联参考文档
 

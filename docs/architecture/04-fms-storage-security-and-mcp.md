@@ -67,12 +67,13 @@ PRAGMA synchronous = NORMAL;
 话题卡片复用 `send_card` 写权限、限流及审计。相同幂等键用于其他话题会返回 409。若任务已分发但超时或投递后无法确认，记录 `send_card_unconfirmed`，同键请求重放错误以避免重复投递。飞书回读与推送使用相同的消息入库逻辑，后到的完整记录可补齐空缺的 `thread_id`、`root_id` 和 `parent_id`，保留原来的序号和首次入库时间。
 
 ### 第 4 层：统一频率限制与同步互斥
-- **对外 30 秒 60 次滑动窗口限流**（`createSlidingWindowLimiter`）：
+- **对外 30 秒 600 次滑动窗口限流**（`createSlidingWindowLimiter`）：
   - 覆盖全部对外端点（`/api/*` 与 `/mcp`，含未鉴权请求以防暴力枚举 Token）；
   - 按 `SHA-256(token)` 前缀或来源 IP 独立计数，每次响应附带标准头 `X-RateLimit-Limit`、`X-RateLimit-Remaining`、`X-RateLimit-Reset`；
   - 超限时立即返回 HTTP `429` + `Retry-After`（MCP 端点返回 JSON-RPC 2.0 错误码 `-32029`）。
+- 发卡片、邀请机器人、添加及撤销表情回应还共享每个写令牌 60 秒 100 次的独立额度。达到写入上限时，只要总额度仍有余量，查询仍可继续。
 - **内部通道解耦**：飞书被动推送 `/ingest` 与本地桥接 `/bridge/*` 不计入对外限流，避免外部查询触发限流时丢掉实时到达的飞书消息。
-- **主动回填单飞保护**：结合 [03 号文档](./03-feishu-sdk-bridge-and-protocol.md) 的单群校验与 60 秒单飞锁，确保即使在 60 次/30 秒的对外额度内，也不可能并发触发多路飞书拉取任务。
+- **主动回填单飞保护**：结合 [03 号文档](./03-feishu-sdk-bridge-and-protocol.md) 的单群校验与 60 秒单飞锁，确保即使在 600 次/30 秒的对外额度内，也不可能并发触发多路飞书拉取任务。
 
 ---
 

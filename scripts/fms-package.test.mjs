@@ -44,6 +44,7 @@ test('starts the packaged FMS with no media tools, no login and a fresh data dir
     assert.equal(health.runtime.ffmpeg, false)
     assert.equal(health.runtime.ffprobe, false)
     assert.ok(health.features.includes('attachments'))
+    assert.ok(health.features.includes('events'))
     assert.ok(!health.features.includes('attachment_frames'))
     assert.equal((await fetch(url + '/')).status, 200)
   } finally {

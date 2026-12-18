@@ -49,7 +49,7 @@ if [ "$wal_platform" = macos-arm64 ]; then
   # cached attachments or arbitrary local files from a developer checkout.
   wal_mod=mods/feishu-message-server
   mkdir -p "$wal_stage/$wal_mod"
-  for file in README.md wal-mod-fms.yaml ui.html cli.mjs db.mjs frames.mjs mcp.mjs media-cache.mjs media.mjs parser.mjs reactions.mjs regex-index.mjs server.mjs; do
+  for file in README.md wal-mod-fms.yaml ui.html cli.mjs db.mjs events.mjs frames.mjs mcp.mjs media-cache.mjs media.mjs parser.mjs reactions.mjs regex-index.mjs server.mjs; do
     /bin/cp "$wal_root/$wal_mod/$file" "$wal_stage/$wal_mod/$file"
   done
 fi

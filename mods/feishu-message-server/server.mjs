@@ -6,6 +6,7 @@ import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
 
 import { FmsDatabase } from './db.mjs'
+import { createEventStreams } from './events.mjs'
 import { mediaTools, supportsFrames } from './frames.mjs'
 import { handleMcpRequest } from './mcp.mjs'
 import { createMedia } from './media.mjs'
@@ -28,7 +29,7 @@ const BRIDGE_POLL_MAX_WAIT_MS = 25 * 1000
 const BRIDGE_ONLINE_WINDOW_MS = 15 * 1000
 const IMAGE_FETCH_TIMEOUT_MS = 30 * 1000
 const MAX_IMAGE_CACHE_FILES = 200
-const SERVER_VERSION = '0.11.2'
+const SERVER_VERSION = '0.12.0'
 const SUBSCRIPTION_STALE_MS = 60000
 const SUBSCRIPTION_EVENTS = {
   5065: 'PUSH_MESSAGES_V2',
@@ -285,6 +286,7 @@ export function createFmsServer({
 } = {}) {
   const resolvedDbPath = dbPath || path.join(dataDir, 'fms.db')
   const db = new FmsDatabase(resolvedDbPath)
+  const streams = createEventStreams(db)
   const effectiveIngestToken = ingestToken || crypto.randomBytes(24).toString('hex')
   const effectiveAdminToken = adminToken || effectiveIngestToken
   const startedAt = Date.now()
@@ -544,7 +546,9 @@ export function createFmsServer({
     getBridgeInfo: () => syncController.getBridgeInfo(),
   })
   function features() {
-    return bridgeCapabilities?.includes('reactions') ? [...media.features, 'reactions'] : media.features
+    const supported = [...media.features, 'events']
+    if (bridgeCapabilities?.includes('reactions')) supported.push('reactions')
+    return supported
   }
   const syncController = {
     reactions,
@@ -1275,6 +1279,22 @@ export function createFmsServer({
       return
     }
 
+    // 事件流按令牌限制并发连接，不占用 REST / MCP 的滑动窗口额度。
+    if (req.method === 'GET' && pathname === '/api/events') {
+      if (stopping) return sendJson(res, 503, { error: 'FMS is stopping' })
+      const verified = db.verifyAccessToken(extractBearerOrHeaderToken(req))
+      if (!verified) return sendJson(res, 401, { error: 'Unauthorized: valid Access Token required' })
+      try {
+        const failure = streams.open(req, res, verified.id, url.searchParams.get('sinceSeq'))
+        if (failure) sendJson(res, failure.status, { error: failure.error })
+      } catch (err) {
+        console.warn('[FMS] 无法建立事件流', err.code || err.name)
+        if (res.headersSent) res.destroy()
+        else sendJson(res, 500, { error: '无法建立事件流，请稍后重试' })
+      }
+      return
+    }
+
     // 5. 对外 REST API 与 MCP 共享请求限额，写操作另计额度。
     const isProtectedRead = pathname === '/mcp' || pathname.startsWith('/api/')
     if (isProtectedRead) {
@@ -1728,6 +1748,7 @@ export function createFmsServer({
       return new Promise((resolve) => {
         // 先放掉挂起的取任务请求，否则 close 要等它们到时
         stopping = true
+        streams.stop()
         wakeHeldPolls()
         server.close(() => {
           media.close()

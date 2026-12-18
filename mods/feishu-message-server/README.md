@@ -22,7 +22,7 @@
 
 同一群的定期检查至少间隔 2 分钟。群数量、客户端在线状态和任务负载都会影响实际间隔。补查或重复推送不会覆盖已有消息的入库时间。
 
-升级时在 WAL 同步 FMS 源文件，重启本地服务，重新应用 Mod 并启动飞书。通过 `/health` 确认 `version` 和 `bridgeVersion` 均为 `0.11.2` 且 `bridgeOnline` 为 `true`。睡眠唤醒或网络恢复后，桥接会检查超时的取任务请求并重新获取水位，不会重发已经开始执行的写操作。更早的消息可用单群历史回填。
+完整升级时在 WAL 同步 FMS 源文件，重启本地服务，重新应用 Mod 并启动飞书。通过 `/health` 确认 `version` 和 `bridgeVersion` 均为 `0.12.0` 且 `bridgeOnline` 为 `true`。已有支持表情回应的桥接时，只需更新并重启本地服务即可使用事件流。睡眠唤醒或网络恢复后，桥接会检查超时的取任务请求并重新获取水位，不会重发已经开始执行的写操作。更早的消息可用单群历史回填。
 
 ## 检查订阅
 
@@ -30,9 +30,33 @@
 
 排查话题群时查看 `subscriptions.events["5028"]` 和 `["5069"]`。每项列出注册状态 `status`、尝试和失败次数 `attempts` / `failures`、最近失败类型与时间 `lastFailure` / `lastFailureAt`、下次重试时间 `nextRetryAt`、收到的事件数 `received`、最近收包时间 `lastEventAt` 和回调处理异常数 `handlerErrors`。时间为 Unix 毫秒，计数从本次桥接脚本启动时开始。事件按整类统计，一个事件可以包含多个群或多条消息。注册成功后仍需结合事件计数和消息入库情况判断是否漏收。
 
+## 实时事件流
+
+从 0.12.0 起，`GET /health` 的 `features` 包含 `events`。使用只读或可写 Access Token 建立 SSE 长连接。每个令牌可同时连接 2 条流，第 3 条返回 `429` 并说明原因。事件流独立于 REST 和 MCP 请求额度。连续 15 秒没有事件时服务器发送 `: ping` 注释。
+
+```http
+GET /api/events?sinceSeq=12345 HTTP/1.1
+Accept: text/event-stream
+Authorization: Bearer <token>
+```
+
+省略游标时从连接建立后开始推送。传入 `sinceSeq` 时先补发该游标之后的事件。重连时把最后处理成功的 `id` **原样作为字符串**放入 `Last-Event-ID` 请求头，该值优先于 `sinceSeq`。没有 `id` 的事件不改变游标。无效游标返回 `400`。
+
+| 事件 | 一行 JSON 的 `data` | 续传 |
+| --- | --- | --- |
+| `message` | 与 `GET /api/messages` 默认返回的一条消息相同 | `id` 为消息的 `seq` |
+| `update` | `messageId`、`chatId`、原消息的 `seq`、`isRecalled`、修改后的全文 `textContent` 和毫秒时间戳 `updateTime` | `id` 由修改时最新的消息序号和修订序号组成，例如 `12346.10` |
+| `reactions` | `messageId`、`chatId` 和当前全部 `reactions`，与 `GET /api/messages/:id/reactions?refresh=0` 一致 | 仅实时发送 |
+| `chat` | 已有会话改名或头像变化后，与 `GET /api/chats` 的对应项相同 | 仅实时发送 |
+| `gap` | 无法完整补发的序号范围 `fromSeq` 到 `toSeq`，包含两端 | 在补发前发送 |
+
+新消息与修改合计最多补发最近 1000 条。收到 `gap` 后，可用 `GET /api/messages?sinceSeq=…&untilSeq=…` 从 `fromSeq - 1` 分页补读至 `toSeq`，按 `messageId` 合并最新状态。若错过对更早消息的修改，需要重新读取相关会话。表情和会话资料可在打开会话时重读。
+
+推送遵守噪音群排除规则，在本地入库成功后触发。飞书尚未交给 FMS 的消息要等客户端推送或后台补收后才会出现。
+
 ## REST 查询接口
 
-所有对外 `/api/*` 与 `/mcp` 接口均需携带已签发的 Access Token（`Authorization: Bearer <token>` 或 `X-FMS-Token: <token>`），同一令牌的 REST 和 MCP 请求共享 **30 秒 600 次**滑动窗口额度（超限返回 `429` 与 `Retry-After`）。手动历史回填每次限一个群，任务串行执行。
+所有对外 `/api/*` 与 `/mcp` 接口均需携带已签发的 Access Token（`Authorization: Bearer <token>` 或 `X-FMS-Token: <token>`）。除 `GET /api/events` 外，同一令牌的 REST 和 MCP 请求共享 **30 秒 600 次**滑动窗口额度（超限返回 `429` 与 `Retry-After`）。手动历史回填每次限一个群，任务串行执行。
 
 - `GET /` 或 `GET /ui`：内置数据检视 WebUI（输入 Access Token 后通过 `/api/*` 浏览数据）
 - `GET /health`：健康检查（含 `bridgeOnline`（飞书侧取任务的请求正挂着，或 15 秒内见过它）、`bridgeVersion`、`bridgeCapabilities`、`bridgeOutdated`、`currentUserId`、`latestSeq`、`defaultCardAppIdConfigured`，不含聊天正文）

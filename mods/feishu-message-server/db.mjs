@@ -1,7 +1,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
-import path from 'node:path'
 import { createRequire } from 'node:module'
+import path from 'node:path'
 import zlib from 'node:zlib'
 
 import {
@@ -13,6 +13,7 @@ import {
   normalizeMsgType,
 } from './parser.mjs'
 import { normalizeReactions } from './reactions.mjs'
+import { buildFtsSubstringQuery, compileSearchRegex } from './regex-index.mjs'
 
 // Check the actual build before FmsDatabase can create files or migrate data.
 function loadDatabaseSync() {
@@ -36,9 +37,46 @@ function loadDatabaseSync() {
 }
 
 const DatabaseSync = loadDatabaseSync()
-import { buildFtsSubstringQuery, compileSearchRegex } from './regex-index.mjs'
 
 const DEFAULT_EXCLUDED_CHAT_NAMES = ['工单-TASK通知', '机器人测试', '邮箱助手']
+const REPLAY_LIMIT = 1000
+
+// 消息列表、单条查询与事件流共用字段，避免接口返回的数据随版本产生差异。
+const MESSAGE_COLUMNS = `
+  m.message_id AS messageId,
+  m.seq AS seq,
+  m.open_message_id AS openMessageId,
+  m.chat_id AS chatId,
+  COALESCE(c.open_chat_id, '') AS openChatId,
+  COALESCE(NULLIF(m.chat_name, ''), c.name, '') AS chatName,
+  m.sender_id AS senderId,
+  COALESCE(NULLIF(m.sender_name, ''), NULLIF(ch.alias, ''), ch.name, '') AS senderName,
+  COALESCE(ch.chatter_type, '') AS senderType,
+  m.msg_type AS msgType,
+  m.attachments_json AS attachmentsJson,
+  m.reactions_json AS reactionsJson, m.reactions_at AS reactionsAt,
+  m.text_content AS textContent,
+  m.mentions_json AS mentionsJson,
+  m.is_at_all AS isAtAll,
+  m.root_id AS rootId,
+  m.parent_id AS parentId,
+  m.thread_id AS threadId,
+  m.is_recalled AS isRecalled,
+  m.create_time AS createTime,
+  m.update_time AS updateTime,
+  COALESCE(NULLIF(pm.sender_name, ''), NULLIF(pch.alias, ''), pch.name, pm.sender_id, '') AS parentSenderName,
+  COALESCE(pm.msg_type, '') AS parentMsgType,
+  COALESCE(pm.text_content, '') AS parentTextContent
+`
+
+const MESSAGE_JOINS = `
+  FROM messages m
+  LEFT JOIN chats c ON c.chat_id = m.chat_id
+  LEFT JOIN chatters ch ON ch.chatter_id = m.sender_id
+  LEFT JOIN messages pm ON pm.message_id = m.parent_id
+  LEFT JOIN chatters pch ON pch.chatter_id = pm.sender_id
+`
+
 const HAS_ZSTD = typeof zlib.zstdCompressSync === 'function' && typeof zlib.zstdDecompressSync === 'function'
 
 function hashToken(raw) {
@@ -90,6 +128,18 @@ export class FmsDatabase {
     this.initSchema()
     this.migrateHotColdIfNeeded()
     this.migrateAdditionalColumnsIfNeeded()
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS message_updates (
+        revision INTEGER PRIMARY KEY AUTOINCREMENT,
+        anchor_seq INTEGER NOT NULL,
+        message_id TEXT NOT NULL REFERENCES messages(message_id) ON DELETE CASCADE,
+        text_content TEXT NOT NULL,
+        is_recalled INTEGER NOT NULL,
+        update_time INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_message_updates_message ON message_updates(message_id);
+      CREATE INDEX IF NOT EXISTS idx_chats_peer ON chats(peer_id) WHERE is_p2p = 1;
+    `)
     this.ensureFtsIndex()
     if (seedDefaultExclusions) {
       this.seedDefaultExclusionsIfNeeded()
@@ -369,6 +419,64 @@ export class FmsDatabase {
     const metaSeq = Number(this.getMeta('message_seq') || 0)
     const row = this.db.prepare(`SELECT MAX(seq) AS maxSeq FROM messages`).get()
     return Math.max(metaSeq, Number(row?.maxSeq || 0))
+  }
+
+  recordMessageUpdate(row, anchor) {
+    if (row.isRecalled) {
+      this.db.prepare('DELETE FROM message_updates WHERE message_id = ?').run(row.messageId)
+    }
+    this.insertUpdate ??= this.db.prepare(`
+      INSERT INTO message_updates (anchor_seq, message_id, text_content, is_recalled, update_time)
+      VALUES (?, ?, ?, ?, ?)
+    `)
+    const edit = this.insertUpdate.run(anchor, row.messageId, row.textContent, row.isRecalled, row.updateTime)
+    return { ...row, type: 'update', anchor, revision: edit.lastInsertRowid }
+  }
+
+  // 保留截断位置。此后即使用户清理了其他会话，仍能发现早期丢失的更新。
+  pruneMessageUpdates() {
+    const last = this.db
+      .prepare('SELECT anchor_seq AS anchor, revision FROM message_updates ORDER BY revision DESC LIMIT 1 OFFSET ?')
+      .get(REPLAY_LIMIT)
+    if (!last) return
+    this.setMeta('pruned_update_cursor', JSON.stringify(last))
+    this.db.prepare('DELETE FROM message_updates WHERE revision <= ?').run(last.revision)
+  }
+
+  // 新消息复用持久化的 seq。编辑和撤回按提交时最新的 seq 及修订序号排序。
+  replayEvents({ seq, revision }) {
+    const pruned = JSON.parse(this.getMeta('pruned_update_cursor') || 'null')
+    const lostUpdates = pruned && (pruned.anchor > seq || (pruned.anchor === seq && pruned.revision > revision))
+    const visible = `m.chat_id NOT IN (SELECT match_value FROM excluded_chats WHERE match_type = 'id')
+      AND TRIM(m.chat_name) NOT IN (SELECT match_value FROM excluded_chats WHERE match_type = 'name')`
+    const recentMessages = this.db.prepare(`
+      SELECT m.seq AS anchor, 0 AS revision, m.message_id AS messageId, m.chat_id AS chatId
+      FROM messages m WHERE m.seq > ? AND ${visible}
+      ORDER BY m.seq DESC LIMIT ?
+    `)
+    const recentUpdates = this.db.prepare(`
+      SELECT u.anchor_seq AS anchor, u.revision, m.message_id AS messageId, m.chat_id AS chatId,
+             m.seq, u.text_content AS textContent, u.is_recalled AS isRecalled, u.update_time AS updateTime
+      FROM message_updates u JOIN messages m ON m.message_id = u.message_id
+      WHERE (u.anchor_seq, u.revision) > (?, ?) AND ${visible}
+      ORDER BY u.revision DESC LIMIT ?
+    `)
+    const messages = recentMessages.all(lostUpdates ? pruned.anchor : seq, REPLAY_LIMIT + 1)
+    const updates = recentUpdates.all(seq, revision, REPLAY_LIMIT + 1)
+    const rows = messages.concat(updates).sort((a, b) => b.anchor - a.anchor || b.revision - a.revision)
+    const missing = rows[REPLAY_LIMIT] || (lostUpdates && pruned)
+    const replay = rows
+      .slice(0, REPLAY_LIMIT)
+      .reverse()
+      .map((row) => ({
+        ...row,
+        type: row.revision ? 'update' : 'message',
+      }))
+    if (missing) {
+      const sameSeq = (lostUpdates && pruned.anchor === seq) || updates.some((row) => row.anchor === seq)
+      replay.unshift({ type: 'gap', fromSeq: sameSeq ? seq : seq + 1, toSeq: missing.anchor })
+    }
+    return replay
   }
 
   getCurrentUser() {
@@ -1028,15 +1136,43 @@ export class FmsDatabase {
 
   // ============== 写入（入口自动过滤噪音群） ==============
 
-  updateReactions({ messageId, chatId, reactions, observedAt }) {
+  updateReactions({ messageId, chatId, reactions, observedAt }, pending = null) {
     if (!Number.isSafeInteger(observedAt) || observedAt <= 0 || !Array.isArray(reactions)) return
-    this.db
+    const json = JSON.stringify(reactions)
+    const before =
+      this.onEvents && this.db.prepare('SELECT reactions_json FROM messages WHERE message_id = ?').get(messageId)
+    const result = this.db
       .prepare(
         `UPDATE messages SET reactions_json = ?, reactions_at = ?
       WHERE message_id = ? AND chat_id = ? AND is_recalled = 0
         AND (reactions_at IS NULL OR reactions_at <= ?)`
       )
-      .run(JSON.stringify(reactions), observedAt, messageId, chatId, observedAt)
+      .run(json, observedAt, messageId, chatId, observedAt)
+    if (result.changes && before && (before.reactions_json || '[]') !== json) {
+      const event = { type: 'reactions', messageId, chatId }
+      if (pending) pending.push(event)
+      else this.onEvents([event])
+    }
+  }
+
+  // 私聊头像优先取对方的资料，只有 chatter 变化时也需要比较对应会话。
+  trackChatChanges(chats, chatters) {
+    if (!this.onEvents || (!chats.length && !chatters.length)) return null
+    const current = this.db.prepare(`
+      SELECT c.chat_id AS chatId, c.name, COALESCE(NULLIF(peer.avatar_key, ''), c.avatar_key) AS avatarKey
+      FROM chats c LEFT JOIN chatters peer ON c.is_p2p = 1 AND peer.chatter_id = c.peer_id
+      WHERE c.chat_id IN (SELECT value FROM json_each(?))
+        OR (c.is_p2p = 1 AND c.peer_id IN (SELECT value FROM json_each(?)))
+    `)
+    const ids = JSON.stringify(chats.map((chat) => chat.chatId))
+    const peers = JSON.stringify(chatters.map((chatter) => chatter.chatterId))
+    const previous = new Map(current.all(ids, peers).map((chat) => [chat.chatId, chat]))
+    return function changedChats() {
+      return current.all(ids, peers).filter((chat) => {
+        const before = previous.get(chat.chatId)
+        return before && (before.name !== chat.name || before.avatarKey !== chat.avatarKey)
+      })
+    }
   }
 
   upsertIngest({ chats = [], chatters = [], messages = [], reactionUpdates = [] }) {
@@ -1116,7 +1252,11 @@ export class FmsDatabase {
       `SELECT CASE WHEN alias != '' THEN alias WHEN name != '' THEN name ELSE en_name END AS display_name FROM chatters WHERE chatter_id = ?`
     )
     const lookupChatName = this.db.prepare(`SELECT name FROM chats WHERE chat_id = ?`)
-    const lookupMessageSeq = this.db.prepare(`SELECT seq FROM messages WHERE message_id = ?`)
+    const lookupMessage = this.db.prepare(`
+      SELECT seq, text_content, is_recalled, reactions_json FROM messages WHERE message_id = ?
+    `)
+    const events = []
+    const changedChats = this.trackChatChanges(keptChats, chatters)
 
     const upsertMessage = this.db.prepare(`
       INSERT INTO messages (
@@ -1130,7 +1270,9 @@ export class FmsDatabase {
         sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
         chat_name = CASE WHEN excluded.chat_name != '' THEN excluded.chat_name ELSE messages.chat_name END,
         msg_type = excluded.msg_type,
-        text_content = CASE WHEN excluded.text_content != '' THEN excluded.text_content ELSE messages.text_content END,
+        text_content = CASE WHEN excluded.is_recalled THEN excluded.text_content
+                            WHEN messages.is_recalled OR excluded.update_time < messages.update_time THEN messages.text_content
+                            WHEN excluded.text_content != '' THEN excluded.text_content ELSE messages.text_content END,
         mentions_json = CASE WHEN excluded.mentions_json != '[]' THEN excluded.mentions_json ELSE messages.mentions_json END,
         is_at_all = MAX(messages.is_at_all, excluded.is_at_all),
         root_id = CASE WHEN messages.root_id = '' THEN excluded.root_id ELSE messages.root_id END,
@@ -1143,6 +1285,8 @@ export class FmsDatabase {
         reactions_json = CASE WHEN messages.reactions_at IS NULL THEN COALESCE(excluded.reactions_json, messages.reactions_json)
                               ELSE messages.reactions_json END,
         update_time = MAX(messages.update_time, excluded.update_time)
+      RETURNING message_id AS messageId, chat_id AS chatId, seq, text_content AS textContent,
+                is_recalled AS isRecalled, update_time AS updateTime, reactions_json AS reactionsJson
     `)
 
     const touchChatLastTime = this.db.prepare(`
@@ -1194,8 +1338,8 @@ export class FmsDatabase {
             chatName = String(row.name)
           }
         }
-        const existingSeqRow = lookupMessageSeq.get(m.messageId)
-        let assignedSeq = Number(existingSeqRow?.seq || 0)
+        const previous = lookupMessage.get(m.messageId)
+        let assignedSeq = Number(previous?.seq || 0)
         if (assignedSeq <= 0) {
           currentSeq += 1
           assignedSeq = currentSeq
@@ -1203,7 +1347,7 @@ export class FmsDatabase {
         }
         const mentionsJson = JSON.stringify(Array.isArray(m.mentions) ? m.mentions : [])
         const isAtAllInt = m.isAtAll ? 1 : 0
-        upsertMessage.run(
+        const row = upsertMessage.get(
           m.messageId,
           assignedSeq,
           m.chatId,
@@ -1226,6 +1370,16 @@ export class FmsDatabase {
           m.stickerKey ? hashToken(m.stickerKey) : null,
           m.reactions ? JSON.stringify(m.reactions) : null
         )
+        if (!previous) {
+          events.push({ type: 'message', anchor: assignedSeq, messageId: row.messageId, chatId: row.chatId })
+        } else {
+          if (row.textContent !== previous.text_content || row.isRecalled !== previous.is_recalled) {
+            events.push(this.recordMessageUpdate(row, currentSeq))
+          }
+          if (!row.isRecalled && (previous.reactions_json || '[]') !== (row.reactionsJson || '[]')) {
+            events.push({ type: 'reactions', messageId: row.messageId, chatId: row.chatId })
+          }
+        }
         const pendingOmid = this.pendingOpenMessageIds.get(m.messageId)
         if (pendingOmid) {
           this.db.prepare(`UPDATE messages SET open_message_id = ? WHERE message_id = ?`).run(pendingOmid, m.messageId)
@@ -1234,8 +1388,12 @@ export class FmsDatabase {
         touchChatLastTime.run(m.chatId, chatName, m.createTime, now)
       }
       for (const update of reactionUpdates) {
-        if (!idSet.has(update.chatId)) this.updateReactions(update)
+        if (!idSet.has(update.chatId)) this.updateReactions(update, events)
       }
+      if (changedChats) {
+        for (const { chatId } of changedChats()) events.push({ type: 'chat', chatId })
+      }
+      if (events.some((event) => event.type === 'update')) this.pruneMessageUpdates()
       if (seqAdvanced) {
         this.setMeta('message_seq', String(currentSeq))
       }
@@ -1265,6 +1423,8 @@ export class FmsDatabase {
       this.db.exec('ROLLBACK')
       throw err
     }
+
+    if (events.length) this.onEvents?.(events)
 
     // 3. 压缩 raw_json 写入独立冷库（不影响热表 B-Tree）
     if (keptMessages.length > 0) {
@@ -1312,7 +1472,12 @@ export class FmsDatabase {
     const res = this.db
       .prepare(`UPDATE access_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`)
       .run(Date.now(), id)
+    if (res.changes) this.onTokenRevoked?.(id)
     return Number(res.changes || 0) > 0
+  }
+
+  isAccessTokenActive(id) {
+    return Boolean(this.db.prepare('SELECT 1 FROM access_tokens WHERE id = ? AND revoked_at IS NULL').get(id))
   }
 
   verifyAccessToken(rawToken) {
@@ -1384,13 +1549,17 @@ export class FmsDatabase {
     }
   }
 
-  listChats({ q = '', limit = 50, offset = 0 } = {}) {
+  listChats({ q = '', chatId = '', limit = 50, offset = 0 } = {}) {
     const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 200)
     const safeOffset = Math.max(Number(offset) || 0, 0)
     const keyword = String(q || '').trim()
 
-    const where = keyword ? `WHERE c.name LIKE ? OR c.chat_id = ? OR c.open_chat_id = ?` : ''
-    const params = keyword ? [`%${keyword}%`, keyword, keyword, safeLimit, safeOffset] : [safeLimit, safeOffset]
+    const where = chatId
+      ? 'WHERE c.chat_id = ?'
+      : keyword
+        ? `WHERE c.name LIKE ? OR c.chat_id = ? OR c.open_chat_id = ?`
+        : ''
+    const params = chatId ? [chatId] : keyword ? [`%${keyword}%`, keyword, keyword] : []
 
     return this.db
       .prepare(
@@ -1412,7 +1581,7 @@ export class FmsDatabase {
          ORDER BY COALESCE(c.last_message_time, 0) DESC
          LIMIT ? OFFSET ?`
       )
-      .all(...params)
+      .all(...params, safeLimit, safeOffset)
       .map((row) => ({
         ...row,
         chatMode: Number(row.chatMode || 1),
@@ -1603,41 +1772,6 @@ export class FmsDatabase {
       }
     }
 
-    const selectCols = `
-      m.message_id AS messageId,
-      m.seq AS seq,
-      m.open_message_id AS openMessageId,
-      m.chat_id AS chatId,
-      COALESCE(c.open_chat_id, '') AS openChatId,
-      COALESCE(NULLIF(m.chat_name, ''), c.name, '') AS chatName,
-      m.sender_id AS senderId,
-      COALESCE(NULLIF(m.sender_name, ''), NULLIF(ch.alias, ''), ch.name, '') AS senderName,
-      COALESCE(ch.chatter_type, '') AS senderType,
-      m.msg_type AS msgType,
-      m.attachments_json AS attachmentsJson,
-      m.reactions_json AS reactionsJson, m.reactions_at AS reactionsAt,
-      m.text_content AS textContent,
-      m.mentions_json AS mentionsJson,
-      m.is_at_all AS isAtAll,
-      m.root_id AS rootId,
-      m.parent_id AS parentId,
-      m.thread_id AS threadId,
-      m.is_recalled AS isRecalled,
-      m.create_time AS createTime,
-      m.update_time AS updateTime,
-      COALESCE(NULLIF(pm.sender_name, ''), NULLIF(pch.alias, ''), pch.name, pm.sender_id, '') AS parentSenderName,
-      COALESCE(pm.msg_type, '') AS parentMsgType,
-      COALESCE(pm.text_content, '') AS parentTextContent
-    `
-
-    const joins = `
-      FROM messages m
-      LEFT JOIN chats c ON c.chat_id = m.chat_id
-      LEFT JOIN chatters ch ON ch.chatter_id = m.sender_id
-      LEFT JOIN messages pm ON pm.message_id = m.parent_id
-      LEFT JOIN chatters pch ON pch.chatter_id = pm.sender_id
-    `
-
     // 正则模式：优先用 FTS5 trigram 倒排索引粗筛，再用真实 JS RegExp 精筛（零漏召回）
     const regexPattern = String(regex || '').trim()
     if (regexPattern) {
@@ -1651,8 +1785,8 @@ export class FmsDatabase {
       }
       const where = allConds.length > 0 ? `WHERE ${allConds.join(' AND ')}` : ''
       const stmt = this.db.prepare(`
-        SELECT ${selectCols}
-        ${joins}
+        SELECT ${MESSAGE_COLUMNS}
+        ${MESSAGE_JOINS}
         ${ftsJoin}
         ${where}
         ORDER BY ${orderByClause}
@@ -1694,8 +1828,8 @@ export class FmsDatabase {
     const where = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : ''
     const rows = this.db
       .prepare(
-        `SELECT ${selectCols}
-         ${joins}
+        `SELECT ${MESSAGE_COLUMNS}
+         ${MESSAGE_JOINS}
          ${where}
          ORDER BY ${orderByClause}
          LIMIT ? OFFSET ?`
@@ -1715,39 +1849,11 @@ export class FmsDatabase {
   getMessageById(messageId, includeRaw = true) {
     const id = String(messageId || '').trim()
     if (!id) return null
-    const baseSql = `SELECT
-             m.message_id AS messageId,
-             m.seq AS seq,
-             m.open_message_id AS openMessageId,
-             m.chat_id AS chatId,
-             COALESCE(c.open_chat_id, '') AS openChatId,
-             COALESCE(NULLIF(m.chat_name, ''), c.name, '') AS chatName,
-             m.sender_id AS senderId,
-             COALESCE(NULLIF(m.sender_name, ''), NULLIF(ch.alias, ''), ch.name, '') AS senderName,
-             COALESCE(ch.chatter_type, '') AS senderType,
-             m.msg_type AS msgType,
-             m.attachments_json AS attachmentsJson,
-             m.reactions_json AS reactionsJson, m.reactions_at AS reactionsAt,
-             m.text_content AS textContent,
-             m.mentions_json AS mentionsJson,
-             m.is_at_all AS isAtAll,
-             m.root_id AS rootId,
-             m.parent_id AS parentId,
-             m.thread_id AS threadId,
-             m.is_recalled AS isRecalled,
-             m.create_time AS createTime,
-             m.update_time AS updateTime,
-             COALESCE(NULLIF(pm.sender_name, ''), NULLIF(pch.alias, ''), pch.name, pm.sender_id, '') AS parentSenderName,
-             COALESCE(pm.msg_type, '') AS parentMsgType,
-             COALESCE(pm.text_content, '') AS parentTextContent
-           FROM messages m
-           LEFT JOIN chats c ON c.chat_id = m.chat_id
-           LEFT JOIN chatters ch ON ch.chatter_id = m.sender_id
-           LEFT JOIN messages pm ON pm.message_id = m.parent_id
-           LEFT JOIN chatters pch ON pch.chatter_id = pm.sender_id`
-    let row = this.db.prepare(`${baseSql} WHERE m.message_id = ?`).get(id) || null
+    this.byMessageId ??= this.db.prepare(`SELECT ${MESSAGE_COLUMNS} ${MESSAGE_JOINS} WHERE m.message_id = ?`)
+    let row = this.byMessageId.get(id)
     if (!row && id.startsWith('om_')) {
-      row = this.db.prepare(`${baseSql} WHERE m.open_message_id = ?`).get(id) || null
+      this.byOpenMessageId ??= this.db.prepare(`SELECT ${MESSAGE_COLUMNS} ${MESSAGE_JOINS} WHERE m.open_message_id = ?`)
+      row = this.byOpenMessageId.get(id)
     }
 
     if (!row) return null

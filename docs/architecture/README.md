@@ -30,17 +30,20 @@ flowchart TB
         Ingest["/ingest & /bridge/tasks\n(X-FMS-Ingest-Token + Origin 校验)"]
         Parser["Protobuf-JSON 解析器\n(richText 树 / 卡片 v2 / 合并转发)"]
         DB["node:sqlite WAL 模式\n(chats / chatters / messages / tokens)"]
-        RateLimit["对外统一限流器\n(30s 600次 + Access Token SHA-256)"]
+        RateLimit["REST 和 MCP 限流器\n(30s 600次 + Access Token SHA-256)"]
+        SSE["GET /api/events\n(每个 Access Token 最多 2 条流)"]
         MCP["/mcp\n(精简字段 + 20KB 预算)"]
         REST["/api/* & /ui\n(完整检视 + 手动单群回填)"]
         Ingest --> Parser --> DB
         RateLimit --> MCP --> DB
         RateLimit --> REST --> DB
+        DB -->|"提交后推送及断线补发"| SSE
     end
 
     RT -->|"POST /ingest (推送与补收)\nGET /bridge/tasks (任务与话题群名单)"| Ingest
     AdminProxy -->|"GET/POST/DELETE /api/tokens\n(X-FMS-Admin-Token)"| FMS
     Agent["个人工作台 / AI Agent"] -->|"Bearer fms_..."| RateLimit
+    SSE -->|"消息、编辑、撤回、表情和会话变化"| Agent
     Browser["本机浏览器 WebUI"] -->|"Bearer fms_..."| RateLimit
 ```
 

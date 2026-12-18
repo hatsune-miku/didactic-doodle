@@ -34,6 +34,7 @@ PRAGMA synchronous = NORMAL;
 | `chats` | `chat_id` | 会话元数据（群名、私聊标记 `is_p2p`、`last_message_time`、`raw_json`） |
 | `chatters` | `chatter_id` | 联系人与机器人（`name`、`en_name`、`alias`、`chatter_type`、`raw_json`） |
 | `messages` | `message_id` | 规范化消息、话题关联、位置、增量序号 `seq` 和入库时间 `ingested_at`。从 0.9.2 起重复推送与补查保留首次入库时间，旧版已覆盖的时间无法追溯。 |
+| `message_updates` | `revision` | 编辑及撤回与原消息在同一事务内写入。以提交时最新消息序号 `anchor_seq` 和修订序号排序，保留最近 1000 条。撤回清除此前的编辑正文，清理消息时级联删除。 |
 | `access_tokens` | `id` | 对外只读令牌元数据（仅存 `SHA-256(token)` 的 `token_hash`、前缀 `token_prefix`、`created_at`、`last_used_at`、`revoked_at`） |
 | `fms_meta` | `key` | 内部元数据（如 `parser_version`，用于解析器升级自动重解析） |
 | `idempotency_keys` | `key` | 发卡片请求指纹和结果。仅在指定话题时把 `threadId` 加入指纹，保留普通卡片原有指纹。 |
@@ -68,9 +69,10 @@ PRAGMA synchronous = NORMAL;
 
 ### 第 4 层：统一频率限制与同步互斥
 - **对外 30 秒 600 次滑动窗口限流**（`createSlidingWindowLimiter`）：
-  - 覆盖全部对外端点（`/api/*` 与 `/mcp`，含未鉴权请求以防暴力枚举 Token）；
+  - 覆盖普通 REST 与 MCP 请求，包括未鉴权请求。
   - 按 `SHA-256(token)` 前缀或来源 IP 独立计数，每次响应附带标准头 `X-RateLimit-Limit`、`X-RateLimit-Remaining`、`X-RateLimit-Reset`；
   - 超限时立即返回 HTTP `429` + `Retry-After`（MCP 端点返回 JSON-RPC 2.0 错误码 `-32029`）。
+- [`GET /api/events`](../../mods/feishu-message-server/README.md#实时事件流) 单独按 Access Token 限制 2 条并发连接。服务在热库事务提交后推送，令牌吊销时关闭对应的流。慢连接积压过多时断开，调用方可用最后处理的事件 ID 续传。
 - 发卡片、邀请机器人、添加及撤销表情回应还共享每个写令牌 60 秒 100 次的独立额度。达到写入上限时，只要总额度仍有余量，查询仍可继续。
 - **内部通道解耦**：飞书被动推送 `/ingest` 与本地桥接 `/bridge/*` 不计入对外限流，避免外部查询触发限流时丢掉实时到达的飞书消息。
 - **主动回填单飞保护**：结合 [03 号文档](./03-feishu-sdk-bridge-and-protocol.md) 的单群校验与 60 秒单飞锁，确保即使在 600 次/30 秒的对外额度内，也不可能并发触发多路飞书拉取任务。

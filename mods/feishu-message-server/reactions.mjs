@@ -30,6 +30,10 @@ function membership(reactions, type, userId) {
   return row.chatterCount > row.chatterIds.length ? null : false
 }
 
+export function reactionSnapshot(reactions, userId) {
+  return reactions.map((item) => ({ ...item, reactedByMe: membership(reactions, item.type, userId) }))
+}
+
 function present(db, message, reactions, source, userId, observedAt, names = {}) {
   const ids = new Set(reactions.flatMap((item) => item.chatterIds))
   const chatters = [...ids].map((chatterId) => ({
@@ -42,7 +46,7 @@ function present(db, message, reactions, source, userId, observedAt, names = {})
     source,
     observedAt,
     currentUserId: userId || null,
-    reactions: reactions.map((item) => ({ ...item, reactedByMe: membership(reactions, item.type, userId) })),
+    reactions: reactionSnapshot(reactions, userId),
     chatters,
   }
 }

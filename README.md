@@ -10,6 +10,7 @@ Wal Assistant Lark 是一个基于 Tauri 2、React 和 Vite 的桌面 Mod 工具
 - `src-tauri/`：Tauri/Rust 原生端源码、系统托盘与本地服务托管管理器。
 - `src-editor/`：独立的 Mod 编辑器前端，和主桌面应用分开安装依赖、分开构建。
 - `mods/` 包含 [Feishu Message Server（FMS）](mods/feishu-message-server/README.md)，提供飞书消息采集、表情回应、头像查询、历史附件读取、本地 REST 和 MCP 服务，以及支持断线续传的 [SSE 事件流](mods/feishu-message-server/README.md#实时事件流)。
+  FMS 启动时会自动开启[健康检查和故障恢复](mods/feishu-message-server/README.md#守护进程和运行日志)，服务与守护进程分别保留最多 64 MiB 的滚动日志。
 - `docs/architecture/`：完整的技术原理与理论基础文档（[总览索引](docs/architecture/README.md)）。
 
 ## 前端约束

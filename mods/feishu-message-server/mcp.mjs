@@ -1,6 +1,6 @@
 const SERVER_INFO = {
   name: 'feishu-message-server',
-  version: '0.12.0',
+  version: '0.13.0',
 }
 
 const PROTOCOL_VERSION = '2025-03-26'

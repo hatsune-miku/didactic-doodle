@@ -29,7 +29,7 @@ const BRIDGE_POLL_MAX_WAIT_MS = 25 * 1000
 const BRIDGE_ONLINE_WINDOW_MS = 15 * 1000
 const IMAGE_FETCH_TIMEOUT_MS = 30 * 1000
 const MAX_IMAGE_CACHE_FILES = 200
-const SERVER_VERSION = '0.12.0'
+const SERVER_VERSION = '0.13.0'
 const SUBSCRIPTION_STALE_MS = 60000
 const SUBSCRIPTION_EVENTS = {
   5065: 'PUSH_MESSAGES_V2',
@@ -275,6 +275,7 @@ export function createFmsServer({
   host = '127.0.0.1',
   dataDir = path.join(process.cwd(), 'data'),
   dbPath,
+  watchdog = { enabled: false, restarts: 0 },
   mediaCacheBytes,
   ingestToken = '',
   adminToken = '',
@@ -1001,29 +1002,29 @@ export function createFmsServer({
 
     // 2. 健康检查（不含敏感聊天数据）
     if (req.method === 'GET' && pathname === '/health') {
-      const stats = db.getStats()
-      const currentUser = db.getCurrentUser()
-      sendJson(res, 200, {
-        ok: true,
-        service: 'feishu-message-server',
-        version: SERVER_VERSION,
-        uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
-        runtime: { platform: process.platform, arch: process.arch, node: process.versions.node, ...mediaTools() },
-        bridgeOnline: isBridgeOnline(),
-        bridgeVersion,
-        bridgeCapabilities: bridgeCapabilities || [],
-        features: features(),
-        bridgeOutdated: isBridgeOutdated(),
-        subscriptions: getSubscriptionHealth(),
-        currentUserId: currentUser?.userId || null,
-        latestSeq: stats.latestSeq,
-        defaultCardAppIdConfigured: Boolean(getEffectiveDefaultCardAppId()),
-        stats: {
-          messages: stats.messages,
-          chats: stats.chats,
-          chatters: stats.chatters,
-        },
-      })
+      try {
+        sendJson(res, 200, {
+          ok: true,
+          service: 'feishu-message-server',
+          version: SERVER_VERSION,
+          watchdog,
+          uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+          runtime: { platform: process.platform, arch: process.arch, node: process.versions.node, ...mediaTools() },
+          bridgeOnline: isBridgeOnline(),
+          bridgeVersion,
+          bridgeCapabilities: bridgeCapabilities || [],
+          features: features(),
+          bridgeOutdated: isBridgeOutdated(),
+          subscriptions: getSubscriptionHealth(),
+          currentUserId: db.getCurrentUser()?.userId || null,
+          latestSeq: db.getLatestSeq(),
+          defaultCardAppIdConfigured: Boolean(getEffectiveDefaultCardAppId()),
+          stats: db.getHealthStats(),
+        })
+      } catch (err) {
+        console.error('[FMS] health check failed', err.code || err.name)
+        sendJson(res, 503, { ok: false, service: 'feishu-message-server', error: 'Health check failed' })
+      }
       return
     }
 
@@ -1262,7 +1263,7 @@ export function createFmsServer({
           const body = await readJsonBody(req)
           const scope = body?.scope === 'write' ? 'write' : 'read'
           const created = db.createAccessToken(body?.name || 'default', scope)
-          console.log(`[FMS] created access token: ${created.name} [${created.scope}] (${created.tokenPrefix}...)`)
+          console.log(`[FMS] created access token [${created.scope}]`)
           sendJson(res, 201, created)
         } catch (err) {
           sendJson(res, 400, { error: String(err?.message || err) })
@@ -1760,26 +1761,49 @@ export function createFmsServer({
   }
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
-if (isMain) {
+async function runWorker(dataDir) {
   const port = Number(process.env.FMS_PORT || process.env.WAL_SERVICE_PORT || 19533)
-  const dataDir = process.env.FMS_DATA_DIR || process.env.WAL_SERVICE_DATA_DIR || path.join(process.cwd(), 'data')
   const ingestToken = process.env.FMS_INGEST_TOKEN || process.env.WAL_SERVICE_TOKEN || ''
   const adminToken = process.env.FMS_ADMIN_TOKEN || ingestToken
-
-  const instance = createFmsServer({ port, dataDir, ingestToken, adminToken })
+  const watchdog = { enabled: true, restarts: Number(process.env.FMS_WATCHDOG_RESTARTS || 0) }
+  const instance = createFmsServer({ port, dataDir, ingestToken, adminToken, watchdog })
   if (!supportsFrames()) {
     const missing = Object.keys(mediaTools()).filter((tool) => !mediaTools()[tool])
-    console.warn(`[FMS] 无法调用 ${missing.join('、')}，视频抽帧不可用。安装 FFmpeg 后重启服务即可。仍可读取原视频和封面。`)
+    console.warn(
+      `[FMS] 无法调用 ${missing.join('、')}，视频抽帧不可用。安装 FFmpeg 后重启服务即可。仍可读取原视频和封面。`
+    )
   }
-  instance.start().catch((err) => {
-    console.error(`[FMS] failed to start: ${err?.message || err}`)
-    process.exit(1)
-  })
-
-  const shutdown = () => {
+  let closing = false
+  function shutdown() {
+    if (closing) return
+    closing = true
+    setTimeout(() => process.exit(1), 5000).unref()
     instance.stop().finally(() => process.exit(0))
   }
   process.on('SIGINT', shutdown)
   process.on('SIGTERM', shutdown)
+  process.on('disconnect', shutdown)
+  process.on('message', (message) => {
+    if (message === 'shutdown') shutdown()
+  })
+  const address = await instance.start()
+  if (!process.connected) return shutdown()
+  process.send({ type: 'ready', port: address.port })
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
+if (isMain) {
+  const dataDir = process.env.FMS_DATA_DIR || process.env.WAL_SERVICE_DATA_DIR || path.join(process.cwd(), 'data')
+  if (process.argv[2] === '--fms-worker' && process.send) {
+    runWorker(dataDir).catch((err) => {
+      console.error(`[FMS] failed to start: ${err?.message || err}`)
+      process.exit(1)
+    })
+  } else {
+    const { runWatchdog } = await import('./watchdog.mjs')
+    const controller = new AbortController()
+    process.on('SIGINT', () => controller.abort())
+    process.on('SIGTERM', () => controller.abort())
+    await runWatchdog({ entry: process.argv[1], dataDir, signal: controller.signal })
+  }
 }

@@ -94,6 +94,10 @@ sequenceDiagram
 - macOS 启动服务时仅补充子进程 PATH，尊重 Mod 的显式 PATH。声明 `WAL_NODE_REQUIRE_FTS5: '1'` 且命令为 `node` 时，依次检查候选 Node 的 SQLite 能力。单次探测限时 2 秒，总计 6 秒，不打开用户数据库。
 - Windows 使用 `taskkill /T /F /PID <pid>`。macOS 将每个服务放进独立进程组，停止时发送 TERM，最多等待 800 毫秒再清理残留进程。用户确认腾退端口的操作仅针对对应 PID，不会终止该进程所在的整个进程组。
 
+FMS 0.13.0 起由 WAL 托管 `node server.mjs` 守护进程，后者使用 Node IPC 启动一个独立工作进程，由工作进程持有 SQLite 和监听端口。守护进程从 IPC 获取实际端口，周期性访问本机 `/health`，等待原进程退出后才启动下一代。WAL 停止整个进程树或进程组时不会触发自动恢复。若守护进程单独退出，工作进程收到 IPC 断开通知后自行关闭。
+
+服务和守护进程使用相同的[滚动日志实现](../../mods/feishu-message-server/rolling-log.mjs)，分别记录在数据目录的 `logs/fms.log` 和 `logs/watchdog.log`。工作进程的输出仍转发给 WAL。健康检查的成功记录只在状态恢复或首次成功时转发，完整记录可查阅[日志和恢复说明](../../mods/feishu-message-server/README.md#守护进程和运行日志)。
+
 ### 3.2 系统托盘与常驻策略
 
 带本地服务的 Mod 需要长期在后台运行，不能因为用户关闭 WAL 主窗口就立刻中断：

@@ -1502,6 +1502,19 @@ export class FmsDatabase {
 
   // ============== 查询接口 ==============
 
+  // 守护进程会周期性访问 /health，避免每次都扫描消息表做类型分组和时间统计。
+  getHealthStats() {
+    return this.db
+      .prepare(
+        `
+      SELECT (SELECT COUNT(*) FROM messages) AS messages,
+             (SELECT COUNT(*) FROM chats) AS chats,
+             (SELECT COUNT(*) FROM chatters) AS chatters
+    `
+      )
+      .get()
+  }
+
   getStats() {
     const msgRow = this.db
       .prepare(

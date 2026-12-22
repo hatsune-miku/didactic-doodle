@@ -1645,6 +1645,21 @@ export class FmsDatabase {
       .map((r) => String(r.chatId))
   }
 
+  // 会话资料可能比消息先到。按消息表判断，避免水位列表的条数上限误判历史会话。
+  getMissingGroupIds(groups) {
+    const { idSet, nameSet } = this.loadExclusionMatcher()
+    const recorded = this.db.prepare('SELECT 1 FROM messages WHERE chat_id = ? LIMIT 1')
+    const meta = this.db.prepare('SELECT name, is_p2p FROM chats WHERE chat_id = ?')
+    const missing = new Set()
+    for (const group of groups) {
+      const id = String(group?.chatId || '').trim()
+      if (!id || idSet.has(id) || nameSet.has(String(group.name || '').trim()) || recorded.get(id)) continue
+      const chat = meta.get(id)
+      if (!chat?.is_p2p && !nameSet.has(chat?.name?.trim())) missing.add(id)
+    }
+    return [...missing]
+  }
+
   getChatWatermarks(limit = 1000) {
     const safeLimit = Math.min(Math.max(Number(limit) || 1000, 1), 2000)
     const rows = this.db

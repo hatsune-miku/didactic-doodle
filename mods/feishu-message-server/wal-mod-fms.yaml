@@ -32,12 +32,13 @@ asarPatches:
           const TOKEN = '{{WAL_SERVICE_TOKEN}}'
           const BASE_URL = `http://127.0.0.1:${PORT}`
           const ENDPOINT = `${BASE_URL}/ingest`
-          const BRIDGE_VERSION = '0.13.0'
+          const BRIDGE_VERSION = '0.14.0'
           // 取任务的请求让 FMS 最多挂起这么久（长轮询）：有任务立即返回，返回后马上发下一次。
           // 飞书窗口在后台时计时器会被限流到每分钟一次，网络请求的回调不会，所以取任务和在线状态都不受影响
           const BRIDGE_POLL_WAIT_MS = 20000
           const TOPIC_CHECK_INTERVAL_MS = 2 * 60 * 1000
           const BRIDGE_CAPABILITIES = [
+            'feed_scan',
             'backfill_chat',
             'sync_chatters',
             'list_bots',
@@ -50,6 +51,7 @@ asarPatches:
             'reactions',
           ]
           const CMD_GET_CHAT_MESSAGES = '1020|im.v1.GetChatMessagesRequest|im.v1.GetChatMessagesResponse|1|GET_CHAT_MESSAGES'
+          const CMD_GET_FEED_CARDS = '2480|feed.v1.GetFeedCardsV4Request|feed.v1.GetFeedCardsV4Response|1|GET_FEED_CARDS_V4'
           const CMD_GET_CHANNEL_THREADS = '2226|im.v1.GetChannelThreadsRequest|im.v1.GetChannelThreadsResponse|1|GET_CHANNEL_THREADS'
           const CMD_MGET_CHATS = '2|im.v1.MGetChatsRequest|im.v1.MGetChatsResponse|1|MGET_CHATS'
           const CMD_MGET_CHATTERS = '3|contact.v1.MGetChattersRequest|contact.v1.MGetChattersResponse|1|MGET_CHATTERS'
@@ -80,6 +82,11 @@ asarPatches:
           const pendingCatchupHints = new Map()
           const catchupQueue = []
           const catchupQueuedSet = new Set()
+          const feedCatchups = new Map()
+          let scanEpoch = 0
+          let scanAttempts = 0
+          let scanDone = false
+          let scanning = false
           let activeCatchupChatId = ''
           let lastWatermarksFetchedAt = 0
 
@@ -169,6 +176,89 @@ asarPatches:
             return data?.entity || {}
           }
 
+          // 只读最近会话。群聊分类同时包含免打扰群，收件箱另有折叠盒入口。
+          // 首次加载的 SDK 游标是 int64，不能转成 JS Number。
+          async function scanRecentGroups() {
+            const groups = new Map()
+            const boxes = new Set()
+            let pages = 0
+            async function readFeed(filter, boxId) {
+              let feedCursor = { id: '0', rankTime: '9223372036854775807' }
+              for (let page = 0; page < (boxId ? 1 : 2); page++) {
+                const data = await callSdk(CMD_GET_FEED_CARDS, {
+                  filter, feedCursor, count: 40, isPreload: false, ...(boxId ? { boxId } : {}),
+                })
+                const previews = Object.values(data?.previews || {})
+                if (!previews.length) return
+                pages++
+                for (const preview of previews) {
+                  const chat = preview?.chatData
+                  const chatId = String(preview?.feedId || chat?.chatId || '')
+                  if (!chatId || excludedChatIds.has(chatId)) continue
+                  if (!boxId && preview.boxData) boxes.add(chatId)
+                  if (!chat || chat.isCrypto || chat.isMember === false || chat.isP2P || chat.isP2p) continue
+                  const type = String(chat.chatType || '').toUpperCase()
+                  if (type !== '2' && type !== 'GROUP' && !(filter === 7 && !type)) continue
+                  if (!groups.has(chatId)) {
+                    groups.set(chatId, {
+                      chatId, name: String(chat.name || ''), chatMode: Number(chat.chatMode || 1),
+                      hintPos: Number(chat.lastMessagePosition || 0), displaySec: toSec(chat.displayTime),
+                    })
+                  }
+                }
+                const next = data.feedCursor
+                if (!next?.rankTime || String(next.rankTime) === '0' ||
+                    (next.id === feedCursor.id && next.rankTime === feedCursor.rankTime)) return
+                feedCursor = next
+              }
+            }
+            async function tryFeed(filter, boxId) {
+              try {
+                await readFeed(filter, boxId)
+              } catch (err) {
+                console.warn('[FMS] 会话列表读取失败', filter, err?.code || err?.name)
+              }
+            }
+            await tryFeed(1) // INBOX
+            await tryFeed(7) // GROUP_CHAT
+            for (const boxId of [...boxes].slice(0, 3)) await tryFeed(1, boxId)
+            if (!groups.size && scanAttempts < 3) return false
+            const res = await fetch(`${BASE_URL}/bridge/feed-scan`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-FMS-Ingest-Token': TOKEN },
+              body: JSON.stringify({ pages, groups: [...groups.values()].map(({ chatId, name }) => ({ chatId, name })) }),
+            })
+            if (!res.ok) throw new Error('HTTP ' + res.status)
+            const { missing } = await res.json()
+            for (const id of missing) {
+              const chat = groups.get(id)
+              if (!chat || excludedChatIds.has(id) || id === activeCatchupChatId) continue
+              feedCatchups.set(id, chat)
+            }
+            void drainCatchupQueue()
+            return true
+          }
+
+          // 以工作进程的启动时间区分服务重启与普通长轮询。登录早期的空列表允许重试。
+          async function startFeedScan(epoch) {
+            if (!epoch || scanning) return
+            if (epoch !== scanEpoch) {
+              scanEpoch = epoch
+              scanAttempts = 0
+              scanDone = false
+            }
+            if (scanDone || scanAttempts >= 3) return
+            scanning = true
+            scanAttempts++
+            try {
+              scanDone = await scanRecentGroups()
+            } catch (err) {
+              console.warn('[FMS] 启动扫描失败', err?.message || err?.name)
+            } finally {
+              scanning = false
+            }
+          }
+
           // 不以最大 position 截断，晚到的回复可能排在已收到的新话题之前。
           function topicPageKey(entity) {
             const messages = entity.messages || {}
@@ -246,12 +336,18 @@ asarPatches:
             const beforeLastSec = st.lastMsgSec
             st.lastSyncAt = Date.now()
             try {
-              if (knownTopicChatIds.has(cid)) {
+              if (knownTopicChatIds.has(cid) || hint.feed?.chatMode === 3) {
                 await syncTopicPage(cid, st)
                 return
               }
               // 优先读取本地 Rust SDK 缓存（strategy: 2 = RETURN_LOCAL_DATA），零远端轰炸
-              let entity = await readRecentMessages(cid, 2, 15)
+              let entity
+              try {
+                entity = await readRecentMessages(cid, 2, 15)
+              } catch (err) {
+                if (!hint.feed) throw err
+                entity = {}
+              }
               let msgs = entity.messages && typeof entity.messages === 'object' ? entity.messages : {}
               let msgVals = Object.values(msgs)
               let fetchedMaxPos = 0
@@ -265,22 +361,35 @@ asarPatches:
               // 若本地缓存为空、或尚未包含红点/信号指示的新消息，则回退一次 strategy: 3（SYNC_SERVER_DATA）
               const localMissesHintPos = hint.hintPos > 0 && fetchedMaxPos < hint.hintPos
               const localMissesHintSec = hint.displaySec > 0 && fetchedMaxSec < hint.displaySec
-              const localHasNoAdvance =
+              const localHasNoAdvance = !hint.feed && (
                 (beforeMaxPos > 0 && fetchedMaxPos <= beforeMaxPos) ||
-                (beforeMaxPos === 0 && beforeLastSec > 0 && fetchedMaxSec <= beforeLastSec)
+                (beforeMaxPos === 0 && beforeLastSec > 0 && fetchedMaxSec <= beforeLastSec))
               const needServerSync = msgVals.length === 0 || localMissesHintPos || localMissesHintSec || localHasNoAdvance
               if (needServerSync) {
-                entity = await readRecentMessages(cid, 3, 15)
-                msgs = entity.messages && typeof entity.messages === 'object' ? entity.messages : {}
-                msgVals = Object.values(msgs)
+                try {
+                  const synced = await readRecentMessages(cid, 3, 15)
+                  if (Object.keys(synced.messages || {}).length) {
+                    entity = synced
+                    msgs = entity.messages
+                    msgVals = Object.values(msgs)
+                  }
+                } catch (err) {
+                  if (!msgVals.length) throw err
+                  console.warn('[FMS] 服务端补查失败，使用本地消息', err?.code || err?.name)
+                }
               }
+              if (excludedChatIds.has(cid)) return
               if (msgVals.length > 0) {
                 recordIngestedMessages(msgs, false)
+                const chats = { ...entity.chats }
+                if (hint.feed && !chats[cid]?.name && hint.feed.name) {
+                  chats[cid] = { id: cid, type: 2, ...chats[cid], name: hint.feed.name }
+                }
                 const payload = {
                   cmdValue: 1020,
                   entity: {
                     messages: msgs,
-                    chats: entity.chats || {},
+                    chats,
                     chatters: entity.chatters || {},
                     chatChatters: entity.chatChatters || {},
                   },
@@ -297,15 +406,27 @@ asarPatches:
           const drainCatchupQueue = async () => {
             if (activeCatchupChatId) return
             try {
-              while (catchupQueue.length > 0) {
-                const cid = catchupQueue.shift()
+              // 启动扫描单独排队，不占用红点补拉的 40 个位置，实时信号始终优先。
+              while (catchupQueue.length || feedCatchups.size) {
+                const cid = catchupQueue.shift() || feedCatchups.keys().next().value
                 catchupQueuedSet.delete(cid)
-                const hint = pendingCatchupHints.get(cid)
+                let hint = pendingCatchupHints.get(cid)
+                if (feedCatchups.has(cid)) {
+                  const feed = feedCatchups.get(cid)
+                  hint = {
+                    force: true, feed,
+                    hintPos: Math.max(feed.hintPos, hint?.hintPos || 0),
+                    displaySec: Math.max(feed.displaySec, hint?.displaySec || 0),
+                  }
+                  feedCatchups.delete(cid)
+                  clearTimeout(pendingCatchupTimers.get(cid))
+                  pendingCatchupTimers.delete(cid)
+                }
                 pendingCatchupHints.delete(cid)
                 if (!hint) continue
                 activeCatchupChatId = cid
                 await runSingleChatCatchup(cid, hint)
-                if (catchupQueue.length > 0) {
+                if (catchupQueue.length || feedCatchups.size) {
                   await sleep(300)
                 }
               }
@@ -1750,6 +1871,7 @@ asarPatches:
                 knownTopicChatIds = new Set(data.topicChatIds.filter(Boolean).map(String))
               }
               const list = Array.isArray(data?.tasks) ? data.tasks : []
+              void startFeedScan(data?.feedScanEpoch)
               if (!list.length) checkNextTopicChat()
               for (const task of list) {
                 try {

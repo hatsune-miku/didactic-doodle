@@ -29,7 +29,7 @@ const BRIDGE_POLL_MAX_WAIT_MS = 25 * 1000
 const BRIDGE_ONLINE_WINDOW_MS = 15 * 1000
 const IMAGE_FETCH_TIMEOUT_MS = 30 * 1000
 const MAX_IMAGE_CACHE_FILES = 200
-const SERVER_VERSION = '0.13.0'
+const SERVER_VERSION = '0.14.0'
 const SUBSCRIPTION_STALE_MS = 60000
 const SUBSCRIPTION_EVENTS = {
   5065: 'PUSH_MESSAGES_V2',
@@ -49,6 +49,7 @@ const SUBSCRIPTION_EVENTS = {
 }
 const BUILTIN_DEFAULT_CARD_APP_ID = 'cli_a7451669221f100d' // Miku 机器人 App ID
 const EXPECTED_BRIDGE_CAPABILITIES = [
+  'feed_scan',
   'backfill_chat',
   'sync_chatters',
   'list_bots',
@@ -299,6 +300,8 @@ export function createFmsServer({
   let bridgeVersion = null
   let bridgeCapabilities = null
   let subscriptionReport = null
+  let feedScan = null
+  const missingGroups = new Set()
   const tasks = []
   const taskWaiters = new Map()
   const inFlightIdempotencyKeys = new Set()
@@ -1016,6 +1019,7 @@ export function createFmsServer({
           features: features(),
           bridgeOutdated: isBridgeOutdated(),
           subscriptions: getSubscriptionHealth(),
+          feedScan,
           currentUserId: db.getCurrentUser()?.userId || null,
           latestSeq: db.getLatestSeq(),
           defaultCardAppIdConfigured: Boolean(getEffectiveDefaultCardAppId()),
@@ -1054,6 +1058,25 @@ export function createFmsServer({
         return
       }
       bridgeLastSeenAt = Date.now()
+
+      // 扫描只提交会话索引，实际消息仍通过 /ingest 统一过滤、去重并写入。
+      if (req.method === 'POST' && pathname === '/bridge/feed-scan') {
+        try {
+          const { groups, pages } = await readJsonBody(req)
+          if (!Array.isArray(groups) || groups.length > 300 || !Number.isInteger(pages) || pages < 0 || pages > 10) {
+            return sendJson(res, 400, { error: 'Invalid feed scan' }, cors)
+          }
+          const missing = db.getMissingGroupIds(groups)
+          missingGroups.clear()
+          for (const id of missing) missingGroups.add(id)
+          feedScan = { scannedAt: Date.now(), pages, groups: groups.length, missing: missing.length, recovered: 0 }
+          console.log(`[FMS] feed scan pages=${pages} groups=${groups.length} missing=${missing.length}`)
+          sendJson(res, 200, { missing }, cors)
+        } catch (err) {
+          sendJson(res, 400, { error: String(err?.message || err) }, cors)
+        }
+        return
+      }
 
       if (req.method === 'POST' && pathname === '/bridge/identity') {
         try {
@@ -1122,6 +1145,7 @@ export function createFmsServer({
         const payload = {
           tasks: pending,
           wait: waitMs,
+          feedScanEpoch: pollCapabilities.includes('feed_scan') ? startedAt : undefined,
           excludedChatIds: db.getExcludedChatIds(),
           topicChatIds: db.getTopicChatIds(),
         }
@@ -1212,6 +1236,14 @@ export function createFmsServer({
         const body = await readJsonBody(req)
         const parsed = parseIngestPayload(body)
         const written = db.upsertIngest(parsed)
+        if (missingGroups.size && written.messages > 0) {
+          for (const m of parsed.messages) {
+            if (missingGroups.has(m.chatId) && db.getMessageById(m.messageId, false)?.chatId === m.chatId) {
+              missingGroups.delete(m.chatId)
+              feedScan.recovered++
+            }
+          }
+        }
         if (written.messages > 0) {
           console.log(`[FMS] ingested messages=${written.messages} chats=${written.chats} chatters=${written.chatters}`)
         }

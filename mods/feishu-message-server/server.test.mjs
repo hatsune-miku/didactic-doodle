@@ -23,6 +23,118 @@ function readBridgeScript() {
     .replace('{{WAL_SERVICE_TOKEN}}', 'sim-token')
 }
 
+it('discovers previously read, muted and boxed groups on startup and recovers only missing history', async (t) => {
+  const fms = createFmsServer({ port: 0, dbPath: ':memory:', ingestToken: 'sim-token' })
+  const { port } = await fms.start()
+  t.after(() => fms.stop())
+  const base = 'http://127.0.0.1:' + port
+  const { db } = fms
+  function card(id) {
+    return { id: 'msg-' + id, chatId: id, type: 13, createTime: 1700000000, content: { title: 'test' } }
+  }
+  db.upsertIngest(parseIngestPayload({ chats: { box: { name: 'metadata only' } }, messages: [card('known')] }))
+  db.addExclusion({ matchType: 'id', matchValue: 'blocked' })
+  db.addExclusion({ matchType: 'name', matchValue: 'noise' })
+  const feedCalls = []
+  const reads = []
+  const errors = []
+  const cursor = { id: '551', rankTime: '8900000000000000001' }
+  function group(feedId, extra = {}) {
+    return { feedId, chatData: { name: feedId, chatType: 2, unreadCount: 0, ...extra } }
+  }
+  async function callSdkApi(cmd, args) {
+    const code = Number(cmd.split('|')[0])
+    if (code === 2480) {
+      feedCalls.push([args.filter, args.feedCursor.rankTime, args.boxId])
+      if (args.boxId === 'inbox') return { previews: [group('box')] }
+      if (args.filter === 7) return { previews: [group('read'), group('muted', { isRemind: false })] }
+      if (args.feedCursor.id === '551') return { previews: [group('second')], feedCursor: cursor }
+      return {
+        data: {
+          previews: [
+            group('read'),
+            group('known'),
+            group('blocked'),
+            group('noise'),
+            group('p2p', { chatType: 1 }),
+            group('private', { isCrypto: true }),
+            { feedId: 'doc', docData: {} },
+            { feedId: 'inbox', boxData: {} },
+          ],
+          feedCursor: cursor,
+        },
+      }
+    }
+    if (code === 1020) {
+      reads.push([args.chatId, args.strategy, args.subscribChatEvent])
+      if (args.chatId === 'read' && args.strategy === 2) return { entity: {} }
+      return { entity: { messages: { m: card(args.chatId) } } }
+    }
+    errors.push(code)
+  }
+  const scanUrl = base + '/bridge/feed-scan'
+  assert.equal((await fetch(scanUrl, { method: 'POST' })).status, 401)
+  let nextPoll
+  let epoch
+  const sandbox = {
+    window: {},
+    console,
+    LarkAPI: { transport: { onSdkPush() {}, callSdkApi } },
+    clearTimeout,
+    setTimeout: (fn) => setTimeout(fn, 1),
+    setInterval: () => 0,
+    fetch: async (url, opts) => {
+      if (url.includes('/bridge/tasks') && !url.includes('includeWatermarks=1')) {
+        return new Promise((resolve) => {
+          nextPoll = (id) => resolve({ ok: true, json: async () => ({ wait: 20000, feedScanEpoch: id, tasks: [] }) })
+        })
+      }
+      const response = await fetch(url.replace('127.0.0.1:19533', '127.0.0.1:' + port), opts)
+      if (url.includes('/bridge/tasks')) epoch = (await response.clone().json()).feedScanEpoch
+      return response
+    },
+  }
+  vm.runInNewContext(readBridgeScript(), sandbox)
+  async function waitForScan(recovered) {
+    for (let n = 0; n < 100; n++) {
+      const health = await (await fetch(base + '/health')).json()
+      if (health.feedScan?.recovered === recovered) return health.feedScan
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    assert.fail('missing scan report')
+  }
+  const info = await waitForScan(4)
+  assert.equal(info.groups, 6)
+  assert.equal(info.missing, 4)
+  assert.deepEqual(feedCalls, [
+    [1, '9223372036854775807', undefined],
+    [1, cursor.rankTime, undefined],
+    [7, '9223372036854775807', undefined],
+    [1, '9223372036854775807', 'inbox'],
+  ])
+  assert.deepEqual(reads, [
+    ['read', 2, false],
+    ['read', 3, false],
+    ['second', 2, false],
+    ['muted', 2, false],
+    ['box', 2, false],
+  ])
+  assert.equal(db.getMessageById('msg-read').chatName, 'read')
+  assert.equal(db.getLatestSeq(), 5)
+  const firstPoll = nextPoll
+  firstPoll(epoch)
+  for (let n = 0; n < 100 && firstPoll === nextPoll; n++) {
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  assert.notEqual(nextPoll, firstPoll)
+  assert.equal(feedCalls.length, 4)
+  nextPoll(epoch + 1)
+  const again = await waitForScan(0)
+  assert.equal(again.missing, 0)
+  assert.equal(reads.length, 5)
+  assert.deepEqual(errors, [])
+})
+
 describe('Feishu Message Server (FMS)', () => {
   let instance
   let baseUrl
@@ -866,7 +978,7 @@ describe('Feishu Message Server (FMS)', () => {
         'X-FMS-Ingest-Token': 'act-ingest',
         Origin: 'file://',
       }
-      const newBridgePollUrl = `${actBase}/bridge/tasks?bridgeVersion=0.11.0&capabilities=backfill_chat,sync_chatters,list_bots,invite_bot,send_card,send_card_topic,fetch_image,avatars,fetch_attachment,reactions`
+      const newBridgePollUrl = `${actBase}/bridge/tasks?bridgeVersion=0.14.0&capabilities=feed_scan,backfill_chat,sync_chatters,list_bots,invite_bot,send_card,send_card_topic,fetch_image,avatars,fetch_attachment,reactions`
 
       // 1. Offline bridge returns 503
       const offRes = await fetch(`${actBase}/api/bots`, { headers: roHeaders })
@@ -888,7 +1000,7 @@ describe('Feishu Message Server (FMS)', () => {
       assert.equal(hb.status, 200)
       const freshHealth = await (await fetch(`${actBase}/health`)).json()
       assert.equal(freshHealth.bridgeOutdated, false)
-      assert.equal(freshHealth.bridgeVersion, '0.11.0')
+      assert.equal(freshHealth.bridgeVersion, '0.14.0')
 
       // 4. Read-only token is blocked with 403 on write endpoints & MCP write tools
       const roInvite = await fetch(`${actBase}/api/chats/71001/bots`, {
@@ -1142,6 +1254,7 @@ describe('Feishu Message Server (FMS)', () => {
     }
     async function callSdkApi(cmd, args) {
       const code = Number(cmd.split('|')[0])
+      if (code === 2480) return { previews: [] }
       calls.push(code)
       if (code === 2221) {
         const thread = { id: threadId, rootMessageId: threadId, channel: { id: chatId, type: 1 } }

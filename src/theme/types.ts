@@ -18,6 +18,14 @@ export interface WalAsarPatchFile extends WalAsarPatchBase {
 
 export type WalAsarPatch = WalAsarPatchMainScript | WalAsarPatchFile
 
+/** 服务的一项文字设置，由 WAL 的服务面板代为读写。 */
+export interface WalModServiceSettingField {
+  /** 在设置接口返回的 JSON 对象里的键 */
+  key: string
+  label: string
+  placeholder?: string
+}
+
 export interface WalModServiceConfig {
   /** 可执行命令，如 node / python / 可执行文件路径 */
   command: string
@@ -27,14 +35,18 @@ export interface WalModServiceConfig {
   cwd?: string
   /** 附加环境变量，值支持占位符 */
   env?: Record<string, string>
-  /** 建议本地监听端口 */
+  /** 建议本地监听端口，不写时由 WAL 分配一个空闲端口并一直沿用 */
   port?: number
-  /** 健康检查地址（支持 ${port}） */
+  /** 健康检查地址（支持 ${port}）。返回的 notices 会显示在服务面板上 */
   healthUrl?: string
   /** 随 WAL 启动且该 Mod 已启用时自动拉起，默认 true */
   autoStart?: boolean
   /** 可选：对外 Access Token 管理接口路径，如 /api/tokens */
   tokenApi?: string
+  /** 可选：可写令牌能做的事，显示在生成令牌的选项里 */
+  tokenWriteHint?: string
+  /** 可选：服务设置。GET 返回以 key 为键的 JSON 对象，PUT 提交同样的对象 */
+  settings?: { api: string; fields: WalModServiceSettingField[] }
   /** 可选：对外 MCP HTTP 端点路径，如 /mcp */
   mcpPath?: string
   /** 服务说明 */

@@ -48,6 +48,20 @@ test('starts the packaged FMS with no media tools, no login and a fresh data dir
     assert.ok(health.features.includes('events'))
     assert.ok(!health.features.includes('attachment_frames'))
     assert.equal((await fetch(url + '/')).status, 200)
+    // 服务面板只按 YAML 的声明访问服务，见 docs/architecture/02-local-service-runtime.md
+    const { healthUrl, tokenApi, tokenWriteHint, settings } = mod.service
+    const headers = { 'X-WAL-Service-Token': 'test-only' }
+    assert.equal(new URL(healthUrl.replace('${port}', '1')).pathname, '/health')
+    assert.deepEqual(health.notices, [])
+    assert.ok(tokenWriteHint)
+    assert.deepEqual(await (await fetch(url + tokenApi, { headers })).json(), { tokens: [] })
+    const saved = await (await fetch(url + settings.api, { headers })).json()
+    assert.deepEqual(
+      Object.keys(saved),
+      settings.fields.map((field) => field.key)
+    )
+    const put = await fetch(url + settings.api, { method: 'PUT', headers, body: JSON.stringify(saved) })
+    assert.deepEqual(await put.json(), { ok: true, ...saved })
   } finally {
     child.kill('SIGTERM')
     await closed

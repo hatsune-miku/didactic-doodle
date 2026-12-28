@@ -2,6 +2,15 @@ import { useEffect, useState } from 'react'
 
 import { Alert, Button, CheckBox, Dot, LogView, Tag, TextBox } from '@a1knla/cakeui'
 
+import ServiceSettings from './components/ServiceSettings'
+
+import {
+  ServiceNotice,
+  adminFailure,
+  healthPath,
+  readNotices,
+  settingFields,
+} from '../../../../../../../helper/mod-service'
 import { nativeBridge } from '../../../../../../../ports/bridge'
 import { useLogsStore } from '../../../../../../../store/logs'
 import { useModServicesStore } from '../../../../../../../store/mod-services'
@@ -28,12 +37,6 @@ interface CreatedTokenResult {
   tokenPrefix: string
 }
 
-interface ServiceHealthInfo {
-  bridgeOnline?: boolean
-  bridgeVersion?: string | null
-  bridgeOutdated?: boolean
-}
-
 export default function ServicePanel({ item }: { item: LibraryItem }) {
   const svc = item.theme?.service
   const modId = item.entry.id
@@ -51,13 +54,10 @@ export default function ServicePanel({ item }: { item: LibraryItem }) {
   const [createdToken, setCreatedToken] = useState<CreatedTokenResult | null>(null)
   const [tokenBusy, setTokenBusy] = useState(false)
   const [tokenError, setTokenError] = useState<string | null>(null)
-  const [defaultCardAppId, setDefaultCardAppId] = useState('')
-  const [configBusy, setConfigBusy] = useState(false)
-  const [configMessage, setConfigMessage] = useState<string | null>(null)
-  const [healthInfo, setHealthInfo] = useState<ServiceHealthInfo | null>(null)
+  const [notices, setNotices] = useState<ServiceNotice[]>([])
 
   const isRunning = Boolean(status?.running)
-  const port = status?.port ?? svc?.port ?? 19533
+  const port = status?.port ?? svc?.port
 
   async function loadTokens() {
     if (!svc?.tokenApi || !isRunning) return
@@ -67,71 +67,41 @@ export default function ServicePanel({ item }: { item: LibraryItem }) {
         const parsed = JSON.parse(resp.body) as { tokens?: AccessTokenInfo[] }
         setTokens(Array.isArray(parsed.tokens) ? parsed.tokens : [])
         setTokenError(null)
+      } else {
+        setTokenError(`读取令牌失败: ${adminFailure(resp.status)}`)
       }
     } catch {
       // 服务刚启动监听尚未就绪时静默等待下一次刷新
     }
   }
 
-  async function loadServiceMeta() {
-    if (!isRunning) return
+  async function loadNotices() {
+    const path = svc && healthPath(svc)
+    if (!path || !isRunning) return
     try {
-      const [cfgResp, healthResp] = await Promise.all([
-        nativeBridge.modServiceAdminRequest(modId, 'GET', '/api/config').catch(() => null),
-        nativeBridge.modServiceAdminRequest(modId, 'GET', '/health').catch(() => null),
-      ])
-      if (cfgResp && cfgResp.status >= 200 && cfgResp.status < 300) {
-        const parsed = JSON.parse(cfgResp.body) as { defaultCardAppId?: string }
-        setDefaultCardAppId(parsed.defaultCardAppId || '')
-      }
-      if (healthResp && healthResp.status >= 200 && healthResp.status < 300) {
-        const parsed = JSON.parse(healthResp.body) as ServiceHealthInfo
-        setHealthInfo(parsed)
-      }
-    } catch {}
+      const resp = await nativeBridge.modServiceAdminRequest(modId, 'GET', path)
+      setNotices(readNotices(resp.body))
+    } catch {
+      // 同上，服务尚未就绪
+    }
   }
 
   useEffect(() => {
     setCreatedToken(null)
     setTokenError(null)
-    setConfigMessage(null)
     if (isRunning) {
       const timer = setTimeout(() => {
         if (svc?.tokenApi) loadTokens()
-        loadServiceMeta()
+        loadNotices()
       }, 350)
       return () => clearTimeout(timer)
     }
     setTokens([])
-    setHealthInfo(null)
+    setNotices([])
   }, [isRunning, svc?.tokenApi, modId])
 
   if (!svc) return null
-
-  async function handleSaveDefaultAppId() {
-    setConfigBusy(true)
-    setConfigMessage(null)
-    try {
-      const resp = await nativeBridge.modServiceAdminRequest(
-        modId,
-        'PUT',
-        '/api/config',
-        JSON.stringify({ defaultCardAppId: defaultCardAppId.trim() })
-      )
-      if (resp.status >= 200 && resp.status < 300) {
-        const data = JSON.parse(resp.body) as { defaultCardAppId?: string }
-        setDefaultCardAppId(data.defaultCardAppId || '')
-        setConfigMessage(data.defaultCardAppId ? '已保存默认卡片 App ID' : '已清空默认卡片 App ID')
-        useLogsStore.getState().add(`已更新默认卡片 App ID: ${data.defaultCardAppId || '(空)'}`)
-      } else {
-        setConfigMessage(`保存失败: HTTP ${resp.status}`)
-      }
-    } catch (error) {
-      setConfigMessage(`保存失败: ${String(error)}`)
-    } finally {
-      setConfigBusy(false)
-    }
-  }
+  const fields = settingFields(svc)
 
   async function handleCreateToken() {
     if (!svc?.tokenApi) return
@@ -154,7 +124,7 @@ export default function ServicePanel({ item }: { item: LibraryItem }) {
         useLogsStore.getState().add(`已生成 Access Token: ${data.name} (${scope === 'write' ? '读写' : '只读'})`)
         await loadTokens()
       } else {
-        setTokenError(`生成失败: HTTP ${resp.status}`)
+        setTokenError(`生成失败: ${adminFailure(resp.status)}`)
       }
     } catch (error) {
       setTokenError(`生成失败: ${String(error)}`)
@@ -176,7 +146,7 @@ export default function ServicePanel({ item }: { item: LibraryItem }) {
         useLogsStore.getState().add('已吊销 Access Token')
         await loadTokens()
       } else {
-        setTokenError(`吊销失败: HTTP ${resp.status}`)
+        setTokenError(`吊销失败: ${adminFailure(resp.status)}`)
       }
     } catch (error) {
       setTokenError(`吊销失败: ${String(error)}`)
@@ -217,7 +187,7 @@ export default function ServicePanel({ item }: { item: LibraryItem }) {
           <Dot tone={isRunning ? 'success' : 'neutral'} />
           <span className="service-panel-state">{isRunning ? '服务运行中' : '服务已停止'}</span>
           <span className="service-panel-endpoint wal-copyable">
-            127.0.0.1:{port}
+            {port ? `127.0.0.1:${port}` : '端口在首次启动时分配'}
             {status?.pid ? ` · PID ${status.pid}` : ''}
           </span>
         </div>
@@ -255,14 +225,12 @@ export default function ServicePanel({ item }: { item: LibraryItem }) {
         </Alert>
       )}
 
-      {isRunning && healthInfo?.bridgeOutdated && (
-        <Alert tone="warning" className="service-panel-alert">
-          <span>
-            飞书侧补丁为旧版（{healthInfo.bridgeVersion || 'legacy'}），部分新接口不可用；请先同步源文件、重新应用 Mod
-            并重启飞书。
-          </span>
-        </Alert>
-      )}
+      {isRunning &&
+        notices.map((notice) => (
+          <Alert key={notice.text} tone={notice.tone} className="service-panel-alert">
+            <span className="wal-copyable">{notice.text}</span>
+          </Alert>
+        ))}
 
       {status?.lastError && (
         <Alert tone="danger" className="service-panel-alert">
@@ -281,29 +249,18 @@ export default function ServicePanel({ item }: { item: LibraryItem }) {
         </Button>
       </div>
 
-      {svc.tokenApi && isRunning && (
-        <div className="service-panel-tokens">
-          <div className="service-panel-config-row">
-            <TextBox
-              className="service-panel-token-input"
-              placeholder="默认卡片 App ID，如 cli_xxx（发卡片时可免填）"
-              aria-label="默认卡片 App ID"
-              value={defaultCardAppId}
-              onChange={(event) => setDefaultCardAppId(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter' && !configBusy) handleSaveDefaultAppId()
-              }}
-            />
-            <Button size="small" variant="ghost" loading={configBusy} onClick={handleSaveDefaultAppId}>
-              保存 App ID
-            </Button>
-          </div>
-          {configMessage && <p className="service-panel-config-hint">{configMessage}</p>}
+      {svc.settings && fields.length > 0 && isRunning && (
+        <div className="service-panel-section">
+          <ServiceSettings key={modId} modId={modId} api={svc.settings.api} fields={fields} />
+        </div>
+      )}
 
+      {svc.tokenApi && isRunning && (
+        <div className="service-panel-section">
           <div className="service-panel-token-create">
             <TextBox
               className="service-panel-token-input"
-              placeholder="令牌名称，如 desu-readonly"
+              placeholder="令牌名称，如 my-agent"
               aria-label="新 Access Token 名称"
               value={tokenName}
               onChange={(event) => setTokenName(event.target.value)}
@@ -320,7 +277,7 @@ export default function ServicePanel({ item }: { item: LibraryItem }) {
             checked={allowWriteScope}
             onChange={(event) => setAllowWriteScope(event.target.checked)}
           >
-            允许写操作（邀请应用机器人 / 发卡片，默认只读）
+            {svc.tokenWriteHint ? `允许写操作（${svc.tokenWriteHint}），默认只读` : '允许写操作，默认只读'}
           </CheckBox>
 
           {tokenError && (
@@ -373,7 +330,7 @@ export default function ServicePanel({ item }: { item: LibraryItem }) {
               ))}
             </ul>
           ) : (
-            <p className="service-panel-token-empty">暂无已签发的 Access Token</p>
+            !tokenError && <p className="service-panel-token-empty">暂无已签发的 Access Token</p>
           )}
         </div>
       )}

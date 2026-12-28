@@ -21,6 +21,8 @@ use crate::{
 mod macos;
 
 const MAX_LOG_LINES: usize = 200;
+/// WAL 管理任何本地服务时都携带的请求头，值与注入给服务的 `WAL_SERVICE_TOKEN` 相同。
+const SERVICE_TOKEN_HEADER: &str = "X-WAL-Service-Token";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -147,6 +149,14 @@ fn config_file_path(app_data_dir: &Path, mod_id: &str) -> PathBuf {
     service_configs_dir(app_data_dir).join(format!("{}.json", sanitize_id(mod_id)))
 }
 
+/// Mod 没有声明端口时由系统分配一个空闲端口。写进运行配置后一直沿用，两端拿到的是同一个。
+fn allocate_port() -> WalResult<u16> {
+    TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|listener| listener.local_addr())
+        .map(|addr| addr.port())
+        .map_err(|_| WalError::IoError)
+}
+
 /// 读取或初始化某个 Mod 的本地服务运行配置（端口、写入/管理令牌、数据目录）。
 pub fn get_or_init_config(
     app_data_dir: &Path,
@@ -183,7 +193,10 @@ pub fn get_or_init_config(
     }
 
     let cfg = ServiceRuntimeConfig {
-        port: default_port.unwrap_or(19533),
+        port: match default_port {
+            Some(port) if port > 0 => port,
+            _ => allocate_port()?,
+        },
         token: generate_secret_token(),
         data_dir: data_dir.to_string_lossy().to_string(),
     };
@@ -949,10 +962,11 @@ pub async fn admin_http_request(
         format!("/{}", path)
     };
     let req = format!(
-        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-FMS-Admin-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         method.to_uppercase(),
         safe_path,
         cfg.port,
+        SERVICE_TOKEN_HEADER,
         cfg.token,
         payload.len(),
         payload
@@ -1022,17 +1036,17 @@ mod tests {
     #[test]
     fn parses_windows_netstat_listening_pids_for_exact_port() {
         let sample = "\
-  TCP    0.0.0.0:19533          0.0.0.0:0              LISTENING       12345\r\n\
-  TCP    127.0.0.1:19533        0.0.0.0:0              LISTENING       12345\r\n\
-  TCP    127.0.0.1:19533        127.0.0.1:54321        ESTABLISHED     99999\r\n\
-  TCP    127.0.0.1:195330       0.0.0.0:0              LISTENING       77777\r\n\
-  TCP    [::1]:19533            [::]:0                 LISTENING       23456\r\n";
+  TCP    0.0.0.0:18080          0.0.0.0:0              LISTENING       12345\r\n\
+  TCP    127.0.0.1:18080        0.0.0.0:0              LISTENING       12345\r\n\
+  TCP    127.0.0.1:18080        127.0.0.1:54321        ESTABLISHED     99999\r\n\
+  TCP    127.0.0.1:180800       0.0.0.0:0              LISTENING       77777\r\n\
+  TCP    [::1]:18080            [::]:0                 LISTENING       23456\r\n";
 
         assert_eq!(
-            parse_netstat_listening_pids(sample, 19533),
+            parse_netstat_listening_pids(sample, 18080),
             vec![12345, 23456]
         );
-        assert!(parse_netstat_listening_pids(sample, 19534).is_empty());
+        assert!(parse_netstat_listening_pids(sample, 18081).is_empty());
     }
 
     #[test]
@@ -1048,5 +1062,49 @@ mod tests {
         assert!(!is_port_available(port));
         drop(listener);
         assert!(is_port_available(port));
+    }
+
+    #[test]
+    fn allocates_and_keeps_a_port_the_mod_does_not_declare() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = get_or_init_config(dir.path(), "sample", None).unwrap();
+        assert!(first.port > 0);
+        let again = get_or_init_config(dir.path(), "sample", None).unwrap();
+        assert_eq!((again.port, again.token), (first.port, first.token.clone()));
+        let declared = get_or_init_config(dir.path(), "sample", Some(18080)).unwrap();
+        assert_eq!((declared.port, declared.token), (18080, first.token));
+    }
+
+    #[tokio::test]
+    async fn manages_a_service_with_the_generic_token_header() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = get_or_init_config(dir.path(), "sample", Some(port)).unwrap();
+        let service = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"{\"region\":\"cn\"}") {
+                let mut chunk = [0; 1024];
+                let size = socket.read(&mut chunk).await.unwrap();
+                assert!(size > 0, "request ended early");
+                request.extend_from_slice(&chunk[..size]);
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let body = Some("{\"region\":\"cn\"}".to_string());
+        let response = admin_http_request(dir.path(), "sample", "put", "/settings", body)
+            .await
+            .unwrap();
+        assert_eq!((response.status, response.body.as_str()), (200, "{}"));
+        let request = service.await.unwrap();
+        assert!(request.starts_with("PUT /settings HTTP/1.1\r\n"));
+        assert!(request.contains(&format!("\r\nX-WAL-Service-Token: {}\r\n", cfg.token)));
     }
 }

@@ -1,0 +1,26 @@
+.service-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+
+  .service-settings-row {
+    display: flex;
+    align-items: flex-end;
+    gap: 8px;
+  }
+
+  .service-settings-fields {
+    display: flex;
+    flex: 1 1 0;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .service-settings-message {
+    margin: 0;
+    color: var(--cake-muted);
+    font-size: 12px;
+    overflow-wrap: anywhere;
+  }
+}

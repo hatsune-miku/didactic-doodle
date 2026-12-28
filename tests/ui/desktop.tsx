@@ -16,6 +16,7 @@ const entries = [
   { id: 'quiet', fileName: 'quiet.yaml', enabled: false },
   ...(scenario === 'broken' ? [{ id: 'legacy', fileName: 'legacy.yaml', enabled: true }] : []),
 ]
+if (scenario === 'service') entries.unshift({ id: 'sample', fileName: 'sample.yaml', enabled: true })
 const names = ['浅樱', '清晰文字', '安静模式']
 const descriptions = ['柔和的消息背景与粉色强调', '调整消息文字与段落间距', '收起不常用的视觉元素']
 const patchSets = [
@@ -53,17 +54,61 @@ const patchSets = [
   ],
 ]
 const themes: Record<string, string> = Object.fromEntries(
-  entries.slice(0, 3).map((entry, index) => [
-    entry.fileName,
-    JSON.stringify({
-      id: entry.id,
-      name: names[index],
-      description: descriptions[index],
-      author: 'Miku',
-      asarPatches: { 'webcontent/messenger.asar': patchSets[index] },
-    }),
-  ])
+  entries
+    .filter(({ id }) => ['sakura', 'type', 'quiet'].includes(id))
+    .map((entry, index) => [
+      entry.fileName,
+      JSON.stringify({
+        id: entry.id,
+        name: names[index],
+        description: descriptions[index],
+        author: 'Miku',
+        asarPatches: { 'webcontent/messenger.asar': patchSets[index] },
+      }),
+    ])
 )
+themes['sample.yaml'] = JSON.stringify({
+  id: 'sample',
+  name: '示例服务',
+  description: '带本地服务的 Mod',
+  author: 'Miku',
+  asarPatches: {},
+  service: {
+    command: 'node',
+    port: 18080,
+    healthUrl: 'http://127.0.0.1:${port}/health',
+    tokenApi: '/tokens',
+    tokenWriteHint: '发送消息、修改资料',
+    settings: {
+      api: '/settings',
+      fields: [
+        { key: 'region', label: '区域', placeholder: '如 cn' },
+        { key: 'owner', label: '负责人' },
+      ],
+    },
+    mcpPath: '/mcp',
+  },
+})
+let serviceSettings = JSON.stringify({ region: 'cn', owner: '' })
+function answerAdmin(method: string, path: string, body: string) {
+  if (new URLSearchParams(location.search).get('admin') === 'denied') return { status: 401, body: '{}' }
+  if (path === '/health') {
+    return {
+      status: 200,
+      body: JSON.stringify({ ok: true, notices: [{ tone: 'warning', text: '数据源还没有连接，请先登录。' }] }),
+    }
+  }
+  if (path === '/settings') {
+    if (method === 'PUT') serviceSettings = body
+    return { status: 200, body: serviceSettings }
+  }
+  if (method === 'POST') {
+    const created = { id: '2', token: 'sample_0123456789abcdef', tokenPrefix: 'sample_0123' }
+    return { status: 201, body: JSON.stringify({ ...JSON.parse(body), ...created }) }
+  }
+  const tokens = [{ id: '1', name: 'my-agent', scope: 'read', tokenPrefix: 'sample_89ab', createdAt: 0 }]
+  return { status: 200, body: JSON.stringify({ tokens }) }
+}
 let manifest = JSON.stringify({ themes: scenario === 'empty' ? [] : entries })
 let allowed = scenario !== 'permission'
 let failed = false
@@ -74,7 +119,7 @@ mockIPC(
     const args = payload as Record<string, unknown>
     switch (command) {
       case 'plugin:app|version':
-        return '1.3.10'
+        return '1.4.0'
       case 'plugin:window|set_title':
         return
       case 'get_lark_base_path':
@@ -110,19 +155,20 @@ mockIPC(
       case 'delete_theme':
         return
       case 'list_mod_services':
-        return []
+        if (scenario !== 'service') return []
+        return [{ modId: 'sample', running: true, pid: 4321, port: 18080, dataDir: '/tmp/wal-preview', logs: [] }]
       case 'check_mod_service_port':
-        return { port: Number(args.defaultPort) || 19533, inUse: false, occupants: [] }
+        return { port: Number(args.defaultPort) || 18080, inUse: false, occupants: [] }
       case 'release_mod_service_port':
         return []
       case 'get_or_init_service_config':
-        return { port: 19533, token: 'preview-token', dataDir: '/tmp/wal-preview' }
+        return { port: 18080, token: 'preview-token', dataDir: '/tmp/wal-preview' }
       case 'start_mod_service':
       case 'stop_mod_service':
       case 'open_directory':
         return
       case 'mod_service_admin_request':
-        return { status: 200, body: '{}' }
+        return answerAdmin(String(args.method), String(args.path), String(args.body ?? ''))
       case 'check_lark_write_access':
         if (!allowed) throw 'APP_MANAGEMENT_REQUIRED: 系统阻止修改飞书'
         return

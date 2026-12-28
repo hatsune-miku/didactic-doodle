@@ -18,30 +18,49 @@
 
 ## 1. 声明式服务契约与双端占位符替换
 
-任意 Mod YAML 可增加可选的 `service` 区块：
+任意 Mod YAML 可增加可选的 `service` 区块。WAL 的代码不认识任何具体的 Mod，服务面板上出现什么由这里的声明决定：
 
 ```yaml
-id: feishu-message-server
+id: my-service
 service:
   command: node
   args: ['server.mjs']
   cwd: '${modDir}'
-  port: 19533
+  port: 18080
   healthUrl: 'http://127.0.0.1:${port}/health'
   autoStart: true
   tokenApi: '/api/tokens'
+  tokenWriteHint: 发送消息、修改资料
+  settings:
+    api: '/api/config'
+    fields:
+      - key: region
+        label: 区域
+        placeholder: 如 cn
   mcpPath: '/mcp'
   env:
-    WAL_NODE_REQUIRE_FTS5: '1'
-    FMS_PORT: '${port}'
-    FMS_INGEST_TOKEN: '${token}'
-    FMS_DATA_DIR: '${dataDir}'
+    MY_PORT: '${port}'
+    MY_TOKEN: '${token}'
+    MY_DATA_DIR: '${dataDir}'
 ```
+
+实际例子见 [FMS 的 YAML](../../mods/feishu-message-server/wal-mod-fms.yaml)。
+
+### 服务需要实现的接口
+
+以下接口都是可选的，声明了才会使用。WAL 发出的请求都携带 `X-WAL-Service-Token`，值与注入给服务的 `WAL_SERVICE_TOKEN` 相同，服务应校验它，不符时返回 `401`。WAL 1.3.x 发送的是 `X-FMS-Admin-Token`，需要兼容旧版的服务可以同时接受。
+
+| 声明 | 服务提供的接口 | 服务面板的表现 |
+| --- | --- | --- |
+| `healthUrl` | `GET`，JSON 里可带 `notices: [{ tone, text }]`，`tone` 为 `neutral`、`warning` 或 `danger` | 服务运行时显示这些提示，最多 3 条。只使用路径部分，请求固定发往本服务的端口 |
+| `tokenApi` | `GET` 返回 `{ tokens: [{ id, name, scope, tokenPrefix, createdAt, lastUsedAt }] }`。`POST { name, scope }` 返回 `{ id, name, scope, token, tokenPrefix }`，`scope` 为 `read` 或 `write`。`DELETE <tokenApi>/<id>` 吊销 | 生成、列出和吊销访问令牌。`tokenWriteHint` 说明可写令牌能做什么 |
+| `settings` | `GET <api>` 返回以 `key` 为键的 JSON 对象，值为字符串。`PUT <api>` 提交全部声明的键，返回保存后的对象 | 每项一个文本框，一起保存。读取失败时不能保存，避免覆盖已有设置 |
+| `mcpPath` | MCP HTTP 端点 | 生成令牌后可复制 MCP 配置 |
 
 ### 双端变量注入模型
 
 WAL 为每个声明了 `service` 的 Mod 在 `<app_data>/service-configs/<modId>.json` 中自动生成并持久化一份本机专属配置：
-- `port`：来自 YAML 声明的端口（若后续 YAML 修改了 `port`，`get_or_init_config` 会自动同步更新并回写配置，避免旧缓存锁死端口）；
+- `port`：来自 YAML 声明的端口，没有声明时由系统分配一个空闲端口并一直沿用（若后续 YAML 修改了 `port`，`get_or_init_config` 会自动同步更新并回写配置，避免旧缓存锁死端口）；
 - `token`：由双 UUID v4 拼接生成的 64 位随机十六进制密钥（每台机器独立，从不写入 Mod YAML）；
 - `dataDir`：隔离的持久化目录 `<app_data>/service-data/<modId>`。
 
@@ -57,9 +76,9 @@ WAL 为每个声明了 `service` 的 Mod 在 `<app_data>/service-configs/<modId>
 
 ## 2. 回环管理代理：为什么不给管理接口开 CORS
 
-WAL 的前端界面运行在 Tauri WebView 中，需要向本地服务（如 FMS）发起高权限管理请求（签发与吊销 Access Token）。
+WAL 的前端界面运行在 Tauri WebView 中，需要向本地服务发起高权限管理请求（签发与吊销 Access Token、读写设置）。
 
-如果让 WebView 直接 `fetch("http://127.0.0.1:19533/api/tokens")`，本地服务就必须返回 `Access-Control-Allow-Origin` 响应头，且 WebView 侧必须持有 `X-FMS-Admin-Token`——这会扩大攻击面（一旦 CORS 配置不慎，本机打开的任意网页都可能尝试探测管理接口）。
+如果让 WebView 直接 `fetch("http://127.0.0.1:<port>/api/tokens")`，本地服务就必须返回 `Access-Control-Allow-Origin` 响应头，且 WebView 侧必须持有 `X-WAL-Service-Token`——这会扩大攻击面（一旦 CORS 配置不慎，本机打开的任意网页都可能尝试探测管理接口）。
 
 因此 WAL 采用 **Rust 端直连回环代理**（`mod_service_admin_request`）：
 
@@ -67,19 +86,19 @@ WAL 的前端界面运行在 Tauri WebView 中，需要向本地服务（如 FMS
 sequenceDiagram
     participant UI as WAL WebView (ServicePanel)
     participant Rust as WAL Rust (service_manager)
-    participant Svc as 本地 Mod 服务 (127.0.0.1:19533)
+    participant Svc as 本地 Mod 服务 (127.0.0.1:port)
 
     UI->>Rust: invoke("mod_service_admin_request", { modId, method, path, body })
     Note over Rust: 从 service-configs/<modId>.json 读取 port 与 token
-    Rust->>Svc: TCP 127.0.0.1:port HTTP/1.1<br/>X-FMS-Admin-Token: <token>
-    Note over Svc: 校验 Admin Token（不返回任何 CORS 头）
+    Rust->>Svc: TCP 127.0.0.1:port HTTP/1.1<br/>X-WAL-Service-Token: <token>
+    Note over Svc: 校验管理令牌（不返回任何 CORS 头）
     Svc-->>Rust: HTTP 响应（支持 chunked 解码）
     Rust-->>UI: { status, body }
 ```
 
 这套设计带来两个直接收益：
-- 管理密钥（`X-FMS-Admin-Token`）始终留在 Rust 原生层，不暴露给前端 JS；
-- 本地服务对 `/api/tokens` 完全不返回 CORS 头，浏览器里的任何网页都无法跨域读取响应。
+- 管理密钥（`X-WAL-Service-Token`）始终留在 Rust 原生层，不暴露给前端 JS；
+- 本地服务对管理接口完全不返回 CORS 头，浏览器里的任何网页都无法跨域读取响应。
 
 ---
 

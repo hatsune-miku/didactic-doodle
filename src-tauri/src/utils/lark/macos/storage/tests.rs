@@ -139,7 +139,7 @@ fn installed_messenger_archive_round_trip() {
         "webcontent/messenger.asar".into(),
     )
     .unwrap();
-    // Verify the exact entry point selected by wal-mod-fms.yaml, not just
+    // Verify the exact `runtime~messenger` entry point Mods can name, not just
     // the generic theme resolution path.
     let inner = file.get_main_script_path("runtime~messenger").unwrap();
     assert_eq!(inner, file.get_main_script_path("messenger").unwrap());

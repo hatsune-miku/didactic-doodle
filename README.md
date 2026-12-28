@@ -100,7 +100,7 @@ npm run kfc:publish -- --version <版本号>
 macOS 使用：
 
 ```sh
-yarn kfc:pack:macos --version 1.3.10 --target aarch64-apple-darwin
+yarn kfc:pack:macos --version 1.4.0 --target aarch64-apple-darwin
 ```
 
 Mac ZIP 包包含完整 `.app` 和 `launch.command`。启动脚本会恢复 KFC 解压时丢失的执行权限，并透传启动参数。版本号必须与 `src-tauri/tauri.conf.json` 一致。Apple Silicon 包另附可选的 `mods/feishu-message-server` 目录，[导入与检查步骤](docs/MACOS.md#apple-silicon-上的-fms)见 macOS 说明。打包不会发布到 KFC Hub。

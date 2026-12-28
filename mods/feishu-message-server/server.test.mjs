@@ -175,6 +175,10 @@ describe('Feishu Message Server (FMS)', () => {
     assert.equal(data.runtime.arch, process.arch)
     assert.equal(data.runtime.node, process.versions.node)
     assert.equal(data.features.includes('attachment_frames'), data.runtime.ffmpeg && data.runtime.ffprobe)
+    for (const feature of ['attachments', 'events', 'stickers', 'backfill_latest']) {
+      assert.ok(data.features.includes(feature), feature)
+    }
+    assert.deepEqual(data.notices, [])
     assert.equal(data.stats.messages, 0)
   })
 
@@ -244,6 +248,25 @@ describe('Feishu Message Server (FMS)', () => {
     assert.equal(ok.status, 200)
     const body = await ok.json()
     assert.deepEqual(body.written, { chats: 1, chatters: 2, messages: 2, skippedExcluded: 0 })
+  })
+
+  // README「正文里的标记」是对外约定，改动要同时改文档和版本说明。
+  it('writes what is not text into textContent as documented', () => {
+    function text(type, content) {
+      const { messages } = parseIngestPayload({ messages: [{ id: 'm', chatId: 'c', type, content }] })
+      return messages[0].textContent
+    }
+    function rich(tag, property) {
+      return text(4, { richText: { elementIds: ['1'], elements: { 1: { tag, property } } } })
+    }
+    assert.equal(rich(2, { image: {} }), '[图片]')
+    assert.equal(rich(2, { image: { alt: '登录页' } }), '[图片: 登录页]')
+    assert.equal(rich(18, { media: { name: 'a.mp4', mime: 'video/mp4' } }), '[视频: a.mp4]')
+    assert.equal(rich(10, { emotion: { key: 'SMILE' } }), '[表情:SMILE]')
+    assert.equal(rich(10, { emotion: {} }), '[表情]')
+    assert.equal(text(5, {}), '[图片]')
+    assert.equal(text(3, { name: 'a.log' }), '[文件] a.log')
+    assert.equal(text(3, {}), '[文件]')
   })
 
   it('blocks unauthorized reads on REST and MCP endpoints', async () => {
@@ -742,6 +765,9 @@ describe('Feishu Message Server (FMS)', () => {
       body: JSON.stringify({ chatId: 'c1', count: 10 }),
     })
     assert.equal(concurrentRes.status, 429)
+    const busy = await concurrentRes.json()
+    assert.equal(busy.code, 'sync_busy')
+    assert.equal(busy.retryAfterSec, undefined)
 
     // Complete activeTask so queue is clean
     await fetch(`${baseUrl}/bridge/tasks`, {
@@ -756,6 +782,99 @@ describe('Feishu Message Server (FMS)', () => {
       },
       body: JSON.stringify({ status: 'done', fetchedMessages: 0, fetchedChatters: 0 }),
     })
+  })
+
+  it('reads the latest messages of a chat over REST and MCP, whatever is already stored', async (t) => {
+    const fms = createFmsServer({ port: 0, dbPath: ':memory:', ingestToken: 'sim-token' })
+    const { port } = await fms.start()
+    t.after(() => fms.stop())
+    const base = 'http://127.0.0.1:' + port
+    fms.db.upsertIngest(
+      parseIngestPayload({ messages: [{ id: 'm1', chatId: 'c1', type: 4, position: 40, content: { text: 'stored' } }] })
+    )
+    const { token } = fms.db.createAccessToken('reader')
+    const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }
+    const bridgeHeaders = { 'X-FMS-Ingest-Token': 'sim-token', 'Content-Type': 'application/json' }
+    async function backfill(body) {
+      const res = await fetch(base + '/api/sync/backfill-chat', { method: 'POST', headers, body: JSON.stringify(body) })
+      return (await res.json()).task
+    }
+    async function finish(fetchedMessages) {
+      const { tasks } = await (await fetch(base + '/bridge/tasks', { headers: bridgeHeaders })).json()
+      assert.equal(tasks.length, 1)
+      await fetch(`${base}/bridge/tasks/${tasks[0].id}/report`, {
+        method: 'POST',
+        headers: bridgeHeaders,
+        body: JSON.stringify({ status: 'done', fetchedMessages }),
+      })
+      return tasks[0].params
+    }
+    const older = await backfill({ chatId: 'c1' })
+    assert.equal(older.params.beforePosition, 40)
+    await finish(1)
+    const latest = await backfill({ chatId: 'c1', latest: true })
+    assert.ok((await finish(7)).beforePosition <= 1)
+    const seen = await (await fetch(base + '/api/sync/tasks/' + latest.id, { headers })).json()
+    assert.equal(seen.task.status, 'done')
+    assert.equal(seen.task.fetchedMessages, 7)
+
+    const mcp = fetch(base + '/mcp', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'fms_backfill_chat', arguments: { chatId: 'c1', latest: true } },
+      }),
+    })
+    while (!(await (await fetch(base + '/api/sync/tasks', { headers })).json()).tasks.some((x) => x.status === 'queued'));
+    assert.ok((await finish(3)).beforePosition <= 1)
+    assert.equal(JSON.parse((await (await mcp).json()).result.content[0].text).fetchedMessages, 3)
+  })
+
+  it('says whether a failed card may have been sent, and never sends it later or twice', async (t) => {
+    const fms = createFmsServer({ port: 0, dbPath: ':memory:', ingestToken: 'sim-token', bridgeTimeoutMs: 150 })
+    const { port } = await fms.start()
+    t.after(() => fms.stop())
+    const base = 'http://127.0.0.1:' + port
+    const { token } = fms.db.createAccessToken('writer', 'write')
+    const poll = base + '/bridge/tasks?bridgeVersion=0.14.0&capabilities=send_card'
+    async function poke() {
+      const res = await fetch(poll, { headers: { 'X-FMS-Ingest-Token': 'sim-token' } })
+      return (await res.json()).tasks
+    }
+    async function send(idempotencyKey) {
+      const res = await fetch(base + '/api/chats/71001/card', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'hello', idempotencyKey }),
+      })
+      return { status: res.status, ...(await res.json()) }
+    }
+    const offline = await send('k0')
+    assert.equal(offline.status, 503)
+    assert.equal(offline.unconfirmed, false)
+    await poke()
+
+    // Never taken by the client: not sent, and no longer there for it to take.
+    const waited = await send('k1')
+    assert.equal(waited.status, 504)
+    assert.equal(waited.unconfirmed, false)
+    assert.deepEqual(await poke(), [])
+
+    // Taken and not heard of again: it may be in the chat, so the same key only gives that answer again.
+    const pending = send('k2')
+    let taken = []
+    while (taken.length === 0) taken = await poke()
+    const lost = await pending
+    assert.equal(lost.status, 504)
+    assert.equal(lost.unconfirmed, true)
+    const again = await send('k2')
+    assert.equal(again.status, 504)
+    assert.equal(again.unconfirmed, true)
+    assert.equal(again.error, lost.error)
+    assert.deepEqual(await poke(), [])
   })
 
   it('shares the default 600 requests per 30 seconds between REST and MCP', async () => {
@@ -796,7 +915,9 @@ describe('Feishu Message Server (FMS)', () => {
       })
       assert.equal(blockedRest.status, 429)
       assert.ok(Number(blockedRest.headers.get('retry-after')) >= 1)
-      assert.match((await blockedRest.json()).error, /600 requests per 30 seconds/)
+      const limited = await blockedRest.json()
+      assert.match(limited.error, /600 requests per 30 seconds/)
+      assert.equal(limited.code, 'rate_limited')
 
       const blockedMcp = await fetch(`${rlBase}/mcp`, {
         method: 'POST',
@@ -828,7 +949,10 @@ describe('Feishu Message Server (FMS)', () => {
     const blocked = await invite()
     assert.equal(blocked.status, 429)
     assert.ok(Number(blocked.headers.get('retry-after')) >= 1)
-    assert.match((await blocked.json()).error, /100 write actions per 60 seconds/)
+    const limited = await blocked.json()
+    assert.match(limited.error, /100 write actions per 60 seconds/)
+    assert.equal(limited.code, 'rate_limited')
+    assert.ok(limited.retryAfterSec >= 1)
     const read = await fetch(base + '/api/stats', { headers })
     assert.equal(read.status, 200)
     assert.equal(read.headers.get('x-ratelimit-remaining'), '498')
@@ -958,7 +1082,7 @@ describe('Feishu Message Server (FMS)', () => {
       const roTokRes = await fetch(`${actBase}/api/tokens`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-FMS-Admin-Token': 'act-admin' },
-        body: JSON.stringify({ name: 'desu-readonly' }),
+        body: JSON.stringify({ name: 'agent-reader' }),
       })
       const roCreated = await roTokRes.json()
       assert.equal(roCreated.scope, 'read')
@@ -990,6 +1114,9 @@ describe('Feishu Message Server (FMS)', () => {
       const legacyHealth = await (await fetch(`${actBase}/health`)).json()
       assert.equal(legacyHealth.bridgeOutdated, true)
       assert.equal(legacyHealth.bridgeVersion, 'legacy (<0.5.0)')
+      assert.equal(legacyHealth.notices.length, 1)
+      assert.equal(legacyHealth.notices[0].tone, 'warning')
+      assert.match(legacyHealth.notices[0].text, /旧版/)
 
       const legacyBotsRes = await fetch(`${actBase}/api/bots`, { headers: roHeaders })
       assert.equal(legacyBotsRes.status, 426)
@@ -1001,6 +1128,7 @@ describe('Feishu Message Server (FMS)', () => {
       const freshHealth = await (await fetch(`${actBase}/health`)).json()
       assert.equal(freshHealth.bridgeOutdated, false)
       assert.equal(freshHealth.bridgeVersion, '0.14.0')
+      assert.deepEqual(freshHealth.notices, [])
 
       // 4. Read-only token is blocked with 403 on write endpoints & MCP write tools
       const roInvite = await fetch(`${actBase}/api/chats/71001/bots`, {
@@ -1032,12 +1160,14 @@ describe('Feishu Message Server (FMS)', () => {
       })
       assert.equal(emptyRes.status, 400)
 
-      const cfgBefore = await (
-        await fetch(`${actBase}/api/config`, {
-          headers: { 'X-FMS-Admin-Token': 'act-admin' },
-        })
-      ).json()
-      assert.equal(cfgBefore.defaultCardAppId, 'cli_a7451669221f100d')
+      // Both the header WAL gives every service and the one before it.
+      for (const header of ['X-WAL-Service-Token', 'X-FMS-Admin-Token']) {
+        const cfgBefore = await fetch(`${actBase}/api/config`, { headers: { [header]: 'act-admin' } })
+        assert.equal((await cfgBefore.json()).defaultCardAppId, 'cli_a7451669221f100d')
+        for (const url of ['/api/config', '/api/tokens']) {
+          assert.equal((await fetch(actBase + url, { headers: { [header]: 'wrong' } })).status, 401)
+        }
+      }
 
       // 6. Admin PUT /api/config overrides defaultCardAppId dynamically
       const setCfgRes = await fetch(`${actBase}/api/config`, {
@@ -1181,7 +1311,9 @@ describe('Feishu Message Server (FMS)', () => {
       })
       const failCardRes = await failCardPromise
       assert.equal(failCardRes.status, 502)
-      assert.match((await failCardRes.json()).error, /7005 SEND_PREVIEW_CARD/)
+      const failCard = await failCardRes.json()
+      assert.match(failCard.error, /7005 SEND_PREVIEW_CARD/)
+      assert.equal(failCard.unconfirmed, false)
 
       // Verify audit logs recorded both success and error with token identity
       const auditRes = await fetch(`${actBase}/api/audit-logs?limit=10`, { headers: roHeaders })
@@ -1289,7 +1421,11 @@ describe('Feishu Message Server (FMS)', () => {
         if (scenario === 'empty reply') reply.content = { cardContent: { richtext: { innerText: '', elementIds: [] } } }
         return { entity: { messages: { [messageId]: reply } } }
       }
-      if (code === 7005) return { sendCardInfos: [{ chatId, status: 0, openMessageId: 'om_normal' }] }
+      if (code === 7005) {
+        if (scenario === 'lost response') throw new Error('disconnected')
+        const status = scenario === 'rejected' ? 230002 : 0
+        return { sendCardInfos: [{ chatId, status, openMessageId: 'om_normal' }] }
+      }
       throw new Error('Unexpected SDK command: ' + code)
     }
     const ready = Promise.withResolvers()
@@ -1356,8 +1492,12 @@ describe('Feishu Message Server (FMS)', () => {
       const failed = await api(path, body)
       assert.equal(failed.status, 502, failed.data.error)
       assert.ok(failed.data.error)
-      if (scenario === 'unconfirmed' || scenario === 'empty reply') {
-        assert.equal((await api(path, body)).status, 502)
+      const unconfirmed = scenario === 'unconfirmed' || scenario === 'empty reply'
+      assert.equal(failed.data.unconfirmed, unconfirmed)
+      if (unconfirmed) {
+        const replay = await api(path, body)
+        assert.equal(replay.status, 502)
+        assert.equal(replay.data.unconfirmed, true)
         assert.deepEqual(calls.splice(0), [2221, 7004, 1001, 2003, 1])
       } else {
         const created = scenario === 'new topic' || scenario === 'empty draft'
@@ -1366,7 +1506,15 @@ describe('Feishu Message Server (FMS)', () => {
     }
     const ordinary = await api(path, { text: 'normal' })
     assert.equal(ordinary.data.openMessageId, 'om_normal')
-    assert.deepEqual(calls, [7004, 7005])
+    assert.deepEqual(calls.splice(0), [7004, 7005])
+    for (scenario of ['rejected', 'lost response']) {
+      const failed = await api(path, { text: 'normal', idempotencyKey: scenario })
+      assert.equal(failed.status, 502)
+      assert.equal(failed.data.unconfirmed, scenario === 'lost response')
+      assert.deepEqual(calls.splice(0), [7004, 7005])
+      await api(path, { text: 'normal', idempotencyKey: scenario })
+      assert.deepEqual(calls.splice(0), scenario === 'rejected' ? [7004, 7005] : [])
+    }
   })
 
   it('supports bridge identity (/api/me), mentions/isAtAll/senderType, cross-chat monotonic seq, and send_card idempotencyKey', async () => {
@@ -2383,7 +2531,7 @@ describe('Feishu Message Server (FMS)', () => {
         await fetch(`${imgBase}/api/tokens`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-FMS-Admin-Token': 'img-admin' },
-          body: JSON.stringify({ name: 'desu-ro', scope: 'read' }),
+          body: JSON.stringify({ name: 'reader', scope: 'read' }),
         })
       ).json()
       assert.equal(roTok.scope, 'read')

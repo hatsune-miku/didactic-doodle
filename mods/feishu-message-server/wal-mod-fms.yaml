@@ -10,6 +10,13 @@ service:
   healthUrl: 'http://127.0.0.1:${port}/health'
   autoStart: true
   tokenApi: '/api/tokens'
+  tokenWriteHint: 邀请应用机器人、发卡片、添加和撤销表情回应
+  settings:
+    api: '/api/config'
+    fields:
+      - key: defaultCardAppId
+        label: 默认卡片 App ID
+        placeholder: 如 cli_xxx，发卡片时可不填
   mcpPath: '/mcp'
   description: 本地消息采集、SQLite 持久化与 MCP 服务
   env:
@@ -32,7 +39,7 @@ asarPatches:
           const TOKEN = '{{WAL_SERVICE_TOKEN}}'
           const BASE_URL = `http://127.0.0.1:${PORT}`
           const ENDPOINT = `${BASE_URL}/ingest`
-          const BRIDGE_VERSION = '0.14.0'
+          const BRIDGE_VERSION = '0.15.0'
           // 取任务的请求让 FMS 最多挂起这么久（长轮询）：有任务立即返回，返回后马上发下一次。
           // 飞书窗口在后台时计时器会被限流到每分钟一次，网络请求的回调不会，所以取任务和在线状态都不受影响
           const BRIDGE_POLL_WAIT_MS = 20000
@@ -1342,7 +1349,13 @@ asarPatches:
                 version: 2,
               })
             } catch (err) {
-              throw new Error(`[step=7005 SEND_PREVIEW_CARD] ${formatSdkError(err)}`)
+              // 已经提交，抛错不等于没有发出（例如等待响应时断线）
+              await reportTask(task.id, {
+                status: 'error',
+                result: { chatId, deliveryUnconfirmed: true },
+                error: `[step=7005 SEND_PREVIEW_CARD] ${formatSdkError(err)}。请先在飞书核实投递结果，勿重复发送`,
+              })
+              return
             }
 
             const sendCardInfos = sendRes?.sendCardInfos ?? null

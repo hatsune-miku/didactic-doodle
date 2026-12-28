@@ -1,6 +1,6 @@
 const SERVER_INFO = {
   name: 'feishu-message-server',
-  version: '0.14.0',
+  version: '0.15.0',
 }
 
 const PROTOCOL_VERSION = '2025-03-26'
@@ -166,17 +166,18 @@ const TOOLS = [
   {
     name: 'fms_backfill_chat',
     description:
-      '通过本机在线的飞书客户端主动向前拉取指定会话更早的历史消息入库（只读，受本人权限约束，单次最多拉取 60 条）。拉取完成后可再调用 fms_get_chat_messages 读取。',
+      '通过本机在线的飞书客户端拉取指定会话的历史消息入库（只读，受本人权限约束，单次最多拉取 60 条）。默认从已有的最早一条向前拉取，latest 为 true 时改为拉取最新的消息。拉取完成后可再调用 fms_get_chat_messages 读取。',
     inputSchema: {
       type: 'object',
       properties: {
-        chatId: { type: 'string', description: '要拉取更早历史的会话 ID' },
+        chatId: { type: 'string', description: '要拉取消息的会话 ID' },
         count: {
           type: 'integer',
           minimum: 1,
           maximum: MCP_LIMITS.backfillMax,
           default: MCP_LIMITS.backfillDefault,
         },
+        latest: { type: 'boolean', default: false, description: '从会话最新的消息开始拉取，用来补上最近漏收的消息' },
       },
       required: ['chatId'],
       additionalProperties: false,
@@ -485,7 +486,7 @@ async function callTool(db, name, args = {}, syncController = null, verifiedToke
         throw new Error('Feishu client bridge is offline; please ensure Feishu is running with the updated FMS Mod')
       }
       const count = clampInt(args.count, MCP_LIMITS.backfillDefault, 1, MCP_LIMITS.backfillMax)
-      const task = syncController.enqueueBackfillChat({ chatId: args.chatId, count })
+      const task = syncController.enqueueBackfillChat({ chatId: args.chatId, count, latest: args.latest === true })
       const finalTask = await syncController.waitForTask(task.id, 15000)
       return {
         chatId: args.chatId,

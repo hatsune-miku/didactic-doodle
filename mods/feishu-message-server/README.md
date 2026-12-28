@@ -46,7 +46,7 @@
 
 同一群的定期检查至少间隔 2 分钟。群数量、客户端在线状态和任务负载都会影响实际间隔。补查或重复推送不会覆盖已有消息的入库时间。
 
-启用启动扫描需要同时更新本地服务和飞书页面脚本。在 WAL 同步 FMS 源文件，重启本地服务，重新应用 Mod 并启动飞书。通过 `/health` 确认 `version` 和 `bridgeVersion` 均为 `0.14.0` 且 `bridgeOnline` 为 `true`。睡眠唤醒或网络恢复后，桥接会检查超时的取任务请求并重新获取水位，不会重发已经开始执行的写操作。
+启用启动扫描需要同时更新本地服务和飞书页面脚本。在 WAL 同步 FMS 源文件，重启本地服务，重新应用 Mod 并启动飞书。通过 `/health` 确认 `version` 和 `bridgeVersion` 均不低于 `0.14.0` 且 `bridgeOnline` 为 `true`。只更新并重启服务时，`bridgeVersion` 会暂时低于 `version`。是否必须重新应用 Mod，看 `bridgeOutdated`。睡眠唤醒或网络恢复后，桥接会检查超时的取任务请求并重新获取水位，不会重发已经开始执行的写操作。
 
 ## 检查订阅
 
@@ -78,6 +78,48 @@ Authorization: Bearer <token>
 
 推送遵守噪音群排除规则，在本地入库成功后触发。飞书尚未交给 FMS 的消息要等客户端推送或后台补收后才会出现。
 
+## 接口约定
+
+外部程序只应依赖本文档写明的路径、参数和字段。没有写明的字段、`error` 的措辞、数据库结构和飞书侧脚本随时可能改变。
+
+### 判断支持哪些能力
+
+`GET /health`（无需令牌）和 `GET /api/stats` 的 `features` 列出服务端能力，`bridgeCapabilities` 列出飞书侧脚本的能力。先看有没有需要的名字，再调用对应接口，不要比较版本号或尝试后解析报错。
+
+| `features` 中的名字 | 对应接口 |
+| --- | --- |
+| `attachments`、`attachment_frames` | [头像和历史附件](#头像和历史附件) |
+| `events` | [实时事件流](#实时事件流) |
+| `reactions` | [消息表情回应](#消息表情回应) |
+| `stickers`（0.15.0 起） | `GET /api/stickers/:key` |
+| `backfill_latest`（0.15.0 起） | [补拉历史](#补拉历史)的 `latest` 参数 |
+
+### 请求失败
+
+失败时返回 HTTP 状态码和 JSON。`error` 是给人看的说明，措辞会变。程序按下列字段判断。
+
+| 字段 | 含义 |
+| --- | --- |
+| `code` | 需要程序区分的原因。`429` 时 `rate_limited` 表示超出请求额度，`sync_busy` 表示已有补拉任务在执行，等它结束即可。附件接口的取值见[头像和历史附件](#头像和历史附件)。其他失败不一定有。 |
+| `retryAfterSec` | 只随 `rate_limited` 返回，几秒后可以再试，与 `Retry-After` 响应头相同。 |
+| `unconfirmed` | 写操作交给飞书后没有得到确认，结果未知。为 `true` 时先到飞书核实，不要直接重试。发卡片失败时总会返回这个字段，`false` 表示没有发出。 |
+
+### 正文里的标记
+
+`textContent` 是消息的纯文本。文字以外的内容按下表写成标记，REST、MCP 和事件流相同。
+
+| 内容 | 标记 |
+| --- | --- |
+| 图片 | `[图片]`，带说明时为 `[图片: 说明]`。一条消息里第 n 个图片标记对应 `GET /api/messages/:messageId/images/:index` 中从 0 开始的第 n 个 |
+| 富文本里的表情 | `[表情:KEY]`，`KEY` 与表情回应的类型相同，例如 `[表情:SMILE]`。缺少名称时为 `[表情]` |
+| 表情包消息 | `[表情]` |
+| 文件消息 | `[文件] 文件名`，缺少文件名时为 `[文件]` |
+| 视频 | 视频消息为 `[视频] 文件名`，缺少文件名时为 `[视频/媒体]`。富文本里的视频为 `[视频: 文件名]` |
+| 语音消息 | `[语音] 转写文字`，没有转写时为 `[语音]` |
+| 撤回的消息 | `[已撤回消息]` |
+
+文件名、大小和类型优先从消息的 `attachments` 读取，标记只用于在正文中定位。用户也可能手动输入相同的文字。
+
 ## REST 查询接口
 
 所有对外 `/api/*` 与 `/mcp` 接口均需携带已签发的 Access Token（`Authorization: Bearer <token>` 或 `X-FMS-Token: <token>`）。除 `GET /api/events` 外，同一令牌的 REST 和 MCP 请求共享 **30 秒 600 次**滑动窗口额度（超限返回 `429` 与 `Retry-After`）。手动历史回填每次限一个群，任务串行执行。
@@ -94,12 +136,27 @@ Authorization: Bearer <token>
 - `GET /api/messages/:messageId/context?before=5&after=5`：单条消息上下文
 - `GET /api/exclusions`、`POST /api/exclusions`、`DELETE /api/exclusions/:ruleKey`：管理排除的噪音群规则（默认排除 `工单-TASK通知`、`机器人测试`、`邮箱助手`，支持一键清理历史）
 - `DELETE /api/chats/:chatId`：按群删除该群的热/冷全部消息
-- `POST /api/sync/backfill-chat`：通过在线飞书客户端向前拉取指定群更早历史消息（只读，`{ chatId, count }`）
+- `POST /api/sync/backfill-chat`：通过在线飞书客户端拉取指定会话的历史消息，见[补拉历史](#补拉历史)
 - `POST /api/sync/chatters`：通过在线飞书客户端补全库内未知发送人的姓名
 - `GET /api/sync/tasks`：查看飞书桥接在线状态与最近同步任务
+- `GET /api/sync/tasks/:taskId`：查询一个同步任务的进度
 - `GET /api/bots?q=&offset=0&count=20`：通过在线飞书客户端列出当前用户可见的应用机器人（`2038 GET_BOTS`，支持关键词 `q` 自动翻页筛选，返回 `botId`、文本 `description` 与关联 `appId`）
 - `POST /api/chats/:chatId/bots`（需 `scope=write` 令牌，写操作独立限流 100 次/60s）：以当前用户身份邀请应用机器人进群（`1107` 检查在群 + `2013 ADD_CHAT_CHATTERS` + `2 MGET_CHATS`，返回 `alreadyInChat`、`newlyAdded`、`verifiedInChat`、`chatterCount`）
 - `POST /api/chats/:chatId/card` 以当前用户身份发卡片，要求 `scope=write`，写操作独立限流 100 次/60s。接受裸 `card`、完整交互卡片信封或快捷 `text`，默认使用 WAL 配置或 Miku 应用 `cli_a7451669221f100d`，可传 `appId` 覆盖。
+
+### 补拉历史
+
+`POST /api/sync/backfill-chat` 让在线的飞书客户端读取一个会话的历史消息并入库，只读令牌即可调用。
+
+| 参数 | 含义 |
+| --- | --- |
+| `chatId` | 会话 ID，一次一个 |
+| `count` | 想要的条数，1–200，默认 50。飞书按页返回，实际条数可能略多或更少 |
+| `latest` | 默认 `false`，从已入库的最早一条继续向前读。为 `true` 时从会话最新的消息开始读，用来补上最近漏收的消息。0.15.0 起支持，`features` 包含 `backfill_latest` |
+
+接受后返回 `202` 和 `task`。用 `GET /api/sync/tasks/:taskId` 查询进度，返回 `{ bridgeOnline, task }`。`task.status` 依次为 `queued`、`dispatched`、`running`，结束时为 `done` 或 `error`。`fetchedMessages` 是读到的条数，`reachedBeginning` 表示已读到会话开头，失败原因在 `error`。FMS 只保留最近约 30 个任务，查不到时返回 `404`。
+
+同一时间只执行一个补拉任务，期间的新请求返回 `429` 和 `code: "sync_busy"`。飞书不在线时任务会一直排队，调用方应自己设等待上限。任务 60 秒没有进展后不再阻挡新任务。
 
 ### 消息表情回应
 
@@ -133,7 +190,7 @@ FMS 0.11.0 起支持对已有消息添加、撤销和查询表情回应。`/heal
 | `GET /api/messages/:messageId/attachments/:index` | 默认取 `original`。`variant=cover` 取视频封面或图片缩略图，`variant=preview` 取中等尺寸图片。`maxBytes` 以字节计，已知超限时跳过下载。`HEAD` 只读响应头，已知大小或已有缓存时无需客户端。 |
 | `GET /api/messages/:messageId/attachments/:index/frames` | 仅限视频。`count` 为 1–12，默认 6。`maxEdge` 为 320–1920，默认 1280。返回原视频 `durationMs`、`width`、`height` 和 `frames`，每帧有 `atMs`、`mime`、`dataBase64`。 |
 | `GET /api/messages/:messageId/images/:index` | 保留已有图片读取方式和顺序。 |
-| `GET /api/messages/:messageId/files/0` | 兼容旧版 desu 文件读取，限 2 MiB。 |
+| `GET /api/messages/:messageId/files/0` | 0.10.0 之前的文件读取方式，限 2 MiB。新接入使用 `attachments`。 |
 | `GET /api/stickers/:key` | 仅允许读取消息库中有未撤回记录的表情。 |
 
 原文件响应含 `Content-Type`、`Content-Length`、`Content-Disposition`、`X-FMS-Attachment-Kind` 与 `X-FMS-Cache`（`hit` 或 `miss`）。FMS 在数据目录下的 `media-cache/` 保存未加密附件，默认上限 2 GiB，优先淘汰最久未访问的文件。图片限时 30 秒，文件、视频、语音和抽帧限时 120 秒。
@@ -156,7 +213,8 @@ FMS 0.11.0 起支持对已有消息添加、撤销和查询表情回应。`/heal
 - 正式发送时去掉 `dryRun` 并使用新的幂等键。指定 `threadId` 只回复该话题，返回经飞书回读确认的 `chatId`、`threadId` 和 `messageId`。此通道不保证返回开放平台 ID。
 - 话题群（`chatMode=3`）使用原生富文本卡片。标题转为首行，保留正文、粗体、链接和数字用户 ID 的提及。布局可能简化，图片、按钮等不能保留的组件会报错。普通群不支持指定话题。
 - 省略 `threadId` 沿用 `7004 → 7005`，在话题群中会新开话题。参数错误返回 400，桥接不支持、话题不可用或客户端拒绝返回 502。**失败时不要删掉 `threadId` 重试。**
-- 幂等键可放在请求体或 `Idempotency-Key` / `X-Idempotency-Key` 请求头。相同键和参数重放已保存的结果，换话题、去掉话题或更改请求内容返回 409。若投递后未能确认结果，先到飞书核实，同键重试会返回已记录的错误。
+- 幂等键可放在请求体或 `Idempotency-Key` / `X-Idempotency-Key` 请求头。相同键和参数重放已保存的结果，换话题、去掉话题或更改请求内容返回 409。
+- 失败时用 `unconfirmed` 判断能否重发。`false` 表示没有发出，可以修正后重试。`true` 表示已经交给飞书但没有得到确认，先到飞书核实。此时同键重试只会返回已记录的错误，不会再次发送。确认没有发出后要重发，需更换幂等键。0.15.0 起普通卡片超时也按此处理。
 
 ## MCP 接入
 
@@ -168,7 +226,7 @@ FMS 在 `http://127.0.0.1:19533/mcp` 提供标准 Streamable HTTP MCP 端点（J
 - `fms_get_message_context`（前后各最多 8 条）
 - `fms_list_reaction_types`、`fms_list_reactions`、`fms_create_reaction`、`fms_delete_reaction`（参数和权限见[消息表情回应](#消息表情回应)）
 - `fms_get_attachment`（按 `messageId` 和 `index` 打开附件，默认索引 0。图片和表情最多 8 MiB，视频返回 JPEG 帧，可传 `count`、`maxEdge` 或用 `variant=cover` 取封面。图片可传 `variant=preview`。图像以独立的 MCP image 内容块返回。UTF-8 文本文件限 2 MiB，按 `nextOffset` 传入 `offset` 续读。其他文件和语音只显示元数据。）
-- `fms_backfill_chat`（通过本机在线飞书向前补拉指定群历史，单次最多 60 条）
+- `fms_backfill_chat`（通过本机在线飞书补拉指定会话的历史，单次最多 60 条，`latest` 为 `true` 时读最新的消息）
 - `fms_list_bots`（列出当前用户可见的应用机器人及 `botId`）
 - `fms_invite_bot`（以当前用户身份邀请应用机器人进入指定群聊）
 - `fms_send_card`（可选 `threadId`、`dryRun` 和 `idempotencyKey` 与 REST 发卡片接口一致）

@@ -62,7 +62,7 @@ PRAGMA synchronous = NORMAL;
 | 令牌 | 持有方 | 权限范围 | 存储与校验方式 |
 | :--- | :--- | :--- | :--- |
 | **`X-FMS-Ingest-Token`** | 仅飞书注入脚本 | 写 `/ingest`、轮询 `/bridge/tasks`、回报进度 | WAL 启动时生成，经环境变量注入；`crypto.timingSafeEqual` 常量时间比对 |
-| **`X-FMS-Admin-Token`** | 仅 WAL Rust 端 | `GET/POST/DELETE /api/tokens` | 同上，仅由 WAL 原生回环代理携带，不暴露给任何浏览器 |
+| **`X-WAL-Service-Token`** | 仅 WAL Rust 端 | `/api/tokens`、`/api/config` | 同上，WAL 管理任何本地服务都携带这个请求头，由原生回环代理发出，不暴露给任何浏览器。FMS 同时接受 `X-FMS-Admin-Token`，供 WAL 1.3.x 和直接管理 FMS 的程序使用 |
 | **Access Token (`fms_<48 hex>`)** | WebUI / AI Agent / 外部脚本 | `/api/*` 查询、单群回填、应用机器人列表/邀请、用户身份发卡片、`/mcp` | 仅签发瞬间返回一次明文，SQLite 内只保存 `SHA-256` 摘要；支持按条即时吊销（`revoked_at`） |
 
 话题卡片复用 `send_card` 写权限、限流及审计。相同幂等键用于其他话题会返回 409。若任务已分发但超时或投递后无法确认，记录 `send_card_unconfirmed`，同键请求重放错误以避免重复投递。飞书回读与推送使用相同的消息入库逻辑，后到的完整记录可补齐空缺的 `thread_id`、`root_id` 和 `parent_id`，保留原来的序号和首次入库时间。

@@ -29,7 +29,7 @@ const BRIDGE_POLL_MAX_WAIT_MS = 25 * 1000
 const BRIDGE_ONLINE_WINDOW_MS = 15 * 1000
 const IMAGE_FETCH_TIMEOUT_MS = 30 * 1000
 const MAX_IMAGE_CACHE_FILES = 200
-const SERVER_VERSION = '0.14.0'
+const SERVER_VERSION = '0.15.0'
 const SUBSCRIPTION_STALE_MS = 60000
 const SUBSCRIPTION_EVENTS = {
   5065: 'PUSH_MESSAGES_V2',
@@ -62,6 +62,8 @@ const EXPECTED_BRIDGE_CAPABILITIES = [
   'reactions',
 ]
 const MEDIA_TASKS = new Set(['avatars', 'fetch_attachment'])
+// 桥接约定：游标不大于 1 时从会话最新的消息开始读。对外只提供 latest 参数，不暴露这个约定。
+const BACKFILL_FROM_LATEST = 1
 const LEGACY_BRIDGE_CAPABILITIES = ['backfill_chat', 'sync_chatters']
 
 // 1001/2003 的 CARD 通道只保留 v1 富文本，直接发送 7004 的 jsonBody 会得到空卡片。
@@ -271,6 +273,15 @@ function sendJson(res, status, data, extraHeaders = {}) {
   res.end(body)
 }
 
+// code 是给程序判断用的，error 是给人看的，措辞可能变。Node 自身的错误码（大写）不对外
+function errorBody(err) {
+  return {
+    error: String(err?.message || err),
+    ...(/^[a-z_]+$/.test(err?.code) ? { code: err.code } : {}),
+    ...(err?.retryAfterSec ? { retryAfterSec: err.retryAfterSec } : {}),
+  }
+}
+
 export function createFmsServer({
   port = 19533,
   host = '127.0.0.1',
@@ -278,6 +289,7 @@ export function createFmsServer({
   dbPath,
   watchdog = { enabled: false, restarts: 0 },
   mediaCacheBytes,
+  bridgeTimeoutMs = BRIDGE_ACTION_TIMEOUT_MS,
   ingestToken = '',
   adminToken = '',
   defaultCardAppId = process.env.FMS_DEFAULT_CARD_APP_ID ?? BUILTIN_DEFAULT_CARD_APP_ID,
@@ -337,6 +349,17 @@ export function createFmsServer({
     return EXPECTED_BRIDGE_CAPABILITIES.some((cap) => !bridgeCapabilities.includes(cap))
   }
 
+  // 管理本服务的程序（WAL 的服务面板）原样显示这些提示，不需要懂桥接版本
+  function getNotices() {
+    if (!isBridgeOutdated()) return []
+    return [
+      {
+        tone: 'warning',
+        text: `飞书侧补丁为旧版（${bridgeVersion || 'legacy'}），部分新接口不可用。请先同步源文件、重新应用 Mod 并重启飞书。`,
+      },
+    ]
+  }
+
   function getEffectiveDefaultCardAppId() {
     const stored = db.getMeta('default_card_app_id')
     if (stored !== null && stored.trim()) {
@@ -360,6 +383,7 @@ export function createFmsServer({
           `Write rate limit exceeded: max ${writeRate.limit} write actions per ${Math.round(writeRateLimitWindowMs / 1000)} seconds`
         )
         err.status = 429
+        err.code = 'rate_limited'
         err.retryAfterSec = writeRate.retryAfterSec
         err.jsonRpcCode = -32029
         throw err
@@ -452,6 +476,15 @@ export function createFmsServer({
     return null
   }
 
+  function assertNoActiveSync() {
+    const active = findActiveSyncTask()
+    if (!active) return
+    const err = new Error(`A sync task (${active.type}) is already in progress; please wait until it finishes`)
+    err.status = 429
+    err.code = 'sync_busy'
+    throw err
+  }
+
   function validateSingleId(value, label) {
     if (typeof value !== 'string') {
       const err = new Error(`${label} must be a single ID string`)
@@ -484,7 +517,7 @@ export function createFmsServer({
     return err
   }
 
-  async function executeBridgeAction(type, params, timeoutMs = BRIDGE_ACTION_TIMEOUT_MS) {
+  async function executeBridgeAction(type, params, timeoutMs = bridgeTimeoutMs) {
     assertBridgeOnline()
     if (type === 'send_card_topic' && !bridgeCapabilities?.includes(type)) {
       const err = new Error('当前飞书桥接不支持话题卡片（send_card_topic），未发送。请重新应用 FMS 并重启飞书')
@@ -518,14 +551,13 @@ export function createFmsServer({
         err.unconfirmed = true
         err.message = '表情回应操作超时，请刷新消息核实结果'
       }
-      if (type === 'send_card_topic') {
-        if (task.status === 'queued') {
-          task.status = 'error'
-          task.error = err.message
-        } else if (!params.dryRun) {
-          err.message = '话题卡片投递超时，结果未知，请先在飞书核实，勿重复发送'
-          err.deliveryUnconfirmed = true
-        }
+      if (task.status === 'queued') {
+        // 已经没有人等这个结果，留在队列里会在飞书重新连上后被执行
+        task.status = 'error'
+        task.error = err.message
+      } else if ((type === 'send_card' || type === 'send_card_topic') && !params.dryRun) {
+        err.message = '卡片投递超时，结果未知，请先在飞书核实，勿重复发送'
+        err.unconfirmed = true
       }
       throw err
     }
@@ -537,6 +569,7 @@ export function createFmsServer({
       const err = new Error(msg)
       err.status = 502
       err.taskResult = finalTask.result || null
+      if (finalTask.result?.deliveryUnconfirmed) err.unconfirmed = true
       throw err
     }
     return { taskId: finalTask.id, ...(finalTask.result || {}) }
@@ -550,7 +583,7 @@ export function createFmsServer({
     getBridgeInfo: () => syncController.getBridgeInfo(),
   })
   function features() {
-    const supported = [...media.features, 'events']
+    const supported = [...media.features, 'events', 'stickers', 'backfill_latest']
     if (bridgeCapabilities?.includes('reactions')) supported.push('reactions')
     return supported
   }
@@ -572,7 +605,7 @@ export function createFmsServer({
       const task = findTask(id)
       return MEDIA_TASKS.has(task?.type) ? null : task
     },
-    enqueueBackfillChat({ chatId, count = 50, beforePosition = null } = {}) {
+    enqueueBackfillChat({ chatId, count = 50, beforePosition = null, latest = false } = {}) {
       if (typeof chatId !== 'string') {
         throw new Error('chatId must be a single chat ID string')
       }
@@ -580,16 +613,12 @@ export function createFmsServer({
       if (!id || /[\s,;|*]/.test(id)) {
         throw new Error('chatId must be a single valid chat ID')
       }
-      const active = findActiveSyncTask()
-      if (active) {
-        const err = new Error(`A sync task (${active.type}) is already in progress; please wait until it finishes`)
-        err.status = 429
-        throw err
-      }
+      assertNoActiveSync()
       const safeCount = Math.min(Math.max(Number(count) || 50, 1), 200)
       const explicitPos =
         beforePosition !== null && beforePosition !== undefined && beforePosition !== '' ? Number(beforePosition) : null
-      const startPos = Number.isFinite(explicitPos) && explicitPos > 0 ? explicitPos : db.getChatMinPosition(id)
+      let startPos = Number.isFinite(explicitPos) && explicitPos > 0 ? explicitPos : db.getChatMinPosition(id)
+      if (latest === true) startPos = BACKFILL_FROM_LATEST
       return pushTask('backfill_chat', {
         chatId: id,
         count: safeCount,
@@ -597,12 +626,7 @@ export function createFmsServer({
       })
     },
     enqueueSyncChatters({ chatterIds } = {}) {
-      const active = findActiveSyncTask()
-      if (active) {
-        const err = new Error(`A sync task (${active.type}) is already in progress; please wait until it finishes`)
-        err.status = 429
-        throw err
-      }
+      assertNoActiveSync()
       const list =
         Array.isArray(chatterIds) && chatterIds.length > 0
           ? [...new Set(chatterIds.map((x) => String(x).trim()).filter(Boolean))].slice(0, 200)
@@ -612,13 +636,13 @@ export function createFmsServer({
       }
       return pushTask('sync_chatters', { chatterIds: list })
     },
-    async listBots({ q = '', offset = 0, count = 20, timeoutMs = BRIDGE_ACTION_TIMEOUT_MS } = {}) {
+    async listBots({ q = '', offset = 0, count = 20, timeoutMs = bridgeTimeoutMs } = {}) {
       const safeOffset = Math.max(Number(offset) || 0, 0)
       const safeCount = Math.min(Math.max(Number(count) || 20, 1), 50)
       const cleanQ = String(q || '').trim()
       return executeBridgeAction('list_bots', { q: cleanQ, offset: safeOffset, count: safeCount }, timeoutMs)
     },
-    async inviteBot({ chatId, botId, botIds, verifiedToken = null, timeoutMs = BRIDGE_ACTION_TIMEOUT_MS } = {}) {
+    async inviteBot({ chatId, botId, botIds, verifiedToken = null, timeoutMs = bridgeTimeoutMs } = {}) {
       if (verifiedToken) {
         enforceWritePermission(verifiedToken, 'invite_bot')
       }
@@ -673,7 +697,7 @@ export function createFmsServer({
       dryRun = false,
       idempotencyKey = '',
       verifiedToken = null,
-      timeoutMs = BRIDGE_ACTION_TIMEOUT_MS,
+      timeoutMs = bridgeTimeoutMs,
     } = {}) {
       const id = validateSingleId(chatId, 'chatId')
       const target = { chatId: id }
@@ -782,6 +806,7 @@ export function createFmsServer({
           if (existing.action === 'send_card_unconfirmed') {
             const err = new Error(existing.response.error)
             err.status = existing.response.status
+            err.unconfirmed = true
             throw err
           }
           return { ...existing.response, idempotentReplay: true }
@@ -815,7 +840,7 @@ export function createFmsServer({
         ) {
           const err = new Error('飞书未确认目标话题，请先在飞书核实，勿重复发送')
           err.status = 502
-          err.deliveryUnconfirmed = !dryRun
+          err.unconfirmed = !dryRun
           throw err
         }
         if (result.openChatId) {
@@ -843,12 +868,7 @@ export function createFmsServer({
         })
         return result
       } catch (err) {
-        if (
-          target.threadId &&
-          cleanIdemKey &&
-          !dryRun &&
-          (err.deliveryUnconfirmed || err.taskResult?.deliveryUnconfirmed)
-        ) {
+        if (cleanIdemKey && !dryRun && err.unconfirmed) {
           db.saveIdempotencyRecord({
             key: cleanIdemKey,
             action: 'send_card_unconfirmed',
@@ -1018,6 +1038,7 @@ export function createFmsServer({
           bridgeCapabilities: bridgeCapabilities || [],
           features: features(),
           bridgeOutdated: isBridgeOutdated(),
+          notices: getNotices(),
           subscriptions: getSubscriptionHealth(),
           feedScan,
           currentUserId: db.getCurrentUser()?.userId || null,
@@ -1254,10 +1275,13 @@ export function createFmsServer({
       return
     }
 
-    // 4. 管理端点（仅限 WAL 管理进程携带 X-FMS-Admin-Token 访问，无 CORS）
+    // 4. 管理端点（无 CORS）。WAL 管理本地服务时统一携带 X-WAL-Service-Token，
+    // X-FMS-Admin-Token 供 WAL 1.3.x 和直接管理 FMS 的程序使用
+    const isAdmin = ['x-wal-service-token', 'x-fms-admin-token'].some((name) =>
+      safeEqual(String(req.headers[name] || ''), effectiveAdminToken)
+    )
     if (pathname === '/api/config') {
-      const adminHeader = String(req.headers['x-fms-admin-token'] || '')
-      if (!safeEqual(adminHeader, effectiveAdminToken)) {
+      if (!isAdmin) {
         sendJson(res, 401, { error: 'Invalid admin token' })
         return
       }
@@ -1281,8 +1305,7 @@ export function createFmsServer({
     }
 
     if (pathname === '/api/tokens' || pathname.startsWith('/api/tokens/')) {
-      const adminHeader = String(req.headers['x-fms-admin-token'] || '')
-      if (!safeEqual(adminHeader, effectiveAdminToken)) {
+      if (!isAdmin) {
         sendJson(res, 401, { error: 'Invalid admin token' })
         return
       }
@@ -1347,7 +1370,7 @@ export function createFmsServer({
         if (pathname === '/mcp') {
           sendJson(res, 429, { jsonrpc: '2.0', id: null, error: { code: -32029, message } }, headers)
         } else {
-          sendJson(res, 429, { error: message, retryAfterSec: rate.retryAfterSec }, headers)
+          sendJson(res, 429, { error: message, code: 'rate_limited', retryAfterSec: rate.retryAfterSec }, headers)
         }
         return
       }
@@ -1415,7 +1438,7 @@ export function createFmsServer({
           sendJson(
             res,
             err.status || 400,
-            { error: err.message, ...(err.unconfirmed ? { unconfirmed: true } : {}) },
+            { ...errorBody(err), ...(err.unconfirmed ? { unconfirmed: true } : {}) },
             extra
           )
         }
@@ -1500,7 +1523,7 @@ export function createFmsServer({
           const task = syncController.enqueueBackfillChat(body)
           sendJson(res, 202, { ok: true, bridgeOnline: isBridgeOnline(), task }, rateHeaders)
         } catch (err) {
-          sendJson(res, err?.status || 400, { error: String(err?.message || err) }, rateHeaders)
+          sendJson(res, err?.status || 400, errorBody(err), rateHeaders)
         }
         return
       }
@@ -1521,7 +1544,7 @@ export function createFmsServer({
             rateHeaders
           )
         } catch (err) {
-          sendJson(res, err?.status || 400, { error: String(err?.message || err) }, rateHeaders)
+          sendJson(res, err?.status || 400, errorBody(err), rateHeaders)
         }
         return
       }
@@ -1587,7 +1610,7 @@ export function createFmsServer({
           sendJson(res, 200, { ok: true, ...result }, rateHeaders)
         } catch (err) {
           const extra = err?.retryAfterSec ? { ...rateHeaders, 'Retry-After': String(err.retryAfterSec) } : rateHeaders
-          sendJson(res, err?.status || 400, { error: String(err?.message || err) }, extra)
+          sendJson(res, err?.status || 400, errorBody(err), extra)
         }
         return
       }
@@ -1612,7 +1635,8 @@ export function createFmsServer({
           sendJson(res, 200, { ok: true, ...result }, rateHeaders)
         } catch (err) {
           const extra = err?.retryAfterSec ? { ...rateHeaders, 'Retry-After': String(err.retryAfterSec) } : rateHeaders
-          sendJson(res, err?.status || 400, { error: String(err?.message || err) }, extra)
+          // unconfirmed 总是给出，调用方据此判断能否重发，不必解析 error 的文字
+          sendJson(res, err?.status || 400, { ...errorBody(err), unconfirmed: Boolean(err?.unconfirmed) }, extra)
         }
         return
       }

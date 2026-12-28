@@ -133,6 +133,8 @@ yarn online
 
 ## 发布流程
 
+各部分的版本查看、检查、发布和回退步骤，以及发布时会中断什么，见[发布与回退](docs/RELEASING.md)。
+
 推送到 `main` 时，[Apple Silicon 工作流](.github/workflows/apple-silicon.yml) 在 ARM64 Mac 上测试 WAL、编辑器和 FMS，校验应用签名并从解压目录启动临时 FMS。通过后可从对应的 Actions 运行记录下载 `wal-macos-arm64`。它只生成测试包，不创建 Release，不上传到 KFC Hub。
 
 `.github/workflows/main.yml` 会在推送到 `release` 分支时运行测试，构建 Windows x64、macOS Apple Silicon 和 Intel 版本，并创建 GitHub 草稿 Release。该流程通过 `tauri-apps/tauri-action` 上传常规构建产物；macOS KFC ZIP 另存为 workflow artifact。不生成 updater 清单 `latest.json`，也不需要 updater 签名 Secret。

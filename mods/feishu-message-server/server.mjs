@@ -48,7 +48,7 @@ const SUBSCRIPTION_EVENTS = {
   32603: 'PUSH_CHAT_MESSAGE_CHANGED',
 }
 const BUILTIN_DEFAULT_CARD_APP_ID = 'cli_a7451669221f100d' // Miku 机器人 App ID
-const EXPECTED_BRIDGE_CAPABILITIES = [
+export const EXPECTED_BRIDGE_CAPABILITIES = [
   'feed_scan',
   'backfill_chat',
   'sync_chatters',

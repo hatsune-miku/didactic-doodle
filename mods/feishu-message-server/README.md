@@ -216,6 +216,36 @@ FMS 0.11.0 起支持对已有消息添加、撤销和查询表情回应。`/heal
 - 幂等键可放在请求体或 `Idempotency-Key` / `X-Idempotency-Key` 请求头。相同键和参数重放已保存的结果，换话题、去掉话题或更改请求内容返回 409。
 - 失败时用 `unconfirmed` 判断能否重发。`false` 表示没有发出，可以修正后重试。`true` 表示已经交给飞书但没有得到确认，先到飞书核实。此时同键重试只会返回已记录的错误，不会再次发送。确认没有发出后要重发，需更换幂等键。0.15.0 起普通卡片超时也按此处理。
 
+### 在测试里使用
+
+`sandbox.mjs` 在内存中启动一个真实的 FMS，并扮演飞书客户端。接入方可以用它检查自己的代码与 FMS 是否相符，无需安装飞书、WAL 或 npm 包，也不会读写已有的数据。
+
+```js
+import { startSandbox } from './mods/feishu-message-server/sandbox.mjs'
+
+const sandbox = await startSandbox({ me: { userId: '7000', name: '我' } })
+await sandbox.receive({
+  chats: [{ chatId: '71001', name: '测试群' }],
+  people: [{ userId: '7001', name: '张三' }],
+  messages: [{ messageId: '901', chatId: '71001', senderId: '7001', text: '早', mentions: ['7000'] }],
+})
+await fetch(sandbox.url + '/api/messages?sinceSeq=0', { headers: { Authorization: `Bearer ${sandbox.readToken}` } })
+await sandbox.stop()
+```
+
+| 返回值 | 含义 |
+| --- | --- |
+| `url`、`readToken`、`writeToken` | 服务地址，只读和可写的令牌 |
+| `receive({ chats, people, messages })` | 让客户端收到会话、联系人和消息 |
+| `client.cards` | 发卡片的结果。`sent` 为成功，`refused` 为飞书拒绝，`lost` 为没有回音，结果未知 |
+| `client.delayMs` | 客户端每次处理请求前等待的毫秒数，默认 0 |
+| `client.sent`、`client.backfilled` | 飞书收到的卡片（`chatId`、`threadId`、`card`），以及补拉过的会话 ID |
+| `stop()` | 停止服务 |
+
+- `chats` 的 `topic: true` 表示话题群，`p2p` 填对方的 `userId` 表示私聊，`avatar` 为头像图片的 `Buffer`。
+- `messages` 可带 `at`（毫秒时间戳）、`threadId`、`recalled`、`reactions`、`images`（`Buffer` 数组），以及 `file`、`video`（`{ name, data }`）或 `sticker`（`{ key, data }`）。`mentions` 中的 `all` 表示所有人。再次收到同一个 `messageId` 视为修改。
+- `startSandbox({ online: false })` 表示飞书不在线。沙箱里的写操作等待 1 秒后视为结果未知，正式服务为 15 秒。
+
 ## MCP 接入
 
 FMS 在 `http://127.0.0.1:19533/mcp` 提供标准 Streamable HTTP MCP 端点（JSON-RPC 2.0）。面向外部 Agent 时默认限制单次返回条数与 20KB 响应字符预算，并去除无关内部字段（如 `rawJson`、`updateTime`、`rootId`、`threadId` 等；REST 接口不做此限制）：

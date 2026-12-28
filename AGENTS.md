@@ -9,6 +9,12 @@
 - [CakeUI 文档索引](https://gallery.vanillacake.cn/llms.txt)
 - [CakeUI 完整 API](https://gallery.vanillacake.cn/llms-full.txt)
 
+## 依赖方向
+
+- WAL 只提供给所有 Mod 的通用机制。`src/`、`src-tauri/`、`src-editor/` 和 `shared/` 中不得出现某个 Mod 的接口路径、请求头、字段、端口或文案，Mod 需要的内容由它的 YAML 声明。
+- FMS 不得包含只为某个接入方存在的判断、配置或调用。接入方需要的能力做成对所有人成立的接口，写进 FMS 的 README。
+- 改接口时先增加，再移除，顺序见[发布与回退](docs/RELEASING.md#有接入方依赖的改动)。
+
 ## 实现要求
 
 - UI 使用 `@a1knla/cakeui`，遵循安装版本的公开类型和原生事件 API。不得重新引入 HeroUI、Tailwind 或另一套 UI 样式系统。
@@ -29,4 +35,5 @@
 - 编辑器：在 `src-editor/` 执行 `yarn build`；修改编辑器模型时运行 `yarn test:editor`。
 - 原生代码变更：`cargo test --locked --manifest-path src-tauri/Cargo.toml`。
 - 界面变更检查空状态、已有主题、工作/失败/完成、权限引导，以及键盘和窄窗口布局。用临时数据或模拟桥接，不擅自修改真实飞书来测试 UI。
-- 更新受影响的 README 和 `docs/`。不自动发布，不宣称完成未执行的跨平台实测。
+- FMS：`yarn test:fms`。推送结构或桥接协议有变化时同步 `sandbox.mjs`。
+- 更新受影响的 README 和 `docs/`。不自动发布，不宣称完成未执行的跨平台实测。发布步骤见[发布与回退](docs/RELEASING.md)。

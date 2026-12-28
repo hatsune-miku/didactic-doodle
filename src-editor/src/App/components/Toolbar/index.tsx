@@ -43,7 +43,7 @@ export default function Toolbar({
     <div className={`toolbar ${className ?? ''}`}>
       <div className="toolbar-group">
         <Button onClick={onNew} disabled={importing}>
-          新建主题
+          新建 Mod
         </Button>
         <Button onClick={() => fileInput.current?.click()} loading={importing}>
           导入 YAML
@@ -53,7 +53,7 @@ export default function Toolbar({
           type="file"
           accept=".yaml,.yml,application/yaml,text/yaml"
           onChange={handleFile}
-          aria-label="选择要导入的主题文件"
+          aria-label="选择要导入的 Mod 文件"
           hidden
         />
       </div>

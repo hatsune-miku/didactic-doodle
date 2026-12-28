@@ -20,6 +20,67 @@ export interface PickedTheme {
   /** YAML 未提供 id 时回退使用的标识（源文件名去扩展名）。 */
   suggestedId: string
   content: string
+  /** 源 YAML 完整路径，用于检测源文件是否更新。 */
+  sourcePath?: string | null
+  /** 源 YAML 所在目录，供带本地服务的 Mod 解析相对脚本路径。 */
+  sourceDir?: string | null
+}
+
+export interface ThemeSourceStatus {
+  hasSource: boolean
+  sourcePath?: string | null
+  sourceNewer: boolean
+  contentChanged: boolean
+}
+
+export interface ServiceRuntimeConfig {
+  port: number
+  token: string
+  dataDir: string
+}
+
+export interface StartServiceRequest {
+  modId: string
+  command: string
+  args: string[]
+  cwd?: string
+  env: Record<string, string>
+  port?: number
+  sourceDir?: string
+}
+
+export interface ServiceStatus {
+  modId: string
+  running: boolean
+  pid?: number | null
+  port: number
+  dataDir: string
+  startedAt?: number | null
+  lastError?: string | null
+  logs: string[]
+}
+
+export interface ServiceLogEvent {
+  modId: string
+  stream: string
+  line: string
+}
+
+export interface LocalHttpResponse {
+  status: number
+  body: string
+}
+
+export interface PortOccupant {
+  pid: number
+  processName?: string | null
+  commandLine?: string | null
+}
+
+export interface PortStatus {
+  port: number
+  inUse: boolean
+  occupants: PortOccupant[]
 }
 
 export class LarkSession {
@@ -123,6 +184,61 @@ export class NativeBridge {
     return invoke('open_lark_install_directory')
   }
 
+  openDirectory(path: string): Promise<void> {
+    return invoke('open_directory', { path })
+  }
+
+  getOrInitServiceConfig(modId: string, defaultPort?: number): Promise<ServiceRuntimeConfig> {
+    return invoke<ServiceRuntimeConfig>('get_or_init_service_config', {
+      modId,
+      defaultPort: defaultPort ?? null,
+    })
+  }
+
+  startModService(request: StartServiceRequest): Promise<ServiceStatus> {
+    return invoke<ServiceStatus>('start_mod_service', { request })
+  }
+
+  stopModService(modId: string): Promise<void> {
+    return invoke('stop_mod_service', { modId })
+  }
+
+  listModServices(): Promise<ServiceStatus[]> {
+    return invoke<ServiceStatus[]>('list_mod_services')
+  }
+
+  checkModServicePort(modId: string, defaultPort?: number): Promise<PortStatus> {
+    return invoke<PortStatus>('check_mod_service_port', {
+      modId,
+      defaultPort: defaultPort ?? null,
+    })
+  }
+
+  releaseModServicePort(port: number, pids: number[]): Promise<number[]> {
+    return invoke<number[]>('release_mod_service_port', { port, pids })
+  }
+
+  modServiceAdminRequest(modId: string, method: string, path: string, body?: string): Promise<LocalHttpResponse> {
+    return invoke<LocalHttpResponse>('mod_service_admin_request', {
+      modId,
+      method,
+      path,
+      body: body ?? null,
+    })
+  }
+
+  subscribeToServiceLogs(callback: (event: ServiceLogEvent) => void): ReturnType<typeof listen<ServiceLogEvent>> {
+    return listen<ServiceLogEvent>('service-log', (event) => {
+      callback(event.payload)
+    })
+  }
+
+  subscribeToServiceStatus(callback: (modId: string) => void): ReturnType<typeof listen<string>> {
+    return listen<string>('service-status-changed', (event) => {
+      callback(event.payload)
+    })
+  }
+
   checkLarkWriteAccess(): Promise<void> {
     return invoke('check_lark_write_access')
   }
@@ -134,6 +250,24 @@ export class NativeBridge {
   // 弹出文件选择框并读取选中 YAML 的内容（不写盘）。返回内容与回退 id；取消时返回 null。
   pickThemeFile(): Promise<PickedTheme | null> {
     return invoke<PickedTheme | null>('pick_theme_file')
+  }
+
+  checkThemeSource(
+    modId: string,
+    fileName: string,
+    sourcePath?: string,
+    sourceDir?: string
+  ): Promise<ThemeSourceStatus> {
+    return invoke<ThemeSourceStatus>('check_theme_source', {
+      modId,
+      fileName,
+      sourcePath: sourcePath ?? null,
+      sourceDir: sourceDir ?? null,
+    })
+  }
+
+  readSourceThemeFile(sourcePath: string): Promise<PickedTheme> {
+    return invoke<PickedTheme>('read_source_theme_file', { sourcePath })
   }
 
   // 按 id 派生文件名写入托管目录（同名覆盖），返回实际文件名。

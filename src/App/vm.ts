@@ -4,6 +4,7 @@ import { openUrl } from '@tauri-apps/plugin-opener'
 
 import { nativeBridge } from '../ports/bridge'
 import { useLogsStore } from '../store/logs'
+import { useModServicesStore } from '../store/mod-services'
 import { ThemeOperation, useThemeEngineStore } from '../store/theme-engine'
 import { useThemeLibraryStore } from '../store/theme-library'
 import { applyEnabledThemes, restoreOfficialTheme } from '../theme/operations'
@@ -89,7 +90,10 @@ export function useWorkspace() {
     })
   }
   function handleRemove(id: string) {
-    return runLibraryAction(() => library.removeTheme(id))
+    return runLibraryAction(async () => {
+      await useModServicesStore.getState().stop(id)
+      await library.removeTheme(id)
+    })
   }
   function handleToggle(id: string) {
     return runLibraryAction(() => library.toggleEnabled(id))
@@ -196,7 +200,18 @@ export function useWorkspace() {
   }
 
   useEffect(() => {
-    runLibraryAction(library.load)
+    let unbindServices: (() => void) | null = null
+    useModServicesStore
+      .getState()
+      .bindEvents()
+      .then((fn) => {
+        unbindServices = fn
+      })
+      .catch(() => {})
+    runLibraryAction(async () => {
+      await library.load()
+      await useModServicesStore.getState().autoStartEnabled(useThemeLibraryStore.getState().items)
+    })
     nativeBridge
       .getLarkBasePath()
       .then((path) => log(`找到飞书: ${path}`))
@@ -205,6 +220,7 @@ export function useWorkspace() {
     subscription.catch((error) => log(`订阅运行记录失败: ${String(error)}`))
     return () => {
       subscription.then((unsubscribe) => unsubscribe()).catch(() => {})
+      unbindServices?.()
     }
   }, [])
 

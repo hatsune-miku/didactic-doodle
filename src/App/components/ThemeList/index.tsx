@@ -73,7 +73,7 @@ export default function ThemeList({
   }
 
   return (
-    <section className={`theme-list ${className ?? ''}`} aria-label="主题" aria-busy={busy}>
+    <section className={`theme-list ${className ?? ''}`} aria-label="Mod" aria-busy={busy}>
       {error && loaded && (
         <Alert tone="danger" className="theme-list-alert">
           <span className="theme-list-alert-text wal-copyable">{error}</span>
@@ -90,14 +90,14 @@ export default function ThemeList({
       <div className="theme-list-card">
         {!loaded && error ? (
           <div className="theme-list-state">
-            <p className="theme-list-state-title">无法读取主题库</p>
+            <p className="theme-list-state-title">无法读取 Mod 库</p>
             <p className="theme-list-state-detail wal-copyable">{error}</p>
             <Button variant="primary" className="theme-list-state-action" onClick={onRetry} disabled={busy}>
               重试
             </Button>
           </div>
         ) : !loaded ? (
-          <div className="theme-list-skeleton" aria-label="正在读取主题" role="status">
+          <div className="theme-list-skeleton" aria-label="正在读取 Mod" role="status">
             {[0, 1, 2].map((index) => (
               <div className="theme-list-skeleton-row" key={index}>
                 <Skeleton className="theme-list-skeleton-check" />
@@ -110,10 +110,10 @@ export default function ThemeList({
           </div>
         ) : items.length === 0 ? (
           <div className="theme-list-state">
-            <p className="theme-list-state-title">还没有主题</p>
-            <p className="theme-list-state-detail">导入 YAML 主题文件后，在这里启用和排序。</p>
+            <p className="theme-list-state-title">还没有 Mod</p>
+            <p className="theme-list-state-detail">导入 YAML 配置文件后，在这里启用和排序。</p>
             <Button variant="primary" className="theme-list-state-action" onClick={onImport} disabled={disabled}>
-              导入主题
+              导入 Mod
             </Button>
           </div>
         ) : (

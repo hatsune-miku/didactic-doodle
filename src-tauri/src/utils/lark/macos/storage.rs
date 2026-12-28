@@ -31,6 +31,18 @@ pub struct Store {
     directory: PathBuf,
 }
 
+struct OperationLock(fs::File);
+
+impl Drop for OperationLock {
+    fn drop(&mut self) {
+        // Closing our descriptor need not release the lock immediately when
+        // another thread is spawning a child with a copy of that descriptor.
+        if let Err(err) = self.0.unlock() {
+            info!("释放飞书备份锁失败: {}", err);
+        }
+    }
+}
+
 struct Replacement {
     target: PathBuf,
     source: PathBuf,
@@ -76,7 +88,7 @@ impl Store {
         }
     }
 
-    fn lock(&self) -> WalResult<fs::File> {
+    fn lock(&self) -> WalResult<OperationLock> {
         let directory = self.directory.parent().ok_or(WalError::IoError)?;
         fs::create_dir_all(directory)?;
         let file = fs::OpenOptions::new()
@@ -85,9 +97,24 @@ impl Store {
             .read(true)
             .write(true)
             .open(directory.join("operation.lock"))?;
-        file.try_lock()
-            .map_err(|_| WalError::Message("另一个 WAL 正在修改飞书，请稍后重试".into()))?;
-        Ok(file)
+        let mut retries = 4;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(OperationLock(file)),
+                Err(fs::TryLockError::WouldBlock) if retries == 0 => {
+                    return Err(WalError::Message("另一个 WAL 正在修改飞书，请稍后重试".into()));
+                }
+                Err(fs::TryLockError::Error(err))
+                    if err.kind() != std::io::ErrorKind::Interrupted || retries == 0 =>
+                {
+                    return Err(WalError::Message(format!("无法锁定飞书备份文件: {err}")));
+                }
+                Err(_) => {
+                    retries -= 1;
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
+        }
     }
 
     fn paths(&self, target: &Path) -> WalResult<(PathBuf, PathBuf)> {

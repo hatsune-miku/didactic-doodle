@@ -1,14 +1,17 @@
 # Wal Assistant Lark
 
-Wal Assistant Lark 是一个基于 Tauri 2、React 和 Vite 的桌面工具，用于给飞书客户端应用主题补丁，支持主题导入、组合、排序、应用和恢复原版。主界面保留必要的飞书进程操作。
+Wal Assistant Lark 是一个基于 Tauri 2、React 和 Vite 的桌面 Mod 工具，用于给飞书客户端注入和组合 Mod 补丁（外观主题、功能脚本、本地托管服务），支持 Mod 导入、组合、排序、应用、本地服务托管与恢复原版。主界面保留必要的飞书进程操作。
 
 支持 Windows 与 macOS。Windows 通过注册表定位飞书；macOS 识别「应用程序」目录中的飞书应用包。
 
 ## 目录说明
 
 - `src/`：主应用前端源码。
-- `src-tauri/`：Tauri/Rust 原生端源码与桌面应用配置。
-- `src-editor/`：独立的主题编辑器前端，和主桌面应用分开安装依赖、分开构建。
+- `src-tauri/`：Tauri/Rust 原生端源码、系统托盘与本地服务托管管理器。
+- `src-editor/`：独立的 Mod 编辑器前端，和主桌面应用分开安装依赖、分开构建。
+- `mods/` 包含 [Feishu Message Server（FMS）](mods/feishu-message-server/README.md)，提供飞书消息采集、表情回应、头像查询、历史附件读取、本地 REST 和 MCP 服务，以及支持断线续传的 [SSE 事件流](mods/feishu-message-server/README.md#实时事件流)。
+  FMS 启动时会[扫描近期群聊](mods/feishu-message-server/README.md#后台消息补收)，为本地缺少记录的群补收最近一页消息。服务与[守护进程](mods/feishu-message-server/README.md#守护进程和运行日志)分别保留最多 64 MiB 的滚动日志。
+- `docs/architecture/`：完整的技术原理与理论基础文档（[总览索引](docs/architecture/README.md)）。
 
 ## 前端约束
 
@@ -97,16 +100,14 @@ npm run kfc:publish -- --version <版本号>
 macOS 使用：
 
 ```sh
-yarn kfc:pack:macos --version 0.1.8
-# 可选：--target aarch64-apple-darwin 或 --target x86_64-apple-darwin
-yarn kfc:publish --version 0.1.8
+yarn kfc:pack:macos --version 1.4.0 --target aarch64-apple-darwin
 ```
 
-Mac ZIP 包包含完整 `.app` 和 `launch.command`。启动脚本会恢复 KFC 解压时丢失的执行权限，并透传启动参数。版本号必须与 `src-tauri/tauri.conf.json` 一致。仅打包不发布时只执行第一条命令。
+Mac ZIP 包包含完整 `.app` 和 `launch.command`。启动脚本会恢复 KFC 解压时丢失的执行权限，并透传启动参数。版本号必须与 `src-tauri/tauri.conf.json` 一致。Apple Silicon 包另附可选的 `mods/feishu-message-server` 目录，[导入与检查步骤](docs/MACOS.md#apple-silicon-上的-fms)见 macOS 说明。打包不会发布到 KFC Hub。
 
-## 单独运行主题编辑器
+## 单独运行 Mod 编辑器
 
-主题编辑器位于 `src-editor/`，它不是 Tauri 桌面应用的一部分。需要单独进入目录安装依赖：
+Mod 编辑器位于 `src-editor/`，它不是 Tauri 桌面应用的一部分。需要单独进入目录安装依赖：
 
 ```powershell
 cd src-editor
@@ -114,7 +115,7 @@ yarn install
 yarn dev
 ```
 
-构建主题编辑器：
+构建 Mod 编辑器：
 
 ```powershell
 yarn build
@@ -122,7 +123,17 @@ yarn build
 
 编辑器把草稿暂存在当前浏览器中，刷新页面不会丢失；交给桌面端导入的仍是导出的 YAML 文件。
 
+部署到 <https://wal-theme.vanillacake.cn/>（需要能免密 `ssh miku@vanillacake.cn`）：
+
+```powershell
+yarn online
+```
+
+脚本先构建，再上传带哈希名的资源，最后替换 `index.html`，避免访问者拿到引用缺失资源的页面。旧资源会保留，已缓存的旧页面仍能打开。
+
 ## 发布流程
+
+推送到 `main` 时，[Apple Silicon 工作流](.github/workflows/apple-silicon.yml) 在 ARM64 Mac 上测试 WAL、编辑器和 FMS，校验应用签名并从解压目录启动临时 FMS。通过后可从对应的 Actions 运行记录下载 `wal-macos-arm64`。它只生成测试包，不创建 Release，不上传到 KFC Hub。
 
 `.github/workflows/main.yml` 会在推送到 `release` 分支时运行测试，构建 Windows x64、macOS Apple Silicon 和 Intel 版本，并创建 GitHub 草稿 Release。该流程通过 `tauri-apps/tauri-action` 上传常规构建产物；macOS KFC ZIP 另存为 workflow artifact。不生成 updater 清单 `latest.json`，也不需要 updater 签名 Secret。
 

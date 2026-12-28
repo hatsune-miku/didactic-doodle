@@ -21,7 +21,7 @@ function isStringMap(value: unknown): boolean {
 
 export function readTheme(content: string): WalTheme {
   const data: unknown = yaml.load(content)
-  if (!isRecord(data) || !isRecord(data.asarPatches)) throw new Error('需要包含 asarPatches 对象的 YAML 主题。')
+  if (!isRecord(data) || !isRecord(data.asarPatches)) throw new Error('需要包含 asarPatches 对象的 YAML Mod。')
   for (const field of ['id', 'name', 'author', 'description']) {
     if (data[field] !== undefined && typeof data[field] !== 'string') throw new Error(`${field} 必须是文本。`)
   }

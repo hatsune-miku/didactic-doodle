@@ -2,8 +2,9 @@ import { useState } from 'react'
 
 import { Reorder, useDragControls, useReducedMotion } from 'framer-motion'
 
-import { CheckBox, HoverTips } from '@a1knla/cakeui'
+import { CheckBox, Dot, HoverTips } from '@a1knla/cakeui'
 
+import { useModServicesStore } from '../../../../../store/mod-services'
 import { LibraryItem, themeDisplayName } from '../../../../../store/theme-library'
 
 import './index.scss'
@@ -38,8 +39,10 @@ export default function ThemeRow({
   const dragControls = useDragControls()
   const reducedMotion = useReducedMotion()
   const [dragging, setDragging] = useState(false)
+  const serviceRunning = useModServicesStore((state) => Boolean(state.statuses[item.entry.id]?.running))
+  const hasService = Boolean(item.theme?.service)
   const name = themeDisplayName(item)
-  const summary = item.parseError ? '无法读取此主题' : item.theme?.description?.trim() || item.theme?.author?.trim()
+  const summary = item.parseError ? '无法读取此 Mod' : item.theme?.description?.trim() || item.theme?.author?.trim()
 
   return (
     <Reorder.Item
@@ -96,6 +99,14 @@ export default function ThemeRow({
         {summary && <span className="theme-row-summary">{summary}</span>}
         {priority !== null && <span className="wal-visually-hidden">，第 {priority} 优先</span>}
       </button>
+      {hasService && (
+        <HoverTips content={serviceRunning ? '本地服务运行中' : '本地服务未启动'}>
+          <Dot
+            tone={serviceRunning ? 'success' : 'neutral'}
+            aria-label={serviceRunning ? '本地服务运行中' : '本地服务未启动'}
+          />
+        </HoverTips>
+      )}
       {priority !== null && (
         <span className="theme-row-priority" aria-hidden="true">
           {priority}

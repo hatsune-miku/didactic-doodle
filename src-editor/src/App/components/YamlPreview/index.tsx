@@ -43,7 +43,7 @@ export default function YamlPreview({ className, content }: { className?: string
           </Button>
         </Alert>
       )}
-      <pre className="yaml-preview-code wal-copyable" tabIndex={0} aria-label="主题 YAML">
+      <pre className="yaml-preview-code wal-copyable" tabIndex={0} aria-label="Mod YAML">
         {content}
       </pre>
     </section>

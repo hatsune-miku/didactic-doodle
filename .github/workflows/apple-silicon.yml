@@ -1,0 +1,63 @@
+name: Apple Silicon
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apple-silicon-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.3'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+      - name: Prepare native dependencies
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(node -p process.arch)" = arm64
+          if ! command -v ffmpeg || ! command -v ffprobe; then brew install ffmpeg; fi
+          ffmpeg -version
+          ffprobe -version
+          yarn install --frozen-lockfile
+          yarn --cwd src-editor install --frozen-lockfile
+      - name: Test WAL, FMS and editor
+        run: |
+          yarn test
+          yarn test:editor
+          yarn --cwd src-editor build
+          yarn format:check
+          yarn test:fms
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Build and verify KFC archive
+        run: |
+          version=$(node -p 'require("./src-tauri/tauri.conf.json").version')
+          yarn kfc:pack:macos --version "$version" --target aarch64-apple-darwin
+          dest="$RUNNER_TEMP/WAL package"
+          ditto -x -k "dist-kfc/wal-assistant-lark_${version}_macos-arm64.zip" "$dest"
+          test -x "$dest/launch.command"
+          codesign --verify --deep --strict "$dest/wal-assistant-lark.app"
+          WAL_FMS_PACKAGE="$dest/mods/feishu-message-server" node --test scripts/fms-package.test.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wal-macos-arm64
+          path: dist-kfc/*_macos-arm64.zip
+          if-no-files-found: error

@@ -21,8 +21,8 @@ const copy: Record<ExitIntent, { title: string; description: string; confirm: st
     confirm: '退出飞书',
   },
   apply: {
-    title: '退出飞书并应用主题？',
-    description: '应用主题前需要退出飞书，飞书中未保存的内容可能丢失。',
+    title: '退出飞书并应用 Mod？',
+    description: '应用 Mod 前需要退出飞书，飞书中未保存的内容可能丢失。',
     confirm: '退出并应用',
   },
   restore: {

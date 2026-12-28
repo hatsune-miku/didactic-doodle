@@ -52,6 +52,6 @@ cd src-editor && yarn build
 
 编辑器直接用 `cd src-editor && yarn dev` 预览，不需要模拟桥接；草稿保存在浏览器中，测试时可清空站点数据重来。
 
-`tests/ui/desktop.html` 是开发用模拟页面，不连接真实飞书，也不参与生产打包。启动 `yarn dev` 后可访问 `/tests/ui/desktop.html`，通过 `scenario` 查询参数检查 `ready`、`empty`、`loading`、`error`、`permission`、`working`、`running`、`broken` 和 `missing`。`broken` 含一个无法读取的主题，`loading` 停在读取主题库阶段。权限场景的设置按钮仅模拟授权，`running` 场景可检查退出飞书后应用的流程。
+`tests/ui/desktop.html` 是开发用模拟页面，不连接真实飞书，也不参与生产打包。启动 `yarn dev` 后可访问 `/tests/ui/desktop.html`，通过 `scenario` 查询参数检查 `ready`、`empty`、`loading`、`error`、`permission`、`working`、`running`、`broken`、`missing` 和 `service`。`broken` 含一个无法读取的主题，`loading` 停在读取主题库阶段。权限场景的设置按钮仅模拟授权，`running` 场景可检查退出飞书后应用的流程。`service` 含一个带本地服务的 Mod，可检查服务面板的提示、设置和令牌，加 `&admin=denied` 查看服务拒绝管理请求时的提示。
 
 界面检查覆盖桌面 800×600、窄窗口、浅色与深色、主题排序（含键盘）、详情、退出飞书后应用、错误重试、权限恢复，以及编辑器的空主题、导入失败、样式语法错误、颜色变量重名、移动 ASAR 包、移除后撤销、草稿恢复、拖放导入、撤销/重做和 YAML 导出。真实 macOS 授权和飞书修改验收依照 [MACOS.md](MACOS.md)。

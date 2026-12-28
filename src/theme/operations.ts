@@ -51,7 +51,7 @@ export async function applyEnabledThemes() {
   try {
     if (await nativeBridge.isLarkRunning()) {
       log('飞书正在运行，请先关闭')
-      engine.setLastError('飞书正在运行，请先退出飞书，再应用主题。')
+      engine.setLastError('飞书正在运行，请先退出飞书，再应用 Mod。')
       engine.setWorkingState('idle')
       return
     }
@@ -97,7 +97,7 @@ export async function applyEnabledThemes() {
 
     engine.setCurrentProgress(maxProgress)
     engine.setWorkingState('done')
-    engine.setCompletionMessage(entries.length > 0 ? '主题已应用' : '已恢复原版')
+    engine.setCompletionMessage(entries.length > 0 ? 'Mod 已应用' : '已恢复原版')
   } catch (error) {
     engine.setWorkingState('error')
     engine.setLastError(String(error))

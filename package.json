@@ -1,13 +1,14 @@
 {
   "name": "wal-assistant-lark",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.4.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
     "test": "vitest run",
+    "test:fms": "node --test mods/feishu-message-server/server.test.mjs mods/feishu-message-server/events.test.mjs mods/feishu-message-server/watchdog.test.mjs",
     "tauri": "tauri",
     "kfc:pack": "powershell -ExecutionPolicy Bypass -File kfc-pack.ps1",
     "kfc:pack:macos": "sh scripts/kfc-pack-macos.sh",

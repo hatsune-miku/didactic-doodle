@@ -1,9 +1,9 @@
 {
   "id": "wal-assistant-lark",
   "name": "WalAssistantLark (飞书Mod管理器)",
-  "description": "给飞书(Lark)客户端打主题补丁的 Tauri 工具,内置主题编辑器",
+  "description": "给飞书(Lark)客户端加载 Mod 补丁的桌面工具，支持外观定制、脚本扩展与本地服务托管",
   "author": "cake",
-  "tags": ["飞书", "主题", "Windows", "macOS"],
+  "tags": ["飞书", "Mod", "Windows", "macOS"],
   "runtime": "none",
   "components": [
     {

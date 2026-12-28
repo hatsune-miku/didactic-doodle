@@ -1,4 +1,4 @@
-# kfc-release.ps1 — build + publish wal-assistant-lark to a KFC Hub in one step.
+﻿# kfc-release.ps1 — build + publish wal-assistant-lark to a KFC Hub in one step.
 # Author: gz
 #
 # Usage:  powershell -ExecutionPolicy Bypass -File kfc-release.ps1 -Version 0.1.8
@@ -8,7 +8,9 @@ param(
   [Parameter(Mandatory = $true)]
   [string]$Version,
   [string]$Hub,
-  [string]$Token
+  [string]$Token,
+  [string]$Changelog,
+  [string]$ChangelogFile
 )
 
 $ErrorActionPreference = "Stop"
@@ -25,6 +27,8 @@ $publishArgs = @(
 )
 if ($Hub) { $publishArgs += @("--hub", $Hub) }
 if ($Token) { $publishArgs += @("--token", $Token) }
+if ($Changelog) { $publishArgs += @("--changelog", $Changelog) }
+if ($ChangelogFile) { $publishArgs += @("--changelog-file", $ChangelogFile) }
 
 Push-Location $root
 try {

@@ -249,6 +249,13 @@ asarPatches:
         '.message-item .universal-card-root--hasBorder, .message-item.card-message .message-section-left':
           border-radius: 18px
           border-color: var(--jelly-line)
+        # 标题容器和文字保持相同的字体度量，避免换行时额外撑高行框。
+        '.message-item .universal-card-header__text-title':
+          font-family: var(--jelly-font)
+          font-size: 18px
+          font-weight: '700'
+        '.message-item .universal-card-header__text-title > .universal-card-text':
+          font-size: inherit !important
         # 两种正文共用圆体和字号。标题、按钮与备注也会复用文本组件，保留各自的字号。
         '.message-item .universal-card-body :is(.universal-card-div__text, .universal-card-markdown):not(.universal-card-header *, .universal-card-action *, .universal-card-button *, .universal-card-note *)':
           font-family: var(--jelly-font)

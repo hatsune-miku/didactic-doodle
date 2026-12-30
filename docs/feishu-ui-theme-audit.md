@@ -328,6 +328,12 @@ flowchart LR
 
 只覆盖 `.universal-card-markdown` 会漏掉普通文本。回复标记 `.is-reply` 描述消息关系，不能用来判断正文类型。[果冻 Jelly](../examples/wal-theme-jelly.yaml) 在卡片主体内用 `:is(.universal-card-div__text, .universal-card-markdown)` 设置两种正文容器的圆体、字号和行高，排除标题、操作区、按钮与备注中的同类组件。避免直接放大所有 `.universal-card-text`，以免连带改变这些区域的字号。
 
+#### D.4 通用卡片的主标题
+
+网页版实测的两张蓝色卡片中，`.universal-card-header` 和 `.universal-card-body` 是兄弟元素。顶栏通过内联样式引用 `--udtoken-message-card-bg-blue` 和 `--udtoken-message-card-text-blue`，即使没有 `.universal-card-header--blue` 类也能跟随主题变色。
+
+主标题的 `.universal-card-header__text-title > .universal-card-text` 自带内联的 16px 字号和 24px 行高。正文放大到 16px 后，标题即使继承了圆体也会和正文等大。Jelly 在主标题容器设置 18px 粗体，直接子元素用 `font-size: inherit !important` 覆盖内联字号。这样容器和文字的字体度量一致，多行标题也能保持每行 24px，保留飞书的两行或四行截断规则。副标题和标签有各自的容器，无需一起放大。
+
 ---
 
 ### 区域 E：底部输入框与发送工具栏（Composer / Editor）

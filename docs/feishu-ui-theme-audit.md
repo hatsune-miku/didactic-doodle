@@ -317,6 +317,17 @@ flowchart LR
 | 语音消息 | `.message-self .message-audio.message-audio-new` / `.message-audio` | `--imtoken-message-bg-audio-blue/grey`、`--imtoken-message-icon-voice-*` | Web+PC 通用 | — |
 | 折叠超长消息遮罩 & 展开按钮 | `.height-limit-cut-modal` / `.message-content .height-limit-btn` | 渐变到 `--imtoken-message-bg-bubbles-blue/grey`；按钮 `--imtoken-add-menu-icon-bg` | Web+PC 通用 | 若用 `styleOverridesBySelector` 硬改了气泡色而未改 `--imtoken-message-bg-bubbles-*`，长消息底部渐隐遮罩会出现色差 |
 
+#### D.3 通用卡片的两种正文组件
+
+网页版实测的两张卡片在 `.message-item .universal-card-body` 下都用 `span.universal-card-text` 显示正文，但父级组件不同。Windows 飞书 8.13.0.30 的 `messenger.asar` 样式表中也能找到两套规则。
+
+| 正文类型 | 从卡片主体到正文的路径 | 网页版默认字号 / 行高 |
+|---|---|---|
+| 普通文本 | `.universal-card-div > .universal-card-div__content > .universal-card-div__text > .universal-card-text` | 14px / 22.4px |
+| Markdown | `.universal-card-markdown > .universal-card-markdown__children_wrapper > .universal-card-text` | 14px / 22px |
+
+只覆盖 `.universal-card-markdown` 会漏掉普通文本。回复标记 `.is-reply` 描述消息关系，不能用来判断正文类型。[果冻 Jelly](../examples/wal-theme-jelly.yaml) 在卡片主体内用 `:is(.universal-card-div__text, .universal-card-markdown)` 设置两种正文容器的圆体、字号和行高，排除标题、操作区、按钮与备注中的同类组件。避免直接放大所有 `.universal-card-text`，以免连带改变这些区域的字号。
+
 ---
 
 ### 区域 E：底部输入框与发送工具栏（Composer / Editor）

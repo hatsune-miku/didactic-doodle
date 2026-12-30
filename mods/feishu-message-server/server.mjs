@@ -29,7 +29,7 @@ const BRIDGE_POLL_MAX_WAIT_MS = 25 * 1000
 const BRIDGE_ONLINE_WINDOW_MS = 15 * 1000
 const IMAGE_FETCH_TIMEOUT_MS = 30 * 1000
 const MAX_IMAGE_CACHE_FILES = 200
-const SERVER_VERSION = '0.15.0'
+const SERVER_VERSION = '0.16.0'
 const SUBSCRIPTION_STALE_MS = 60000
 const SUBSCRIPTION_EVENTS = {
   5065: 'PUSH_MESSAGES_V2',
@@ -583,7 +583,7 @@ export function createFmsServer({
     getBridgeInfo: () => syncController.getBridgeInfo(),
   })
   function features() {
-    const supported = [...media.features, 'events', 'stickers', 'backfill_latest']
+    const supported = [...media.features, 'events', 'edits', 'stickers', 'backfill_latest']
     if (bridgeCapabilities?.includes('reactions')) supported.push('reactions')
     return supported
   }

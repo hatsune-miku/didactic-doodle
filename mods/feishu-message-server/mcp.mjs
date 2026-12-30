@@ -1,6 +1,6 @@
 const SERVER_INFO = {
   name: 'feishu-message-server',
-  version: '0.15.0',
+  version: '0.16.0',
 }
 
 const PROTOCOL_VERSION = '2025-03-26'
@@ -331,6 +331,8 @@ function slimMessage(row, { includeChat = true } = {}) {
   }
   if (row.isRecalled) {
     out.recalled = true
+  } else if (row.editVersion) {
+    out.edited = true
   }
   return out
 }

@@ -69,12 +69,28 @@ Authorization: Bearer <token>
 | 事件 | 一行 JSON 的 `data` | 续传 |
 | --- | --- | --- |
 | `message` | 与 `GET /api/messages` 默认返回的一条消息相同 | `id` 为消息的 `seq` |
-| `update` | `messageId`、`chatId`、原消息的 `seq`、`isRecalled`、修改后的全文 `textContent` 和毫秒时间戳 `updateTime` | `id` 由修改时最新的消息序号和修订序号组成，例如 `12346.10` |
+| `update` | `messageId`、`chatId`、原消息的 `seq`、`isRecalled`、修改后的全文 `textContent`、毫秒时间戳 `updateTime`，以及 0.16.0 起的发送时间 `createTime` 和说明原因的 `change`、`editVersion`、`editedAt`（见[编辑和撤回](#编辑和撤回)） | `id` 由修改时最新的消息序号和修订序号组成，例如 `12346.10` |
 | `reactions` | `messageId`、`chatId` 和当前全部 `reactions`，与 `GET /api/messages/:id/reactions?refresh=0` 一致 | 仅实时发送 |
 | `chat` | 已有会话改名或头像变化后，与 `GET /api/chats` 的对应项相同 | 仅实时发送 |
 | `gap` | 无法完整补发的序号范围 `fromSeq` 到 `toSeq`，包含两端 | 在补发前发送 |
 
 新消息与修改合计最多补发最近 1000 条。收到 `gap` 后，可用 `GET /api/messages?sinceSeq=…&untilSeq=…` 从 `fromSeq - 1` 分页补读至 `toSeq`，按 `messageId` 合并最新状态。若错过对更早消息的修改，需要重新读取相关会话。表情和会话资料可在打开会话时重读。
+
+### 编辑和撤回
+
+`features` 包含 `edits`（0.16.0 起）时，`update` 事件的 `change` 说明消息为什么变了，不需要比较正文。
+
+| `change` | 含义 |
+| --- | --- |
+| `edited` | 发送人编辑了消息。正文可能与之前相同，例如只换了图片 |
+| `recalled` | 消息被撤回，`isRecalled` 为 `true` |
+| `content` | 正文因其他原因变化，例如机器人刷新自己的卡片 |
+
+`editVersion` 是飞书记录的编辑次数，没有编辑过时为 `0`。`editedAt` 是最近一次编辑的毫秒时间戳，没有编辑过或飞书没有给出时为 `null`。`GET /api/messages` 等接口返回的消息和 `message` 事件也带这两个字段。FMS 首次收到一条消息时它可能已经编辑过，这时只有 `message` 事件，`editVersion` 大于 `0`。
+
+连续编辑时，飞书可能只把最后的结果交给 FMS，`editVersion` 会一次增加不止 1。
+
+### 推送时机
 
 推送遵守噪音群排除规则，在本地入库成功后触发。飞书尚未交给 FMS 的消息要等客户端推送或后台补收后才会出现。
 
@@ -90,6 +106,7 @@ Authorization: Bearer <token>
 | --- | --- |
 | `attachments`、`attachment_frames` | [头像和历史附件](#头像和历史附件) |
 | `events` | [实时事件流](#实时事件流) |
+| `edits`（0.16.0 起） | [编辑和撤回](#编辑和撤回)的 `change`、`createTime`、`editVersion` 和 `editedAt` |
 | `reactions` | [消息表情回应](#消息表情回应) |
 | `stickers`（0.15.0 起） | `GET /api/stickers/:key` |
 | `backfill_latest`（0.15.0 起） | [补拉历史](#补拉历史)的 `latest` 参数 |
@@ -131,7 +148,7 @@ Authorization: Bearer <token>
 - `GET /api/audit-logs?limit=50&offset=0` 查看邀请机器人、发卡片、添加和撤销表情回应的审计日志。
 - `GET /api/chats?q=&limit=50&offset=0`：最近活跃会话列表（返回并支持按 `openChatId` 检索，包含 `chatMode` 与 `isTopicGroup` 话题群标记）
 - `GET /api/chatters?q=&limit=50&offset=0`：联系人与机器人列表（含消息数）
-- `GET /api/messages?q=&regex=&regexFlags=i&chatId=&senderId=&type=&since=&until=&sinceSeq=&untilSeq=&order=&limit=50&offset=0`：消息检索与跨会话增量拉取（返回 `{ messages, latestSeq, nextSeq }`，每条消息包含 `seq`、`senderType`、`mentions`、`isAtAll`；传入 `sinceSeq` 时默认按 `seq_asc` 顺序返回）
+- `GET /api/messages?q=&regex=&regexFlags=i&chatId=&senderId=&type=&since=&until=&sinceSeq=&untilSeq=&order=&limit=50&offset=0`：消息检索与跨会话增量拉取（返回 `{ messages, latestSeq, nextSeq }`，每条消息包含 `seq`、`senderType`、`mentions`、`isAtAll`、`editVersion`、`editedAt`；传入 `sinceSeq` 时默认按 `seq_asc` 顺序返回）
 - `GET /api/messages/:messageId`：单条完整消息（透明从冷库 `fms_raw.db` 解压 `rawJson`）
 - `GET /api/messages/:messageId/context?before=5&after=5`：单条消息上下文
 - `GET /api/exclusions`、`POST /api/exclusions`、`DELETE /api/exclusions/:ruleKey`：管理排除的噪音群规则（默认排除 `工单-TASK通知`、`机器人测试`、`邮箱助手`，支持一键清理历史）
@@ -243,7 +260,7 @@ await sandbox.stop()
 | `stop()` | 停止服务 |
 
 - `chats` 的 `topic: true` 表示话题群，`p2p` 填对方的 `userId` 表示私聊，`avatar` 为头像图片的 `Buffer`。
-- `messages` 可带 `at`（毫秒时间戳）、`threadId`、`recalled`、`reactions`、`images`（`Buffer` 数组），以及 `file`、`video`（`{ name, data }`）或 `sticker`（`{ key, data }`）。`mentions` 中的 `all` 表示所有人。再次收到同一个 `messageId` 视为修改。
+- `messages` 可带 `at`（毫秒时间戳）、`threadId`、`recalled`、`edited`（编辑次数）、`editedAt`、`reactions`、`images`（`Buffer` 数组），以及 `file`、`video`（`{ name, data }`）或 `sticker`（`{ key, data }`）。`mentions` 中的 `all` 表示所有人。再次收到同一个 `messageId` 视为修改。
 - `startSandbox({ online: false })` 表示飞书不在线。沙箱里的写操作等待 1 秒后视为结果未知，正式服务为 15 秒。
 
 ## MCP 接入

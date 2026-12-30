@@ -118,7 +118,7 @@ test('committed messages, edits, recalls and chat changes match REST, duplicates
   await ingest({ entity: { messages: { m: msg } } })
   const [expected] = (await read('/api/messages?sinceSeq=1')).messages
   assert.deepEqual(await live.next(), { event: 'message', id: '2', data: expected })
-  const edited = message('a', '改后的全文', { updateTime: 1765000010 })
+  const edited = message('a', '改后的全文', { updateTime: 1765000010, editVersion: 1, editTimeMs: '1765000010123' })
   await ingest({ entity: { messages: { a: edited } } })
   const edit = await live.next()
   assert.match(edit.id, /^2\.\d+$/)
@@ -127,10 +127,16 @@ test('committed messages, edits, recalls and chat changes match REST, duplicates
     messageId: 'a',
     chatId: 'c',
     seq: 1,
+    change: 'edited',
     isRecalled: false,
     textContent: '改后的全文',
+    createTime: 1765000000000,
     updateTime: 1765000010000,
+    editVersion: 1,
+    editedAt: 1765000010123,
   })
+  const [listed] = (await read('/api/messages?untilSeq=1')).messages
+  assert.deepEqual([listed.editVersion, listed.editedAt], [1, 1765000010123])
   await ingest({ entity: { messages: { a: edited } } })
   await ingest(initial)
   const rename = { entity: { chats: { c: { name: 'after', avatarKey: 'avatar' } } } }
@@ -140,6 +146,7 @@ test('committed messages, edits, recalls and chat changes match REST, duplicates
   await ingest({ entity: { messages: { a: { ...edited, isRecalled: true } } } })
   const recall = await live.next()
   assert.equal(recall.event, 'update')
+  assert.equal(recall.data.change, 'recalled')
   assert.equal(recall.data.isRecalled, true)
   assert.equal(recall.data.seq, 1)
   assert.notEqual(edit.id, recall.id)
@@ -196,6 +203,48 @@ test('5090 and verified cache refreshes emit full reaction snapshots without adv
   const resumed = await stream('?sinceSeq=1')
   await ingest({ messages: { n: message('n') } })
   assert.equal((await resumed.next()).id, '2')
+})
+
+test('an update says whether the sender edited the message or its text only changed', async (t) => {
+  const { stream, ingest, read } = await start(t)
+  const put = (raw) => ingest({ entity: { messages: { [raw.id]: raw } } })
+  await put(message('a', '请看这张图'))
+  await put(message('b', '构建中', { fromType: 2 }))
+  const live = await stream()
+  const changed = async () => {
+    const { event, data } = await live.next()
+    assert.equal(event, 'update')
+    return [data.messageId, data.change, data.textContent, data.editVersion, data.editedAt]
+  }
+
+  // 机器人刷新自己的消息：正文变了，但没有人编辑
+  await put(message('b', '构建完成', { fromType: 2, updateTime: 1765000003, version: { contentVersion: 2 } }))
+  assert.deepEqual(await changed(), ['b', 'content', '构建完成', 0, null])
+
+  // 只换了图片，正文相同，也是一次编辑
+  await put(message('a', '请看这张图', { updateTime: 1765000005, editVersion: 1, editTimeMs: '1765000005100' }))
+  assert.deepEqual(await changed(), ['a', 'edited', '请看这张图', 1, 1765000005100])
+  await put(message('a', '请看这两张图', { updateTime: 1765000005, editVersion: 2, editTimeMs: '1765000005900' }))
+  assert.deepEqual(await changed(), ['a', 'edited', '请看这两张图', 2, 1765000005900])
+
+  // 同一秒内晚到的旧版本不会盖掉新版本
+  await put(message('a', '请看这张图', { updateTime: 1765000005, editVersion: 1, editTimeMs: '1765000005100' }))
+  // 首次收到时已经编辑过：只有 message 事件，次数在消息里
+  await put(message('c', '迟到的消息', { editVersion: 3, editTimeMs: '1765000009000' }))
+  const late = await live.next()
+  assert.deepEqual([late.event, late.data.messageId, late.data.editVersion], ['message', 'c', 3])
+  const { messages } = await read('/api/messages?sinceSeq=0')
+  assert.equal(messages[0].textContent, '请看这两张图')
+
+  // 补发的事件与实时的相同
+  const replay = await stream('?sinceSeq=1')
+  const seen = []
+  for (let i = 0; i < 5; i++) seen.push((await replay.next()).data)
+  assert.deepEqual(
+    seen.map((data) => data.change ?? 'message'),
+    ['message', 'content', 'edited', 'edited', 'message']
+  )
+  assert.equal(seen[3].editedAt, 1765000005900)
 })
 
 test('durable update cursors resume in commit order and Last-Event-ID takes precedence', async (t) => {

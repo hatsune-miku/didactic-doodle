@@ -33,10 +33,21 @@ function formatEvent(db, event, excluded) {
   }
   if (type === 'update') {
     if (message.seq !== event.seq || (message.isRecalled && !event.isRecalled)) return null
-    const { seq, textContent, updateTime } = event
+    const { seq, change, textContent, updateTime, editVersion, editedAt } = event
     return frame(
       type,
-      { messageId, chatId, seq, isRecalled: Boolean(event.isRecalled), textContent, updateTime },
+      {
+        messageId,
+        chatId,
+        seq,
+        change,
+        isRecalled: Boolean(event.isRecalled),
+        textContent,
+        createTime: message.createTime,
+        updateTime,
+        editVersion,
+        editedAt,
+      },
       `${event.anchor}.${event.revision}`
     )
   }

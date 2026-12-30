@@ -29,6 +29,7 @@ function pushed(message, people, keep) {
     fromId: senderId,
     createTime: at,
     isRecalled: Boolean(message.recalled),
+    ...(message.edited ? { editVersion: message.edited, editTimeMs: String(message.editedAt ?? Date.now()) } : {}),
     ...(message.threadId ? { threadId: message.threadId } : {}),
     ...(message.reactions ? { reactions: message.reactions } : {}),
   }

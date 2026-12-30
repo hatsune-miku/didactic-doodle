@@ -1266,6 +1266,16 @@ export function extractEmbeddedChattersFromMessage(raw) {
   return found
 }
 
+/**
+ * 编辑次数与最近一次编辑的时刻。飞书每次编辑把 editVersion 加一，没编辑过时为 0。
+ * 卡片自身刷新只动 updateTime 和 contentVersion。isEdited 始终为 false，不可用。
+ */
+export function editOf(raw) {
+  const editVersion = Math.trunc(Number(raw?.editVersion))
+  if (!(editVersion > 0)) return { editVersion: 0, editedAt: null }
+  return { editVersion, editedAt: Number(raw.editTimeMs) > 0 ? normalizeTimestampMs(raw.editTimeMs) : null }
+}
+
 function normalizeMessage(msgId, raw, chatsMap, chattersMap) {
   if (!raw || typeof raw !== 'object') {
     return null
@@ -1306,6 +1316,7 @@ function normalizeMessage(msgId, raw, chatsMap, chattersMap) {
     isRecalled: raw.isRecalled ? 1 : 0,
     createTime,
     updateTime,
+    ...editOf(raw),
     rawJson: JSON.stringify(raw),
   }
 }

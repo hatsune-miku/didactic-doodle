@@ -6,6 +6,7 @@ import zlib from 'node:zlib'
 
 import {
   PARSER_VERSION,
+  editOf,
   extractEmbeddedChattersFromMessage,
   extractMentions,
   extractMessageAttachments,
@@ -64,6 +65,8 @@ const MESSAGE_COLUMNS = `
   m.is_recalled AS isRecalled,
   m.create_time AS createTime,
   m.update_time AS updateTime,
+  m.edit_version AS editVersion,
+  m.edited_at AS editedAt,
   COALESCE(NULLIF(pm.sender_name, ''), NULLIF(pch.alias, ''), pch.name, pm.sender_id, '') AS parentSenderName,
   COALESCE(pm.msg_type, '') AS parentMsgType,
   COALESCE(pm.text_content, '') AS parentTextContent
@@ -140,6 +143,13 @@ export class FmsDatabase {
       CREATE INDEX IF NOT EXISTS idx_message_updates_message ON message_updates(message_id);
       CREATE INDEX IF NOT EXISTS idx_chats_peer ON chats(peer_id) WHERE is_p2p = 1;
     `)
+    const updateCols = this.db.prepare('PRAGMA table_info(message_updates)').all()
+    if (!updateCols.some((column) => column.name === 'change')) {
+      this.db.exec(`ALTER TABLE message_updates ADD COLUMN change TEXT NOT NULL DEFAULT '';
+        ALTER TABLE message_updates ADD COLUMN edit_version INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE message_updates ADD COLUMN edited_at INTEGER;
+        UPDATE message_updates SET change = CASE WHEN is_recalled THEN 'recalled' ELSE 'content' END`)
+    }
     this.ensureFtsIndex()
     if (seedDefaultExclusions) {
       this.seedDefaultExclusionsIfNeeded()
@@ -367,6 +377,30 @@ export class FmsDatabase {
         throw error
       }
     }
+    if (!msgCols.includes('edit_version')) {
+      this.db.exec('BEGIN')
+      try {
+        this.db.exec(`ALTER TABLE messages ADD COLUMN edit_version INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE messages ADD COLUMN edited_at INTEGER`)
+        const update = this.db.prepare('UPDATE messages SET edit_version = ?, edited_at = ? WHERE message_id = ?')
+        for (const row of this.db.prepare('SELECT message_id FROM messages').iterate()) {
+          const raw = this.getRawJson(row.message_id)
+          if (!raw) continue
+          let message
+          try {
+            message = JSON.parse(raw)
+          } catch {
+            continue
+          }
+          const { editVersion, editedAt } = editOf(message)
+          if (editVersion) update.run(editVersion, editedAt, row.message_id)
+        }
+        this.db.exec('COMMIT')
+      } catch (error) {
+        this.db.exec('ROLLBACK')
+        throw error
+      }
+    }
     if (!msgCols.includes('open_message_id')) {
       this.db.exec(`ALTER TABLE messages ADD COLUMN open_message_id TEXT NOT NULL DEFAULT ''`)
     }
@@ -421,16 +455,27 @@ export class FmsDatabase {
     return Math.max(metaSeq, Number(row?.maxSeq || 0))
   }
 
-  recordMessageUpdate(row, anchor) {
+  // change 说明发生了什么：edited 为发送人编辑，recalled 为撤回，content 为正文因其他原因变化，例如机器人刷新卡片。
+  recordMessageUpdate(row, anchor, change) {
     if (row.isRecalled) {
       this.db.prepare('DELETE FROM message_updates WHERE message_id = ?').run(row.messageId)
     }
     this.insertUpdate ??= this.db.prepare(`
-      INSERT INTO message_updates (anchor_seq, message_id, text_content, is_recalled, update_time)
-      VALUES (?, ?, ?, ?, ?)
+      INSERT INTO message_updates
+        (anchor_seq, message_id, text_content, is_recalled, update_time, change, edit_version, edited_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `)
-    const edit = this.insertUpdate.run(anchor, row.messageId, row.textContent, row.isRecalled, row.updateTime)
-    return { ...row, type: 'update', anchor, revision: edit.lastInsertRowid }
+    const { lastInsertRowid } = this.insertUpdate.run(
+      anchor,
+      row.messageId,
+      row.textContent,
+      row.isRecalled,
+      row.updateTime,
+      change,
+      row.editVersion,
+      row.editedAt
+    )
+    return { ...row, type: 'update', change, anchor, revision: lastInsertRowid }
   }
 
   // 保留截断位置。此后即使用户清理了其他会话，仍能发现早期丢失的更新。
@@ -456,7 +501,8 @@ export class FmsDatabase {
     `)
     const recentUpdates = this.db.prepare(`
       SELECT u.anchor_seq AS anchor, u.revision, m.message_id AS messageId, m.chat_id AS chatId,
-             m.seq, u.text_content AS textContent, u.is_recalled AS isRecalled, u.update_time AS updateTime
+             m.seq, u.text_content AS textContent, u.is_recalled AS isRecalled, u.update_time AS updateTime,
+             u.change, u.edit_version AS editVersion, u.edited_at AS editedAt
       FROM message_updates u JOIN messages m ON m.message_id = u.message_id
       WHERE (u.anchor_seq, u.revision) > (?, ?) AND ${visible}
       ORDER BY u.revision DESC LIMIT ?
@@ -1253,7 +1299,7 @@ export class FmsDatabase {
     )
     const lookupChatName = this.db.prepare(`SELECT name FROM chats WHERE chat_id = ?`)
     const lookupMessage = this.db.prepare(`
-      SELECT seq, text_content, is_recalled, reactions_json FROM messages WHERE message_id = ?
+      SELECT seq, text_content, is_recalled, edit_version, reactions_json FROM messages WHERE message_id = ?
     `)
     const events = []
     const changedChats = this.trackChatChanges(keptChats, chatters)
@@ -1262,9 +1308,10 @@ export class FmsDatabase {
       INSERT INTO messages (
         message_id, seq, chat_id, sender_id, sender_name, chat_name, msg_type,
         text_content, mentions_json, is_at_all, root_id, parent_id, thread_id, position, is_recalled,
-        create_time, update_time, ingested_at, attachments_json, sticker_hash, reactions_json
+        create_time, update_time, ingested_at, attachments_json, sticker_hash, reactions_json,
+        edit_version, edited_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(message_id) DO UPDATE SET
         seq = CASE WHEN messages.seq > 0 THEN messages.seq ELSE excluded.seq END,
         sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
@@ -1272,6 +1319,8 @@ export class FmsDatabase {
         msg_type = excluded.msg_type,
         text_content = CASE WHEN excluded.is_recalled THEN excluded.text_content
                             WHEN messages.is_recalled OR excluded.update_time < messages.update_time THEN messages.text_content
+                            WHEN excluded.edit_version < messages.edit_version
+                              AND excluded.update_time = messages.update_time THEN messages.text_content
                             WHEN excluded.text_content != '' THEN excluded.text_content ELSE messages.text_content END,
         mentions_json = CASE WHEN excluded.mentions_json != '[]' THEN excluded.mentions_json ELSE messages.mentions_json END,
         is_at_all = MAX(messages.is_at_all, excluded.is_at_all),
@@ -1284,9 +1333,12 @@ export class FmsDatabase {
         sticker_hash = excluded.sticker_hash,
         reactions_json = CASE WHEN messages.reactions_at IS NULL THEN COALESCE(excluded.reactions_json, messages.reactions_json)
                               ELSE messages.reactions_json END,
-        update_time = MAX(messages.update_time, excluded.update_time)
+        update_time = MAX(messages.update_time, excluded.update_time),
+        edited_at = CASE WHEN excluded.edit_version > messages.edit_version THEN excluded.edited_at ELSE messages.edited_at END,
+        edit_version = MAX(messages.edit_version, excluded.edit_version)
       RETURNING message_id AS messageId, chat_id AS chatId, seq, text_content AS textContent,
-                is_recalled AS isRecalled, update_time AS updateTime, reactions_json AS reactionsJson
+                is_recalled AS isRecalled, update_time AS updateTime, edit_version AS editVersion,
+                edited_at AS editedAt, reactions_json AS reactionsJson
     `)
 
     const touchChatLastTime = this.db.prepare(`
@@ -1368,14 +1420,22 @@ export class FmsDatabase {
           now,
           JSON.stringify(m.attachments || []),
           m.stickerKey ? hashToken(m.stickerKey) : null,
-          m.reactions ? JSON.stringify(m.reactions) : null
+          m.reactions ? JSON.stringify(m.reactions) : null,
+          m.editVersion || 0,
+          m.editedAt ?? null
         )
         if (!previous) {
           events.push({ type: 'message', anchor: assignedSeq, messageId: row.messageId, chatId: row.chatId })
         } else {
-          if (row.textContent !== previous.text_content || row.isRecalled !== previous.is_recalled) {
-            events.push(this.recordMessageUpdate(row, currentSeq))
-          }
+          const change =
+            row.isRecalled !== previous.is_recalled
+              ? 'recalled'
+              : row.isRecalled
+                ? null
+                : row.editVersion > previous.edit_version
+                  ? 'edited'
+                  : row.textContent !== previous.text_content && 'content'
+          if (change) events.push(this.recordMessageUpdate(row, currentSeq, change))
           if (!row.isRecalled && (previous.reactions_json || '[]') !== (row.reactionsJson || '[]')) {
             events.push({ type: 'reactions', messageId: row.messageId, chatId: row.chatId })
           }

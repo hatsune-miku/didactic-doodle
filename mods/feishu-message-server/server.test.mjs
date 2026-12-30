@@ -175,7 +175,7 @@ describe('Feishu Message Server (FMS)', () => {
     assert.equal(data.runtime.arch, process.arch)
     assert.equal(data.runtime.node, process.versions.node)
     assert.equal(data.features.includes('attachment_frames'), data.runtime.ffmpeg && data.runtime.ffprobe)
-    for (const feature of ['attachments', 'events', 'stickers', 'backfill_latest']) {
+    for (const feature of ['attachments', 'events', 'edits', 'stickers', 'backfill_latest']) {
       assert.ok(data.features.includes(feature), feature)
     }
     assert.deepEqual(data.notices, [])

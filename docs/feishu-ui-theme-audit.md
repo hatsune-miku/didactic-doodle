@@ -1,5 +1,13 @@
 # 飞书 UI 与主题定制 CSS 走查分析文档
 
+## 果冻 Jelly
+
+在 WAL 中导入 [wal-theme-jelly.yaml](../examples/wal-theme-jelly.yaml)，启用「果冻 Jelly」并关闭其他外观主题，再应用 Mod。FMS 可以保持启用。主题覆盖会话列表、聊天、全局搜索、设置、个人菜单和个人资料等 8 个页面，原生侧栏和窗口标题栏沿用飞书皮肤。
+
+主题沿用 CakeUI 1.0.0 的果冻配色，优先使用本机的 Fredoka 可变字体和寒蝉全圆体（常规、粗体）。缺少字体时会回退到系统字体，不会联网下载。聊天正文和输入区默认至少 16px，聊天标题 18px，会话摘要 14px。要调整正文和会话名称的字号，可修改文件开头的 `--jelly-size`。
+
+在 Windows 飞书 8.13.0.30 的资源包中核对了页面入口，使用本机样式表和模拟内容验证了明暗配色。会话列表与 FMS 使用相同的 `runtime~messenger`，使 WAL 能在写入前合并补丁。以下原始走查的版本基线为 8.9.2。
+
 > **走查基线**
 > - **网页版实测**：`https://chuanyuapp.feishu.cn/next/messenger/` 与 `https://chuanyuapp.feishu.cn/next/messenger/setting`（纯只读走查，涵盖会话列表、群聊卡片消息、单聊收发消息、已读回执、表情回应、悬停工具条、输入框、右侧搜索抽屉、**左上角个人菜单、点击头像个人资料卡、设置页与全局搜索面板**）
 > - **PC 客户端交叉验证**：`C:\Users\guanz\AppData\Local\Feishu\8.9.2\webcontent`（解析 `larklet.config.json`、`resource.asar`、`messenger.asar`、`main-window.asar`、`messenger-modals.asar`、`search.asar`、`setting.asar`）
@@ -77,8 +85,8 @@ flowchart LR
    - **结论**：PC 版主消息流 `.messageList .scroller` 为 **Light DOM**，可通过 `document.styleSheets` 样式规则和 `document.querySelectorAll` 直接命中（与现有 [wal-theme-pink.yaml](file:///C:/Users/guanz/projects/wal-theme-cake/wal-theme-pink.yaml) 及 [wal-theme-jira-agent.yaml](file:///C:/Users/guanz/projects/wal-theme-cake/wal-theme-jira-agent.yaml) 实测行为完全一致）。但卡片内的开放平台 Blockit 块仍受 Shadow DOM / iframe 隔离，仅继承 CSS 变量。
 
 6. **`wal-assistant-lark` 注入机制的 4 个关键工程注意事项**
-   - **注意 1 — `styleOverridesBySelector` 必须善用 `!important`**：[style-scripts.ts](../src/helper/style-scripts.ts) 通过 `window.document.styleSheets[0].insertRule(rule)` 注入规则（未传 index，默认插入到第 0 条），而 PC `messenger/zh-CN.html` 与 `messenger-chat/zh-CN.html` 的 `styleSheets[0]` 是最先加载的 `global_with_bg.css`。因此注入规则处于**全文档最低层叠顺序**，覆盖已有属性时通常需要附加 `!important`。
-   - **注意 2 — `colorOverrides` 会同时压过浅色与深色模式**：引擎通过 `document.documentElement.style.setProperty(key, value)` 写入 `<html>` 内联样式，优先级高于 `theme.css` 中的 `@media (prefers-color-scheme: dark)`。做**专属浅色或专属深色主题**时这正是优势；若要做**双色自适应主题**，需在 `customScript` 中监听 `window.matchMedia('(prefers-color-scheme: dark)')` 动态切换变量。
+   - **注意 1 — 选择器优先级**：[style-scripts.ts](../src/helper/style-scripts.ts) 将 `styleOverridesBySelector` 写入新建的 `<style data-wal-theme>` 并附加到 `head`。飞书还会按需加载样式，字体也可能受 `html[lang]` 限定。优先使用页面语义类名限定作用域。
+   - **注意 2 — 明暗配色**：`colorOverrides` 写入 `<html>` 内联样式，固定色值会覆盖飞书两种模式下的同名变量。支持 `light-dark()` 的客户端可在 `:root` 声明 `color-scheme: light dark`，并将颜色写成 `'light-dark(#f7f4ff, #161228)'`。务必保留引号，否则 YAML 会把空格后的 `#` 当成注释。
    - **注意 3 — `-raw` 与 `-SA` 衍生色变量陷阱**：飞书大量半透明效果采用 `rgba(var(--TOKEN-raw), calc(var(--TOKEN-SA) * 0.6))`（例如顶栏背景 `--bg-content-base-raw`、拖拽遮罩 `--imtoken-message-bg-chat-raw`、滚动条 `--N900-raw`、位置闪烁 `--imtoken-message-bg-location-raw`）。其中 `-raw` 的值是无引号逗号分隔 RGB（如 `255, 240, 245`），`-SA` 是透明度（通常 `1`）。**如果改了主颜色但半透明区域仍发灰/发蓝，务必同步覆盖对应的 `--*-raw` 变量**。
    - **注意 4 — 稳定 `subject` 选型**：`messenger~6`、`messenger-chat~1` 是 webpack split chunk 序号，飞书跨版本更新后序号可能变化；同入口加载的 `runtime~messenger` 与 `runtime~messenger-chat` 名称更稳定（不过执行时机更早，涉及 DOM 查询的 `customScript` 需确保在 `DOMContentLoaded` 后或通过 `MutationObserver` 运行）。
 
@@ -420,7 +428,7 @@ flowchart LR
 
 2. **第二层（质感与差异化，15%）：`styleOverridesBySelector`**
    - 仅用于 CSS 变量无法表达的视觉特征：**自定义字体族、圆角、阴影、边框发光、毛玻璃（`backdrop-filter`）、渐变背景、去掉顶栏分割线、输入框聚焦态定制**。
-   - **务必加 `!important`**（因为 `wal-assistant-lark` 将规则插入在 `styleSheets[0]` 开头）。
+   - 先检查计算样式，仅在需要覆盖内联样式或已有强制规则时使用 `!important`。
    - 只使用第 3 节中标注为「稳定」的语义类名或 `data-*` / `a11y_*` 属性选择器，严禁依赖 CSS Modules 随机哈希类名。
 
 3. **第三层（高级行为 / 暗黑自适应 / 布局改造，5%）：`customScript`**

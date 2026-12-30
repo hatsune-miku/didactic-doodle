@@ -1,0 +1,331 @@
+id: wal-theme-jelly
+name: 果冻 Jelly
+description: 葡萄紫、薄荷绿和一颗小星星。聊天正文与输入框使用 16px 圆体，配色随明暗模式切换。
+author: WAL
+
+# CakeUI v1.0.0 Jelly · 字体取自本机，无需联网。整份 YAML 可直接导入。
+# 同一组颜色和字体在各个独立窗口分别注入，修改第一处定义即可。
+asarPatches:
+  webcontent/main-window.asar:
+    - kind: main-script
+      subject: userCardModal
+      description: 个人资料卡
+      enableDevTools: false
+      colorOverrides: &palette
+        --jelly-font: >-
+          "Fredoka Variable", "Fredoka", "寒蝉全圆体", "ChillRoundF", "Yuanti SC", ui-rounded,
+          "SF Pro Rounded", "HarmonyOS Sans SC", "MiSans", "PingFang SC", "Noto Sans SC",
+          "Noto Sans CJK SC", "Source Han Sans SC", "DengXian", system-ui, sans-serif
+        --jelly-size: max(16px, 1rem)
+        --jelly-paper: 'light-dark(#f7f4ff, #161228)'
+        --jelly-surface: 'light-dark(#ffffff, #221c3b)'
+        --jelly-popup: 'light-dark(#ffffff, #2a2349)'
+        --jelly-ink: 'light-dark(#2c2546, #ece8ff)'
+        --jelly-muted: 'light-dark(#5f577c, #b3abd3)'
+        --jelly-secondary: 'light-dark(#72678f, #a69bc9)'
+        --jelly-plum: 'light-dark(#6a4fe0, #7458ea)'
+        --jelly-plum-ink: 'light-dark(#5c44c2, #c8bcff)'
+        --jelly-lilac: 'light-dark(#e7dffd, #3a2e72)'
+        --jelly-hover: 'light-dark(#f0eaff, #312b4f)'
+        --jelly-line: 'light-dark(#d8cbfb, #4a3d86)'
+        --jelly-drop: 'light-dark(#c4b2f6, #0b0819)'
+        --jelly-mint: 'light-dark(#d3f3f4, #123a45)'
+        --jelly-mint-ink: 'light-dark(#0a756e, #81e0d6)'
+        --jelly-honey: 'light-dark(#fff1c9, #3b2f14)'
+        --jelly-honey-ink: 'light-dark(#805500, #ffd97a)'
+        --jelly-star: '#f6c33b'
+        --jelly-edge: inset 0 0 0 2px var(--jelly-line)
+        --jelly-sticker: var(--jelly-edge), 0 3px 0 var(--jelly-drop)
+        --font-dbx-sans-serif: var(--jelly-font)
+        --bg-base: var(--jelly-paper)
+        --bg-body: var(--jelly-surface)
+        --bg-content-base: var(--jelly-surface)
+        --bg-float: var(--jelly-popup)
+        --bg-float-base: var(--jelly-popup)
+        --bg-sub-navigation: var(--jelly-paper)
+        --bg-text-selection: var(--jelly-lilac)
+        --text-title: var(--jelly-ink)
+        --text-caption: var(--jelly-muted)
+        --text-placeholder: var(--jelly-secondary)
+        --text-link-normal: var(--jelly-plum-ink)
+        --text-link-hover: 'light-dark(#4831ab, #ded6ff)'
+        --text-link-pressed: var(--text-link-hover)
+        --icon-n1: var(--jelly-ink)
+        --icon-n2: var(--jelly-muted)
+        --icon-n3: var(--jelly-secondary)
+        --primary-content-default: var(--jelly-plum-ink)
+        --primary-content-hover: var(--text-link-hover)
+        --primary-content-pressed: var(--text-link-pressed)
+        --primary-fill-default: var(--jelly-plum)
+        --primary-fill-hover: 'light-dark(#6249ce, #7960e0)'
+        --primary-fill-pressed: 'light-dark(#5a43be, #644bcb)'
+        --primary-fill-solid-01: var(--jelly-lilac)
+        --primary-on-primary-fill: '#ffffff'
+        --fill-hover: var(--jelly-hover)
+        --fill-active: var(--jelly-lilac)
+        --fill-selected: var(--jelly-lilac)
+        --fill-pressed: 'light-dark(#d8cefa, #40327f)'
+        --line-border-card: var(--jelly-line)
+        --line-border-component: var(--jelly-line)
+        --line-divider-default: 'light-dark(#e8e0fa, #3a325b)'
+        --line-divider-subtle: 'light-dark(#f1ecfc, #312b4f)'
+        --line-divider-module: var(--line-divider-default)
+      styleOverridesBySelector: &common
+        ':root':
+          color-scheme: light dark
+        'html:root body, html:root body :is(input, textarea, select, button)':
+          font-family: var(--jelly-font)
+        'body .ud__tag':
+          border-radius: 999px
+        'body .ud__popover-content':
+          border-radius: 18px
+          box-shadow: var(--jelly-sticker)
+        'body .larkw-userprofile__profile':
+          border-radius: 24px
+          box-shadow: var(--jelly-edge)
+        'body .larkw-userprofile__profile__alias-or-username':
+          font-family: var(--jelly-font)
+          font-weight: '700'
+        'body .larkw-userprofile__profile__cta-button':
+          font-size: 15px
+          font-weight: '600'
+          border-radius: 999px
+        'body .ud__badge__badge.ud__badge-red-filled':
+          background-color: '#ce375f'
+          color: '#ffffff'
+    - kind: main-script
+      subject: userPageModal
+      description: 个人主页
+      enableDevTools: false
+      colorOverrides: *palette
+      styleOverridesBySelector: *common
+    - kind: main-script
+      subject: userPageTab
+      description: 个人主页标签页
+      enableDevTools: false
+      colorOverrides: *palette
+      styleOverridesBySelector: *common
+    - kind: main-script
+      subject: ternantCardModal
+      description: 个人与团队菜单
+      enableDevTools: false
+      colorOverrides: *palette
+      styleOverridesBySelector:
+        <<: *common
+        'body .tenantUserCard':
+          border-radius: 24px
+          box-shadow: var(--jelly-sticker)
+        'body .tenantUserCard_link':
+          border-radius: 18px
+          font-size: var(--jelly-size)
+
+  webcontent/messenger.asar:
+    # 与同一 runtime 上的功能 Mod 共用 subject，让 WAL 在写入前合并样式和脚本。
+    - kind: main-script
+      subject: runtime~messenger
+      description: 会话列表与置顶区
+      enableDevTools: false
+      colorOverrides:
+        <<: *palette
+        --imtoken-feed-bg-body: var(--jelly-surface)
+        --imtoken-feed-bg-top: var(--jelly-paper)
+        --imtoken-feed-topitem-bg-default: var(--jelly-paper)
+        --imtoken-feed-topitem-bg-hover: var(--jelly-hover)
+        --imtoken-feed-topitem-bg-press: var(--jelly-lilac)
+        --imtoken-feed-fill-active: var(--jelly-lilac)
+        --imtoken-feed-item-bg-press: var(--jelly-lilac)
+        --imtoken-feed-text-pri-selected: var(--jelly-plum-ink)
+        --imtoken-feed-icon-pri-selected: var(--jelly-plum-ink)
+        --imtoken-feed-bg-reaction: var(--jelly-mint)
+      styleOverridesBySelector:
+        <<: *common
+        'body .a11y_feed_filter_list_item':
+          border-radius: 999px
+          font-size: 15px
+          font-weight: '600'
+        'body .a11y_feed_card_item':
+          --feed-card-border-radius: 18px
+          border-radius: 18px
+        '.a11y_feed_card_item[data-feed-active="true"]':
+          background-color: var(--jelly-lilac)
+          box-shadow: var(--jelly-edge), 0 2px 0 var(--jelly-drop)
+        '.a11y_feed_card_item .avatarWithBadge .ud__avatar':
+          border-radius: 50%
+        # 标题和摘要共用固定行高的虚拟列表。仅调整正文列，保留时间和角标原有尺寸。
+        '.a11y_feed_card_item .a11y_feed_card_main':
+          font-family: var(--jelly-font)
+        '.a11y_feed_card_main > :first-child > :first-child, .a11y_feed_card_main > :first-child > :first-child div':
+          font-size: var(--jelly-size) !important
+          line-height: 22px
+          font-weight: '600'
+        '.a11y_feed_card_item[data-feed-active="true"] .a11y_feed_card_main > :first-child > :first-child div':
+          color: var(--jelly-plum-ink) !important
+        '.a11y_feed_card_main > :nth-child(2) > :first-child, .a11y_feed_card_main > :nth-child(2) > :first-child div':
+          font-size: 14px
+          line-height: 20px
+
+    - kind: main-script
+      subject: runtime~messenger-chat
+      description: 聊天、话题、消息卡片和输入框
+      enableDevTools: false
+      colorOverrides:
+        <<: *palette
+        --imtoken-message-bg-chat: var(--jelly-paper)
+        --imtoken-message-bg-chat-simple: var(--jelly-paper)
+        --imtoken-message-bg-bubbles-grey: var(--jelly-surface)
+        --imtoken-message-bg-bubbles-blue: var(--jelly-lilac)
+        --imtoken-message-bg-bubbles-grey-dbx-style: var(--jelly-surface)
+        --imtoken-message-bg-bubbles-blue-dbx-style: var(--jelly-lilac)
+        --imtoken-message-bg-audio-grey: var(--jelly-surface)
+        --imtoken-message-bg-audio-blue: var(--jelly-lilac)
+        --imtoken-message-bg-reaction-grey: var(--jelly-mint)
+        --imtoken-message-bg-reaction-blue: var(--jelly-surface)
+        --imtoken-message-bg-reaction-grey-simple: var(--jelly-mint)
+        --imtoken-message-bg-pin: var(--jelly-honey)
+        --imtoken-message-bg-selected: var(--jelly-lilac)
+        --imtoken-message-card-border: var(--jelly-line)
+        --imtoken-message-icon-read: var(--jelly-mint-ink)
+        --imtoken-message-icon-unread: var(--jelly-plum-ink)
+        --udtoken-message-card-bg-blue: var(--jelly-lilac)
+        --udtoken-message-card-text-blue: var(--jelly-plum-ink)
+      styleOverridesBySelector:
+        <<: *common
+        '.chatContainer_contentWrapper .chatContainer__headerWrapper':
+          background: var(--jelly-surface)
+        'body .chatWindow_chatName':
+          color: var(--jelly-ink)
+          font-family: var(--jelly-font)
+          font-size: 18px
+          font-weight: '700'
+          line-height: 24px
+        'body .chat-tab-item':
+          font-size: 14px
+          border-radius: 999px
+        '.chat-tab-item.chat-tab-active':
+          color: var(--jelly-plum-ink)
+          font-weight: '600'
+          box-shadow: var(--jelly-edge)
+        '.chat-tab-item.chat-tab-active::after':
+          content: '""'
+          position: absolute
+          top: -2px
+          right: -2px
+          width: 11px
+          height: 11px
+          background: var(--jelly-star)
+          clip-path: polygon(50% 0, 63% 36%, 100% 50%, 63% 64%, 50% 100%, 37% 64%, 0 50%, 37% 36%)
+          pointer-events: none
+        '.message-item .message-info .message-info-name':
+          font-size: 14px
+          font-weight: '600'
+          color: var(--jelly-muted)
+        # 只为文字气泡描边，透明图片、表情包和文件预览保留原有轮廓。
+        '.message-item.text-message .message-section-left, .message-item .message-section-left:has(.message-text)':
+          border-radius: 18px !important
+          box-shadow: var(--jelly-sticker)
+        '.message-item .message-text, .message-item .richTextContainer, .threadMsg .richTextContainer':
+          font-family: var(--jelly-font)
+          font-size: var(--jelly-size) !important
+          line-height: '1.6'
+        '.message-text .richTextDocs-listItem, .message-text .richTextDocs-blockQuote':
+          font-size: inherit
+          line-height: inherit
+        '.message-item :is(pre, code, .richTextDocs-codeBlock, .richTextDocs-codeBlockV2, .richTextDocs-codeBlock-lineContent)':
+          font-family: var(--font-dbx-mono, monospace)
+        '.message-item .my-mention':
+          background-color: var(--jelly-plum)
+          color: '#ffffff'
+          border-radius: 6px
+        '.message-item .reply-header .reply-content':
+          color: var(--jelly-muted)
+          font-size: 14px
+        '.message-item .message-reactions .reaction-item':
+          border-radius: 999px
+          color: var(--jelly-mint-ink)
+          font-size: 14px
+          font-weight: '500'
+        '.message-item.message-self .message-reactions .reaction-item':
+          color: var(--jelly-plum-ink)
+        '.message-item .universal-card-root--hasBorder, .message-item.card-message .message-section-left':
+          border-radius: 18px
+          border-color: var(--jelly-line)
+        '.message-item .universal-card-markdown':
+          font-family: var(--jelly-font)
+          font-size: var(--jelly-size)
+          line-height: '1.6'
+        '.message-toolbar-portal .message-menu':
+          border-radius: 18px
+          box-shadow: var(--jelly-sticker)
+        ':is(.chatEditor, .chatWindowEditor) .lark__editor--container .lark__editor--default.lark__editor--chat':
+          background-color: var(--jelly-popup)
+          border-color: var(--jelly-line)
+          border-radius: 22px
+          box-shadow: inset 0 0 0 1px var(--jelly-line), 0 4px 0 var(--jelly-drop)
+        ':is(.chatEditor, .chatWindowEditor) .lark__editor--container .lark__editor--default.lark__editor--chat:is(.lark__editor--focus, :focus-within)':
+          border-color: var(--jelly-plum)
+          box-shadow: inset 0 0 0 1px var(--jelly-plum), 0 4px 0 var(--jelly-drop)
+        ':is(.chatEditor, .chatWindowEditor) :is(.editor-kit-container.innerdocbody, .editor__custom--placeholder-content)':
+          font-family: var(--jelly-font)
+          font-size: var(--jelly-size) !important
+          line-height: 1.5 !important
+          caret-color: var(--jelly-plum-ink)
+        '.lark__editor--footer .submit__button':
+          --icon-n1: var(--jelly-plum-ink)
+        ':is(.chatEditor, .chatWindowEditor) .submit-button-group:not(.toolbar-item--disabled)':
+          border-radius: 999px
+          background-color: var(--jelly-plum)
+          box-shadow: 0 3px 0 var(--jelly-drop)
+        ':is(.chatEditor, .chatWindowEditor) .submit-button-group:not(.toolbar-item--disabled):active':
+          box-shadow: none
+
+  webcontent/search.asar:
+    - kind: main-script
+      subject: search-command-bar
+      description: 全局搜索
+      enableDevTools: false
+      colorOverrides:
+        <<: *palette
+        --searchtoken-serp-highlight-fill: var(--jelly-honey)
+        --searchtoken-serp-highlight-text: var(--jelly-honey-ink)
+        --searchtoken-serp-line-border-card: var(--jelly-line)
+      styleOverridesBySelector:
+        <<: *common
+        'body .serp-container.modal':
+          border-radius: 24px
+          box-shadow: var(--jelly-edge)
+        '.serp-container .serp-search-bar':
+          border-radius: 999px
+        '.serp-search-bar :is(input, [contenteditable="true"])':
+          font-family: var(--jelly-font)
+          font-size: 18px
+        '.serp-container .search-tab-item':
+          font-size: 15px
+          border-radius: 999px
+        '.serp-container .search-active-tab':
+          color: var(--jelly-plum-ink)
+          background-color: var(--jelly-lilac)
+
+  webcontent/setting.asar:
+    - kind: main-script
+      subject: setting
+      description: 设置
+      enableDevTools: false
+      colorOverrides: *palette
+      styleOverridesBySelector:
+        <<: *common
+        '.page-setting-new .setting':
+          background-color: var(--jelly-paper)
+          font-size: var(--jelly-size)
+        '.page-setting-new .setting-header .setting-title':
+          font-size: 18px
+          font-weight: '700'
+        '.page-setting-new .setting-content .sidebarCard':
+          border-radius: 18px
+        '.page-setting-new .sidebarCard .sidebarCard_name':
+          font-size: var(--jelly-size)
+        '.page-setting-new .setting-content .card.choose':
+          background-color: var(--jelly-lilac)
+          box-shadow: var(--jelly-edge)
+        '.page-setting-new :is(.setting-input, .ud__select__selector)':
+          font-size: 15px
+          border-radius: 14px

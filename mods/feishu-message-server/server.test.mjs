@@ -3041,6 +3041,7 @@ describe('Feishu Message Server (FMS)', () => {
     add('sticker', 10, { key: 'stickerkey' })
     add('expired', 3, { key: 'expired' })
     add('error', 3, { key: 'error' })
+    add('missing', 3, { key: 'missing' })
     add('timeout', 3, { key: 'timeout' })
     add('historical', 3, { key: 'historical', name: 'history.md', size: '5' })
     add('gone', 3, { key: 'gone' })
@@ -3066,6 +3067,7 @@ describe('Feishu Message Server (FMS)', () => {
         (['historical', 'first'].includes(params.key) && downloads.filter((x) => x.key === params.key).length === 1)
       )
         throw { code: 100000, message: 'SDK failure' }
+      if (params.key === 'missing') throw { code: 100015, message: 'Gone' }
       if (['expired', 'error', 'timeout'].includes(params.key)) throw new Error(params.key)
       if (params.key === 'second') {
         // 同一条消息的另一个视频先完成，不能算作这一个完成。
@@ -3173,6 +3175,7 @@ describe('Feishu Message Server (FMS)', () => {
     for (const [key, status] of [
       ['expired', 410],
       ['error', 502],
+      ['missing', 410],
       ['timeout', 504],
       ['historical', 200],
       ['gone', 410],

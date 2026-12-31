@@ -99,6 +99,8 @@ export function createMedia({ db, executeBridgeAction, sendJson, cacheBytes }) {
       if (err.status === 504 || err.taskResult?.code === 'timeout') throw new MediaError('timeout')
       if (err.taskResult?.code === 'expired') throw new MediaError('expired')
       const sdkCode = /^\[(-?\d{1,9})\]/.exec(err.message)?.[1]
+      // 100015 是 Gone：消息或文件在飞书那边已经不在了，FMS 可能没有收到撤回。
+      if (sdkCode === '100015') throw new MediaError('expired')
       throw new MediaError('client_failed', sdkCode ? `飞书客户端下载失败（SDK ${sdkCode}）` : undefined)
     }
   }

@@ -89,8 +89,11 @@ export async function videoFrames(file, count, maxEdge, deadline, { fromMs, toMs
       '-vcodec',
       'mjpeg',
       'pipe:1',
-    ])
-    // 录屏在画面不动时不出新帧，结尾附近的时刻可能取不到，少给一张即可。
+    ]).catch((err) => {
+      if (err.killed || Date.now() >= deadline) throw err
+      return []
+    })
+    // 录屏在画面不动时不出新帧，结尾附近的时刻可能取不到。有的 FFmpeg 版本这时以失败退出，有的只是没有输出，都少给一张即可。
     if (jpeg[0] !== 0xff || jpeg[1] !== 0xd8) continue
     frames.push({ atMs, mime: 'image/jpeg', dataBase64: jpeg.toString('base64') })
   }

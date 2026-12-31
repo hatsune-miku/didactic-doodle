@@ -353,6 +353,17 @@ export class FmsDatabase {
         throw error
       }
     }
+    // 0.17.0 起富文本里的视频也算附件。这类消息很少，只补它们的附件索引。
+    if (!this.getMeta('rich_text_videos')) {
+      const update = this.db.prepare('UPDATE messages SET attachments_json = ? WHERE message_id = ?')
+      const old = this.db.prepare(`SELECT message_id FROM messages WHERE is_recalled = 0
+        AND msg_type IN ('TEXT','POST') AND (text_content LIKE '%[视频%' OR text_content LIKE '%[媒体%')`)
+      for (const row of old.all()) {
+        const attachments = extractMessageAttachments(JSON.parse(this.getRawJson(row.message_id) || 'null'))
+        if (attachments.length) update.run(JSON.stringify(attachments.map((a) => a.metadata)), row.message_id)
+      }
+      this.setMeta('rich_text_videos', '1')
+    }
     if (!msgCols.includes('reactions_json')) {
       this.db.exec('BEGIN')
       try {

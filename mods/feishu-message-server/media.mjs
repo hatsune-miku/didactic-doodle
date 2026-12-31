@@ -3,7 +3,7 @@ import { pipeline } from 'node:stream/promises'
 
 import { supportsFrames, videoFrames } from './frames.mjs'
 import { createMediaCache, imageMime } from './media-cache.mjs'
-import { extractMessageAttachments } from './parser.mjs'
+import { extractMessageAttachments, isVideoAttachment } from './parser.mjs'
 
 const TEXT_LIMIT = 2 * 1024 ** 2
 const IMAGE_LIMIT = 8 * 1024 ** 2
@@ -142,7 +142,7 @@ export function createMedia({ db, executeBridgeAction, sendJson, cacheBytes }) {
     const attachment = extractMessageAttachments(raw)[index]
     if (!attachment || (filesOnly && attachment.metadata.kind !== 'file')) throw new MediaError('attachment_not_found')
     if (attachment.expired) throw new MediaError('expired')
-    if (variant === 'frames' && attachment.metadata.kind !== 'video') throw new MediaError('no_variant')
+    if (variant === 'frames' && !isVideoAttachment(attachment.metadata)) throw new MediaError('no_variant')
     const part = variant === 'frames' ? 'original' : variant
     if (!['cover', 'preview', 'original'].includes(part)) throw new MediaError('no_variant')
     const resource = attachment.variants[part]
@@ -190,11 +190,14 @@ export function createMedia({ db, executeBridgeAction, sendJson, cacheBytes }) {
   async function frames(item, options) {
     const count = integer(options.count, 6, 1, 12)
     const edge = integer(options.maxEdge, 1280, 320, 1920)
+    const range = { fromMs: integer(options.fromMs, undefined, 0), toMs: integer(options.toMs, undefined, 0) }
+    if (range.toMs < (range.fromMs ?? 0)) throw new MediaError('invalid_parameter')
     if (!supportsFrames()) throw new MediaError('cannot_decode')
     return read(item, Infinity, false, async (entry, hit, deadline) => {
       try {
-        return await decode(deadline, () => videoFrames(entry.file, count, edge, deadline))
+        return await decode(deadline, () => videoFrames(entry.file, count, edge, deadline, range))
       } catch (err) {
+        if (err instanceof RangeError) throw new MediaError('invalid_parameter', 'fromMs 超出了视频的时长')
         throw new MediaError(err.killed || Date.now() >= deadline ? 'timeout' : 'cannot_decode')
       }
     })
@@ -271,7 +274,7 @@ export function createMedia({ db, executeBridgeAction, sendJson, cacheBytes }) {
     const item = lookup(args.messageId, index, args.variant || 'original')
     const { metadata } = item
     const content = [{ type: 'text', text: JSON.stringify(metadata) }]
-    if (metadata.kind === 'video' && !item.image) {
+    if (isVideoAttachment(metadata) && !item.image) {
       const result = await frames(item, args)
       for (const frame of result.frames) {
         content.push(
@@ -311,6 +314,6 @@ export function createMedia({ db, executeBridgeAction, sendJson, cacheBytes }) {
     handle,
     mcp,
     close: cache.close,
-    features: supportsFrames() ? ['attachments', 'attachment_frames'] : ['attachments'],
+    features: supportsFrames() ? ['attachments', 'attachment_frames', 'attachment_frames_range'] : ['attachments'],
   }
 }

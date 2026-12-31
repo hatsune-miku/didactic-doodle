@@ -5,12 +5,14 @@ const run = promisify(execFile)
 let tools
 
 export function mediaTools() {
-  tools ??= Object.freeze(Object.fromEntries(
-    ['ffprobe', 'ffmpeg'].map((cmd) => [
-      cmd,
-      spawnSync(cmd, ['-version'], { windowsHide: true, stdio: 'ignore', timeout: 3000 }).status === 0,
-    ])
-  ))
+  tools ??= Object.freeze(
+    Object.fromEntries(
+      ['ffprobe', 'ffmpeg'].map((cmd) => [
+        cmd,
+        spawnSync(cmd, ['-version'], { windowsHide: true, stdio: 'ignore', timeout: 3000 }).status === 0,
+      ])
+    )
+  )
   return tools
 }
 
@@ -29,7 +31,8 @@ const inputOptions = [
   'mov,matroska,webm,avi,flv,mpeg,mpegts,asf,ogg',
 ]
 
-export async function videoFrames(file, count, maxEdge, deadline) {
+// range 为 { fromMs, toMs } 时只看这一段，含两端。超出结尾的部分按结尾算，起点已超出则抛出 RangeError。
+export async function videoFrames(file, count, maxEdge, deadline, { fromMs, toMs } = {}) {
   async function execute(command, args) {
     const timeout = deadline - Date.now()
     if (timeout <= 0) throw new Error('timeout')
@@ -57,10 +60,13 @@ export async function videoFrames(file, count, maxEdge, deadline) {
   const durationMs = Math.round(1000 * (Number(duration) || Number(probe.format?.duration)))
   if (!(width > 0 && height > 0 && Number.isSafeInteger(durationMs) && durationMs > 0)) throw new Error('Invalid video')
   const margin = Math.min(500, Math.floor(durationMs / (count + 1)))
+  const first = fromMs ?? margin
+  const last = toMs === undefined ? Math.max(first, durationMs - margin) : Math.min(toMs, durationMs)
+  if (first >= durationMs) throw new RangeError('fromMs is past the end')
   const edge = Math.min(maxEdge, Math.max(width, height))
   const frames = []
   for (let i = 0; i < count; i++) {
-    const atMs = margin + Math.round((i * (durationMs - 2 * margin)) / Math.max(count - 1, 1))
+    const atMs = first + Math.round((i * (last - first)) / Math.max(count - 1, 1))
     const jpeg = await execute('ffmpeg', [
       '-nostdin',
       ...inputOptions,
@@ -84,8 +90,10 @@ export async function videoFrames(file, count, maxEdge, deadline) {
       'mjpeg',
       'pipe:1',
     ])
-    if (jpeg[0] !== 0xff || jpeg[1] !== 0xd8) throw new Error('Empty frame')
+    // 录屏在画面不动时不出新帧，结尾附近的时刻可能取不到，少给一张即可。
+    if (jpeg[0] !== 0xff || jpeg[1] !== 0xd8) continue
     frames.push({ atMs, mime: 'image/jpeg', dataBase64: jpeg.toString('base64') })
   }
+  if (!frames.length) throw new Error('No frames')
   return { durationMs, width, height, frames }
 }

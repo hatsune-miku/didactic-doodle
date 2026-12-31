@@ -905,7 +905,8 @@ function buildImageDescriptor(imgObj, messageId = '') {
   }
 }
 
-function collectImagesFromRichText(richText, messageId, out) {
+// 按正文顺序访问富文本里每个叶子元素的 property。
+function walkRichText(richText, visit) {
   if (!richText || typeof richText !== 'object') return
   const elements = richText.elements
   if (!elements || typeof elements !== 'object') return
@@ -925,22 +926,24 @@ function collectImagesFromRichText(richText, messageId, out) {
       }
       return
     }
-    const prop = el.property && typeof el.property === 'object' ? el.property : {}
-    const imgObj =
-      prop.image && typeof prop.image === 'object'
-        ? prop.image
-        : prop.img && typeof prop.img === 'object'
-          ? prop.img
-          : null
-    if (imgObj) {
-      const desc = buildImageDescriptor(imgObj, messageId)
-      if (desc) out.push(desc)
-    }
+    if (el.property && typeof el.property === 'object') visit(el.property)
   }
 
   for (const id of orderedIds) {
     walk(id)
   }
+}
+
+function richTextImage(prop, messageId) {
+  const image = [prop.image, prop.img].find((value) => value && typeof value === 'object')
+  return image ? buildImageDescriptor(image, messageId) : null
+}
+
+function collectImagesFromRichText(richText, messageId, out) {
+  walkRichText(richText, (prop) => {
+    const desc = richTextImage(prop, messageId)
+    if (desc) out.push(desc)
+  })
 }
 
 function resolveCardImageNode(prop, imagesMap, messageId) {
@@ -1066,51 +1069,70 @@ function attachmentMetadata(index, kind, item, image = item) {
   }
 }
 
+function imageAttachment(index, image, content) {
+  return {
+    metadata: attachmentMetadata(index, 'image', image),
+    expired: Boolean(content.image?.isDestroyed),
+    variants: image.variants,
+  }
+}
+
+function mediaAttachment(index, kind, item, content = item) {
+  const cover = kind === 'video' ? buildImageDescriptor(item.image || item.imageSet || content.image) : null
+  const key = String(item.key || item.fileKey || item.audioKey || '')
+  return {
+    metadata: attachmentMetadata(index, kind, item, cover),
+    expired: Boolean(
+      item.isDestroyed || content.isFileDeleted || item.isFileDeleted || Number(item.fileDeletedStatus) > 0
+    ),
+    variants: {
+      original: key
+        ? { key, fsUnit: String(item.fsUnit || content.fsUnit || ''), crypto: String(item.crypto || '') }
+        : null,
+      cover: cover?.candidates[0],
+    },
+  }
+}
+
+// 视频文件可以抽帧，不论是作为视频、作为文件，还是夹在富文本里发送。
+export function isVideoAttachment({ kind, mime, name }) {
+  if (kind !== 'file') return kind === 'video'
+  return /^video\//.test(mime || '') || /\.(mp4|m4v|mov|webm|mkv|avi|flv|wmv|mpe?g)$/i.test(name || '')
+}
+
 // 只有 metadata 能进入消息列表。资源 key、解密参数等留在本地桥接内。
 export function extractMessageAttachments(raw) {
   const content = raw?.content
   if (!content || raw.isRecalled || raw.isDeleted) return []
   const type = normalizeMsgType(raw.type)
-  if (['IMAGE', 'TEXT', 'POST', 'CARD'].includes(type)) {
-    return extractMessageImages(raw).map((image, index) => ({
-      metadata: attachmentMetadata(
+  if (type === 'TEXT' || type === 'POST') {
+    const found = []
+    walkRichText(content.richText, (prop) => {
+      const image = richTextImage(prop)
+      if (image) found.push(imageAttachment(found.length, image, content))
+      const media = prop.media
+      if (media && typeof media === 'object') {
+        found.push(mediaAttachment(found.length, /^video\//.test(media.mime || '') ? 'video' : 'file', media))
+      }
+    })
+    return found
+  }
+  if (type === 'IMAGE' || type === 'CARD') {
+    return extractMessageImages(raw).map((image, index) =>
+      imageAttachment(
         index,
-        'image',
         type === 'IMAGE'
-          ? {
-              ...image,
-              size: content.originSize ?? image.size,
-              mime: content.mime || image.mime,
-            }
-          : image
-      ),
-      expired: Boolean(content.image?.isDestroyed),
-      variants: image.variants,
-    }))
+          ? { ...image, size: content.originSize ?? image.size, mime: content.mime || image.mime }
+          : image,
+        content
+      )
+    )
   }
   const kind = attachmentKinds.get(type)
   if (!kind) return []
   const item = content.mediaContent || content.audioContent || content.fileContent || content
-  const cover = kind === 'video' ? buildImageDescriptor(item.image || item.imageSet || content.image) : null
-  const key = String(item.key || item.fileKey || item.audioKey || '')
-  return [
-    {
-      metadata: attachmentMetadata(0, kind, item, cover),
-      expired: Boolean(
-        raw.isDestroyed ||
-        item.isDestroyed ||
-        content.isFileDeleted ||
-        item.isFileDeleted ||
-        Number(item.fileDeletedStatus) > 0
-      ),
-      variants: {
-        original: key
-          ? { key, fsUnit: String(item.fsUnit || content.fsUnit || ''), crypto: String(item.crypto || '') }
-          : null,
-        cover: cover?.candidates[0],
-      },
-    },
-  ]
+  const attachment = mediaAttachment(0, kind, item, content)
+  return [{ ...attachment, expired: attachment.expired || Boolean(raw.isDestroyed) }]
 }
 
 /**

@@ -36,12 +36,13 @@ it('serves what the played client received, through the documented endpoints onl
       { messageId: '904', chatId: '71002', senderId: '7001', text: '在吗', recalled: true },
       { messageId: '905', chatId: '71003', senderId: '7001', text: '话题', threadId: '905' },
       { messageId: '906', chatId: '71001', senderId: '7001', video: { name: '录屏.mp4', data: Buffer.from('mp4') } },
+      { messageId: '907', chatId: '71001', senderId: '7001', text: '点一下', videos: [{ name: 'a.mp4', data: PNG }] },
     ],
   })
   const { messages } = await (await api('/api/messages?sinceSeq=0')).json()
   assert.deepEqual(
     messages.map((m) => m.textContent),
-    ['看一下@我[图片]', '[文件] 日志.txt', '[表情]', '[已撤回消息]', '话题', '[视频] 录屏.mp4']
+    ['看一下@我[图片]', '[文件] 日志.txt', '[表情]', '[已撤回消息]', '话题', '[视频] 录屏.mp4', '点一下[视频: a.mp4]']
   )
   assert.deepEqual(messages[0].mentions, [{ userId: '7000', name: '我' }])
   assert.equal(messages[0].senderName, '张三')
@@ -56,6 +57,7 @@ it('serves what the played client received, through the documented endpoints onl
   for (const path of [
     '/api/messages/901/images/0',
     '/api/messages/901/attachments/0',
+    '/api/messages/907/attachments/0',
     '/api/stickers/v3_sticker_0001',
     '/api/chats/71001/avatar',
   ]) {

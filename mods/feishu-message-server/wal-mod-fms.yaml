@@ -39,7 +39,7 @@ asarPatches:
           const TOKEN = '{{WAL_SERVICE_TOKEN}}'
           const BASE_URL = `http://127.0.0.1:${PORT}`
           const ENDPOINT = `${BASE_URL}/ingest`
-          const BRIDGE_VERSION = '0.16.0'
+          const BRIDGE_VERSION = '0.17.0'
           // 取任务的请求让 FMS 最多挂起这么久（长轮询）：有任务立即返回，返回后马上发下一次。
           // 飞书窗口在后台时计时器会被限流到每分钟一次，网络请求的回调不会，所以取任务和在线状态都不受影响
           const BRIDGE_POLL_WAIT_MS = 20000
@@ -1532,13 +1532,18 @@ asarPatches:
             await reportTask(task.id, { status: 'done', result: { base64: bytesToBase64(bytes) } })
           }
 
-          const pendingDownloads = new Map()
+          const pendingDownloads = new Set()
 
           function handleDownloadEvent(evt) {
             const data = evt?.data || evt
-            const pending = pendingDownloads.get(String(data?.messageId))
-            if (!pending || (data.key && data.key !== pending.resource.key)) return
-            if (data.path && data.path !== pending.outputPath) return
+            // 一条富文本里可能有几个视频同时在下载，所以还要核对资源和路径。
+            const pending = [...pendingDownloads].find(
+              (item) =>
+                item.messageId === String(data?.messageId) &&
+                (!data.key || data.key === item.resource.key) &&
+                (!data.path || data.path === item.outputPath)
+            )
+            if (!pending) return
             const state = Number(data.state)
             if (state === 11) pending.resolve()
             if ([9, 10, 12, 13, 16].includes(state)) {
@@ -1553,7 +1558,7 @@ asarPatches:
             const pending = { ...params }
             const completion = new Promise((resolve, reject) => Object.assign(pending, { resolve, reject }))
             const timer = setTimeout(() => pending.reject(new Error('Download timeout')), 120000)
-            pendingDownloads.set(messageId, pending)
+            pendingDownloads.add(pending)
             try {
               await Promise.all([completion, callSdk(CMD_DOWNLOAD_FILE, {
                 messageId, action: 1, path: outputPath, key: resource.key, type: 1,
@@ -1562,7 +1567,7 @@ asarPatches:
               })])
             } finally {
               clearTimeout(timer)
-              if (pendingDownloads.get(messageId) === pending) pendingDownloads.delete(messageId)
+              pendingDownloads.delete(pending)
             }
           }
 
@@ -1579,8 +1584,10 @@ asarPatches:
                 const { entity } = await callSdk(CMD_MGET_MESSAGES, { messageIds: [messageId], syncDataStrategy: 3 })
                 const current = entity?.messages?.[messageId]
                 if (!current) throw err
-                const file = current.content?.mediaContent || current.content
-                if (current.isRecalled || current.isDeleted || file?.isDestroyed || file?.key !== resource.key) {
+                const { content } = current
+                const inText = Object.values(content?.richText?.elements || {}).map((el) => el?.property?.media)
+                const file = [content?.mediaContent, content, ...inText].find((item) => item?.key === resource.key)
+                if (current.isRecalled || current.isDeleted || !file || file.isDestroyed) {
                   throw new Error('File expired')
                 }
               }

@@ -828,7 +828,9 @@ describe('Feishu Message Server (FMS)', () => {
         params: { name: 'fms_backfill_chat', arguments: { chatId: 'c1', latest: true } },
       }),
     })
-    while (!(await (await fetch(base + '/api/sync/tasks', { headers })).json()).tasks.some((x) => x.status === 'queued'));
+    while (
+      !(await (await fetch(base + '/api/sync/tasks', { headers })).json()).tasks.some((x) => x.status === 'queued')
+    );
     assert.ok((await finish(3)).beforePosition <= 1)
     assert.equal(JSON.parse((await (await mcp).json()).result.content[0].text).fetchedMessages, 3)
   })
@@ -2226,7 +2228,13 @@ describe('Feishu Message Server (FMS)', () => {
       Date: { now: () => now },
       console,
       setInterval: () => {},
-      LarkAPI: { transport: { onSdkPush: () => { registrations++ } } },
+      LarkAPI: {
+        transport: {
+          onSdkPush: () => {
+            registrations++
+          },
+        },
+      },
       fetch: async (url, { signal }) => {
         if (url.includes('/bridge/tasks')) {
           polls.push({ url, signal })
@@ -2842,6 +2850,26 @@ describe('Feishu Message Server (FMS)', () => {
     }
   })
 
+  it('lists videos in rich text received before 0.17.0 once, leaving their text and order alone', () => {
+    const db = new FmsDatabase(':memory:')
+    try {
+      const elements = { 1: { tag: 18, property: { media: { key: 'k', name: 'a.mp4', mime: 'video/mp4' } } } }
+      const old = { id: 'old', chatId: 'c', type: 2, content: { richText: { elements } }, createTime: '1765001000' }
+      db.upsertIngest(parseIngestPayload({ entity: { messages: { old } } }))
+      const before = db.queryMessages({})
+      assert.equal(before[0].attachments[0].kind, 'video')
+      db.db.exec("UPDATE messages SET attachments_json = '[]'; DELETE FROM fms_meta WHERE key = 'rich_text_videos'")
+      db.migrateAdditionalColumnsIfNeeded()
+      assert.deepEqual(db.queryMessages({}), before)
+      db.getRawJson = () => {
+        throw new Error('unexpected cold read')
+      }
+      db.migrateAdditionalColumnsIfNeeded()
+    } finally {
+      db.close()
+    }
+  })
+
   it('evicts least recently used attachments, protects active readers and discards failed downloads', async (t) => {
     const cache = createMediaCache(':memory:', 8)
     t.after(() => cache.close())
@@ -2897,6 +2925,16 @@ describe('Feishu Message Server (FMS)', () => {
         image: { origin: { key: 'secret', width: 320, height: 120 } },
       },
     })
+    const media = { key: 'secret', name: '录屏.mp4', size: '777', mime: 'video/mp4', duration: 6335 }
+    media.image = { origin: { key: 'secret', width: 288, height: 640 } }
+    const elements = {
+      1: { tag: 2, property: { image: { origin: { key: 'secret', width: 20, height: 10 } } } },
+      2: { tag: 18, property: { media } },
+      3: { tag: 1, property: { text: { content: '点一下就这样' } } },
+    }
+    add('rich', 2, { richText: { elementIds: ['3', '2', '1'], elements } })
+    add('clip', 3, { key: 'secret', mime: 'video/mp4', name: 'video (55).mp4', size: '100' })
+    add('source', 3, { key: 'secret', name: 'index.ts', size: '100' })
     fms.db.upsertIngest(parseIngestPayload({ entity: { messages } }))
     const result = await (await fetch(base + '/api/messages', { headers })).json()
     const byId = Object.fromEntries(result.messages.map((m) => [m.messageId, m.attachments]))
@@ -2915,6 +2953,14 @@ describe('Feishu Message Server (FMS)', () => {
       durationMs: 5000,
       hasCover: true,
     })
+    assert.deepEqual(
+      byId.rich.map((a) => [a.index, a.kind, a.name, a.size, a.durationMs, a.width, a.hasCover]),
+      [
+        [0, 'video', '录屏.mp4', 777, 6335, 288, true],
+        [1, 'image', '', null, null, 20, false],
+      ]
+    )
+    assert.equal(byId.clip[0].kind, 'file')
     const detail = await (await fetch(base + '/api/messages/picture', { headers })).json()
     assert.deepEqual(detail.message.attachments, byId.picture)
     assert.equal(byId.picture[0].size, 123)
@@ -2935,6 +2981,8 @@ describe('Feishu Message Server (FMS)', () => {
       ['picture/attachments/0/frames', 415, 'no_variant'],
       ['movie/attachments/0/frames?count=13', 400, 'invalid_parameter'],
       ['movie/attachments/0/frames?maxEdge=200', 400, 'invalid_parameter'],
+      ['rich/attachments/1/frames', 415, 'no_variant'],
+      ['source/attachments/0/frames', 415, 'no_variant'],
       ['audio/attachments/0', 503, 'client_unavailable'],
     ]) {
       const res = await fetch(base + '/api/messages/' + path, { headers })
@@ -2996,6 +3044,9 @@ describe('Feishu Message Server (FMS)', () => {
     add('timeout', 3, { key: 'timeout' })
     add('historical', 3, { key: 'historical', name: 'history.md', size: '5' })
     add('gone', 3, { key: 'gone' })
+    add('clip', 3, { key: 'clip', name: 'video (55).mp4', mime: 'video/mp4' })
+    const media = ['first', 'second'].map((key) => ({ property: { media: { key, mime: 'video/mp4', size: '5' } } }))
+    add('rich', 2, { richText: { elements: { ...media } } })
     const chats = {
       topic: { id: 'topic', type: 2, chatMode: 3, avatarKey: 'group' },
       p2p: { id: 'p2p', type: 1, chatterId: 'peer', avatarKey: 'fallback' },
@@ -3008,14 +3059,18 @@ describe('Feishu Message Server (FMS)', () => {
       if (!cmd.startsWith('1033|')) return {}
       downloads.push(params)
       assert.equal(params.channelId, 'topic')
-      assert.equal(params.messageId, params.key)
+      assert.equal(params.messageId, ['first', 'second'].includes(params.key) ? 'rich' : params.key)
       assert.match(params.path, /\.part$/)
       if (
         params.key === 'gone' ||
-        (params.key === 'historical' && downloads.filter((x) => x.key === 'historical').length === 1)
+        (['historical', 'first'].includes(params.key) && downloads.filter((x) => x.key === params.key).length === 1)
       )
         throw { code: 100000, message: 'SDK failure' }
       if (['expired', 'error', 'timeout'].includes(params.key)) throw new Error(params.key)
+      if (params.key === 'second') {
+        // 同一条消息的另一个视频先完成，不能算作这一个完成。
+        downloadEvent({ data: { ...params, key: 'first', path: 'elsewhere', state: 11 } })
+      }
       if (params.key === 'file') {
         setTimeout(() => {
           writeFileSync(params.path, 'hello')
@@ -3023,7 +3078,7 @@ describe('Feishu Message Server (FMS)', () => {
         }, 50)
         return { path: params.path }
       }
-      if (params.key === 'video') {
+      if (['video', 'clip'].includes(params.key)) {
         execFileSync(
           'ffmpeg',
           [
@@ -3032,7 +3087,7 @@ describe('Feishu Message Server (FMS)', () => {
             '-f',
             'lavfi',
             '-i',
-            'color=size=640x360:duration=3:rate=10',
+            'testsrc=size=640x360:duration=3:rate=10',
             '-c:v',
             'mpeg4',
             '-f',
@@ -3124,6 +3179,15 @@ describe('Feishu Message Server (FMS)', () => {
     ]) {
       assert.equal((await api('/api/messages/' + key + '/attachments/0')).status, status, key)
     }
+    // 富文本里的两个视频同时下载，其中较早的一个先失败，核对原消息后重试。
+    const inText = await Promise.all([0, 1].map((index) => api(`/api/messages/rich/attachments/${index}`)))
+    assert.deepEqual(
+      inText.map((res) => [res.status, res.headers.get('x-fms-attachment-kind')]),
+      [
+        [200, 'video'],
+        [200, 'video'],
+      ]
+    )
     const history = JSON.parse((await tool('fms_get_chat_messages', { chatId: 'topic' }))[0].text)
     assert.equal(history.messages.find((m) => m.id === 'img').attachments[0].kind, 'image')
     const image = await tool('fms_get_attachment', { messageId: 'img' })
@@ -3142,6 +3206,27 @@ describe('Feishu Message Server (FMS)', () => {
         [500, 1500, 2500]
       )
       assert.ok(frames.frames.every((f) => f.mime === 'image/jpeg' && f.dataBase64.startsWith('/9j/')))
+      const part = '/api/messages/clip/attachments/0/frames?maxEdge=320&count=3&fromMs='
+      const near = await (await api(part + '1000&toMs=1400')).json()
+      assert.deepEqual(
+        near.frames.map((f) => f.atMs),
+        [1000, 1200, 1400],
+        JSON.stringify(near.error)
+      )
+      assert.equal(new Set(near.frames.map((f) => f.dataBase64)).size, 3)
+      // 结尾处没有画面可取，少给一张。
+      const end = await (await api(part + '2800&toMs=9000')).json()
+      assert.deepEqual(
+        end.frames.map((f) => f.atMs),
+        [2800, 2900]
+      )
+      for (const range of ['3000', '1400&toMs=1000', '-1']) {
+        const refused = await api(part + range)
+        assert.equal(refused.status, 400, range)
+        assert.equal((await refused.json()).code, 'invalid_parameter')
+      }
+      const clip = await tool('fms_get_attachment', { messageId: 'clip', count: 1, fromMs: 2000 })
+      assert.deepEqual([clip[1].text, clip[2].mimeType], ['2000 ms', 'image/jpeg'])
       assert.equal((await api('/api/messages/broken/attachments/0/frames')).status, 422)
       const video = await tool('fms_get_attachment', { messageId: 'video', count: 1 })
       assert.equal(video.at(-1).mimeType, 'image/jpeg')

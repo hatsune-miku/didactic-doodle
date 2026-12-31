@@ -35,7 +35,8 @@ function pushed(message, people, keep) {
   }
   if (message.file) {
     const key = keep(`file_${messageId}`, message.file.data)
-    return { ...raw, type: 3, content: { name: message.file.name, size: message.file.data.length, key } }
+    const { name, mime = '', data } = message.file
+    return { ...raw, type: 3, content: { name, mime, size: data.length, key } }
   }
   if (message.video) {
     const key = keep(`video_${messageId}`, message.video.data)
@@ -57,7 +58,11 @@ function pushed(message, people, keep) {
     const key = keep(`img_${messageId}_${index}`, image)
     parts.push({ tag: 2, property: { image: { origin: { key, size: image.length } } } })
   }
-  return { ...raw, type: message.images ? 2 : 4, content: { richText: richText(parts) } }
+  for (const [index, { name, data }] of (message.videos ?? []).entries()) {
+    const key = keep(`media_${messageId}_${index}`, data)
+    parts.push({ tag: 18, property: { media: { key, name, mime: 'video/mp4', size: String(data.length) } } })
+  }
+  return { ...raw, type: message.images || message.videos ? 2 : 4, content: { richText: richText(parts) } }
 }
 
 export async function startSandbox({ me = { userId: '7000', name: '我' }, online = true } = {}) {

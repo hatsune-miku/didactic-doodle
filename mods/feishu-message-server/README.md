@@ -106,6 +106,7 @@ Authorization: Bearer <token>
 | --- | --- |
 | `attachments`、`attachment_frames` | [头像和历史附件](#头像和历史附件) |
 | `events` | [实时事件流](#实时事件流) |
+| `attachment_frames_range`（0.17.0 起） | 抽帧的 `fromMs` 和 `toMs`。同时表示作为文件发送的视频可以抽帧，富文本里的视频会列入 `attachments` |
 | `edits`（0.16.0 起） | [编辑和撤回](#编辑和撤回)的 `change`、`createTime`、`editVersion` 和 `editedAt` |
 | `reactions` | [消息表情回应](#消息表情回应) |
 | `stickers`（0.15.0 起） | `GET /api/stickers/:key` |
@@ -200,12 +201,12 @@ FMS 0.11.0 起支持对已有消息添加、撤销和查询表情回应。`/heal
 
 `GET /api/chats` 包含 `avatarKey`。私聊优先使用对方的头像，普通群和话题群使用群头像。没有记录时返回空字符串。用 `GET /api/chats/:chatId/avatar?size=96` 或 `GET /api/chatters/:chatterId/avatar?size=96` 取图。返回 PNG、JPEG 或 WebP，最多 512 KiB。`ETag` 是头像 key，配合 `If-None-Match` 可返回 304。未知实体、无头像或客户端无法读取时返回 404，调用方可显示首字母。
 
-消息列表、详情和上下文的 `attachments` 按正文顺序给出 `index`、`kind`、`name`、`size`、`mime`、`width`、`height`、`durationMs` 和 `hasCover`。索引从 0 开始。未知的文件名为空字符串，未知的大小、格式、尺寸和时长为 `null`。支持单图、富文本和卡片里的图片，以及视频、文件、语音和表情。撤回消息与合并转发的附件列表为空。
+消息列表、详情和上下文的 `attachments` 按正文顺序给出 `index`、`kind`、`name`、`size`、`mime`、`width`、`height`、`durationMs` 和 `hasCover`。索引从 0 开始。未知的文件名为空字符串，未知的大小、格式、尺寸和时长为 `null`。支持单图、富文本和卡片里的图片、富文本里的视频（0.17.0 起），以及视频、文件、语音和表情。撤回消息与合并转发的附件列表为空。作为文件发送的视频，`kind` 是 `file`。
 
 | 请求 | 行为 |
 | --- | --- |
 | `GET /api/messages/:messageId/attachments/:index` | 默认取 `original`。`variant=cover` 取视频封面或图片缩略图，`variant=preview` 取中等尺寸图片。`maxBytes` 以字节计，已知超限时跳过下载。`HEAD` 只读响应头，已知大小或已有缓存时无需客户端。 |
-| `GET /api/messages/:messageId/attachments/:index/frames` | 仅限视频。`count` 为 1–12，默认 6。`maxEdge` 为 320–1920，默认 1280。返回原视频 `durationMs`、`width`、`height` 和 `frames`，每帧有 `atMs`、`mime`、`dataBase64`。 |
+| `GET /api/messages/:messageId/attachments/:index/frames` | 仅限视频，包括 `mime` 以 `video/` 开头或扩展名是常见视频格式的 `file`（0.17.0 起）。`count` 为 1–12，默认 6，在整段中均匀分布。`fromMs`、`toMs`（0.17.0 起）只看其中一段，`toMs` 超过时长时看到结尾，`fromMs` 超过时长时返回 `invalid_parameter`。`maxEdge` 为 320–1920，默认 1280。返回原视频 `durationMs`、`width`、`height` 和 `frames`，每帧有 `atMs`、`mime`、`dataBase64`。取不到的时刻会跳过，`frames` 可能比 `count` 少。文件不经过调用方，大小不受 `maxBytes` 限制。 |
 | `GET /api/messages/:messageId/images/:index` | 保留已有图片读取方式和顺序。 |
 | `GET /api/messages/:messageId/files/0` | 0.10.0 之前的文件读取方式，限 2 MiB。新接入使用 `attachments`。 |
 | `GET /api/stickers/:key` | 仅允许读取消息库中有未撤回记录的表情。 |
@@ -260,7 +261,7 @@ await sandbox.stop()
 | `stop()` | 停止服务 |
 
 - `chats` 的 `topic: true` 表示话题群，`p2p` 填对方的 `userId` 表示私聊，`avatar` 为头像图片的 `Buffer`。
-- `messages` 可带 `at`（毫秒时间戳）、`threadId`、`recalled`、`edited`（编辑次数）、`editedAt`、`reactions`、`images`（`Buffer` 数组），以及 `file`、`video`（`{ name, data }`）或 `sticker`（`{ key, data }`）。`mentions` 中的 `all` 表示所有人。再次收到同一个 `messageId` 视为修改。
+- `messages` 可带 `at`（毫秒时间戳）、`threadId`、`recalled`、`edited`（编辑次数）、`editedAt`、`reactions`、`images`（`Buffer` 数组），`videos`（正文里的视频，`{ name, data }` 数组），以及 `file`（`{ name, mime, data }`）、`video`（`{ name, data }`）或 `sticker`（`{ key, data }`）。`mentions` 中的 `all` 表示所有人。再次收到同一个 `messageId` 视为修改。
 - `startSandbox({ online: false })` 表示飞书不在线。沙箱里的写操作等待 1 秒后视为结果未知，正式服务为 15 秒。
 
 ## MCP 接入
@@ -272,7 +273,7 @@ FMS 在 `http://127.0.0.1:19533/mcp` 提供标准 Streamable HTTP MCP 端点（J
 - `fms_get_chat_messages`（最多 40 条）
 - `fms_get_message_context`（前后各最多 8 条）
 - `fms_list_reaction_types`、`fms_list_reactions`、`fms_create_reaction`、`fms_delete_reaction`（参数和权限见[消息表情回应](#消息表情回应)）
-- `fms_get_attachment`（按 `messageId` 和 `index` 打开附件，默认索引 0。图片和表情最多 8 MiB，视频返回 JPEG 帧，可传 `count`、`maxEdge` 或用 `variant=cover` 取封面。图片可传 `variant=preview`。图像以独立的 MCP image 内容块返回。UTF-8 文本文件限 2 MiB，按 `nextOffset` 传入 `offset` 续读。其他文件和语音只显示元数据。）
+- `fms_get_attachment`（按 `messageId` 和 `index` 打开附件，默认索引 0。图片和表情最多 8 MiB，视频返回 JPEG 帧，可传 `count`、`maxEdge`、`fromMs`、`toMs` 或用 `variant=cover` 取封面。图片可传 `variant=preview`。图像以独立的 MCP image 内容块返回。UTF-8 文本文件限 2 MiB，按 `nextOffset` 传入 `offset` 续读。其他文件和语音只显示元数据。）
 - `fms_backfill_chat`（通过本机在线飞书补拉指定会话的历史，单次最多 60 条，`latest` 为 `true` 时读最新的消息）
 - `fms_list_bots`（列出当前用户可见的应用机器人及 `botId`）
 - `fms_invite_bot`（以当前用户身份邀请应用机器人进入指定群聊）
